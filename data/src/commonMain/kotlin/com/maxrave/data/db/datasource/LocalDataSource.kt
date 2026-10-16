@@ -582,6 +582,9 @@ internal class LocalDataSource(
         syncRecorder.playlistTrack(pairSongLocalPlaylist.playlistId, pairSongLocalPlaylist.songId, inPlaylist = true)
     }
 
+    suspend fun getNextPositionOfLocalPlaylist(playlistId: Long) =
+        databaseDao.getNextPositionOfLocalPlaylist(playlistId)
+
     suspend fun unsyncLocalPlaylist(id: Long) {
         databaseDao.unsyncLocalPlaylist(id)
         // The playlist row now carries no link, so the other device unlinks it too.
@@ -729,6 +732,8 @@ internal class LocalDataSource(
         }
         return true
     }
+
+    suspend fun deletePairSongLocalPlaylistById(id: Int) = databaseDao.deletePairSongLocalPlaylistById(id)
 
     suspend fun getGoogleAccounts() = databaseDao.getAllGoogleAccount()
 

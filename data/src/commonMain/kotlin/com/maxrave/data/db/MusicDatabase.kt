@@ -45,7 +45,7 @@ import com.maxrave.domain.data.entities.sync.SyncChangeEntity
         AutoEqEntryEntity::class, AutoEqIndexMetaEntity::class, AutoEqCurveEntity::class,
         ArtistMotionEntity::class, SyncChangeEntity::class, DeletedLyricsEntity::class,
     ],
-    version = 29,
+    version = 30,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3), AutoMigration(
@@ -110,6 +110,10 @@ import com.maxrave.domain.data.entities.sync.SyncChangeEntity
         AutoMigration(28, 29),
         AutoMigration(27, 29),
         AutoMigration(26, 29),
+        // 30 lets a local playlist hold an album as a single entry: pair_song_local_playlist.songId
+        // becomes nullable and gains itemType/albumBrowseId/title/thumbnail. Nullability cannot be
+        // changed by an auto-migration, so it is hand-written (Migration29_30) and registered on
+        // every platform's builder rather than listed here.
     ],
 )
 @TypeConverters(Converters::class)
