@@ -218,6 +218,7 @@ private val mediaServiceModule =
                 audioAttributes = get(),
                 streamRepository = get(),
                 waveformReader = get(),
+                cacheRepository = get(),
             )
         }
 
