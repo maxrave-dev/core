@@ -13,7 +13,7 @@ actual fun getDatabaseBuilder(converters: Converters): RoomDatabase.Builder<Musi
     return Room.databaseBuilder<MusicDatabase>(
         name = dbFilePath,
     ).addTypeConverter(converters)
-        .addMigrations(Migration29_30)
+        .addMigrations(Migration29_30, Migration30_31)
 }
 
 @OptIn(ExperimentalForeignApi::class)

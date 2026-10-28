@@ -12,7 +12,7 @@ actual fun getDatabaseBuilder(
     return Room.databaseBuilder<MusicDatabase>(
         name = getDatabasePath()
     ).addTypeConverter(converters)
-        .addMigrations(Migration29_30)
+        .addMigrations(Migration29_30, Migration30_31)
 }
 
 actual fun getDatabasePath(): String {

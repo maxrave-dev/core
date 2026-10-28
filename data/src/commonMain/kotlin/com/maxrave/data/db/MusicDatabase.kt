@@ -45,7 +45,7 @@ import com.maxrave.domain.data.entities.sync.SyncChangeEntity
         AutoEqEntryEntity::class, AutoEqIndexMetaEntity::class, AutoEqCurveEntity::class,
         ArtistMotionEntity::class, SyncChangeEntity::class, DeletedLyricsEntity::class,
     ],
-    version = 30,
+    version = 31,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3), AutoMigration(
@@ -114,6 +114,8 @@ import com.maxrave.domain.data.entities.sync.SyncChangeEntity
         // becomes nullable and gains itemType/albumBrowseId/title/thumbnail. Nullability cannot be
         // changed by an auto-migration, so it is hand-written (Migration29_30) and registered on
         // every platform's builder rather than listed here.
+        // 31 stores the album's artist beside its title and thumbnail (nullable column, altered in
+        // place by Migration30_31, also registered on every builder).
     ],
 )
 @TypeConverters(Converters::class)
