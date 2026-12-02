@@ -1,9 +1,11 @@
 package com.maxrave.media3.service.callback
 
+import android.app.SearchManager
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.annotation.DrawableRes
 import androidx.core.net.toUri
 import androidx.media3.common.C
@@ -65,6 +67,7 @@ import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAG = "AndroidAuto"
@@ -94,6 +97,9 @@ internal class SimpleMediaSessionCallback(
 
     /** Counts [onSearch] calls, so a call can tell whether a newer query arrived after it. */
     private val searchCalls = AtomicInteger()
+
+    /** Counts [onSetMediaItems] calls, so a slow voice search cannot overwrite a newer selection. */
+    private val setMediaItemCalls = AtomicInteger()
 
     /** The newest query's text. */
     @Volatile
@@ -262,8 +268,20 @@ internal class SimpleMediaSessionCallback(
         session: MediaLibrarySession,
         browser: MediaSession.ControllerInfo,
         params: MediaLibraryService.LibraryParams?,
-    ): ListenableFuture<LibraryResult<MediaItem>> =
-        Futures.immediateFuture(
+    ): ListenableFuture<LibraryResult<MediaItem>> {
+        val rootExtras =
+            Bundle(params?.extras ?: Bundle.EMPTY).apply {
+                putBoolean(MEDIA_SEARCH_SUPPORTED, true)
+            }
+        val libraryParams =
+            MediaLibraryService.LibraryParams
+                .Builder()
+                .setRecent(params?.isRecent == true)
+                .setOffline(params?.isOffline == true)
+                .setSuggested(params?.isSuggested == true)
+                .setExtras(rootExtras)
+                .build()
+        return Futures.immediateFuture(
             LibraryResult.ofItem(
                 MediaItem
                     .Builder()
@@ -276,9 +294,10 @@ internal class SimpleMediaSessionCallback(
                             .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
                             .build(),
                     ).build(),
-                params,
+                libraryParams,
             ),
         )
+    }
 
     /**
      * Android Auto calls this on every keystroke, and every call that reached YouTube went into the
@@ -614,17 +633,156 @@ internal class SimpleMediaSessionCallback(
         startIndex: Int,
         startPositionMs: Long,
     ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
-        val mediaId = mediaItems.firstOrNull()?.mediaId
+        val requestId = setMediaItemCalls.incrementAndGet()
+        val item = mediaItems.firstOrNull()
+        if (item != null && item.mediaId.isBlank() && isVoiceSearchItem(item)) {
+            val plan = VoiceSearchQuery.plan(item.requestMetadata.toVoiceSearchRequest())
+            if (plan is VoiceSearchPlan.ResumeOrDefault) {
+                return handleVoiceResumeOrDefault(mediaSession, requestId)
+            }
+            val label = "voice:${item.requestMetadata.searchQuery.orEmpty()}"
+            return Futures.transformAsync(
+                scope.future {
+                    val handled = playFromVoicePlan(plan, requestId)
+                    if (handled) MediaSession.MediaItemsWithStartPosition(emptyList(), startIndex, startPositionMs) else null
+                },
+                { result ->
+                    result?.let { Futures.immediateFuture(it) } ?: run {
+                        Logger.w(TAG, "onSetMediaItems: nothing to play for $label")
+                        Futures.immediateFailedFuture<MediaSession.MediaItemsWithStartPosition>(
+                            IllegalStateException("Nothing to play for $label"),
+                        )
+                    }
+                },
+                MoreExecutors.directExecutor(),
+            )
+        }
+        val mediaId = item?.mediaId
         return Futures.transformAsync(
-            scope.future { if (playFromCar(mediaId)) MediaSession.MediaItemsWithStartPosition(emptyList(), startIndex, startPositionMs) else null },
+            scope.future {
+                if (playFromCar(mediaId)) {
+                    MediaSession.MediaItemsWithStartPosition(emptyList(), startIndex, startPositionMs)
+                } else {
+                    null
+                }
+            },
             { result ->
                 result?.let { Futures.immediateFuture(it) } ?: run {
                     Logger.w(TAG, "onSetMediaItems: nothing to play for $mediaId")
-                    Futures.immediateFailedFuture<MediaSession.MediaItemsWithStartPosition>(IllegalStateException("Nothing to play for $mediaId"))
+                    Futures.immediateFailedFuture<MediaSession.MediaItemsWithStartPosition>(
+                        IllegalStateException("Nothing to play for $mediaId"),
+                    )
                 }
             },
             MoreExecutors.directExecutor(),
         )
+    }
+
+    private fun isVoiceSearchItem(item: MediaItem): Boolean =
+        item.requestMetadata.searchQuery != null || item.requestMetadata.extras != null
+
+    private fun MediaItem.RequestMetadata.toVoiceSearchRequest(): VoiceSearchRequest =
+        VoiceSearchRequest(
+            rawQuery = searchQuery ?: extras?.getString(SearchManager.QUERY),
+            mediaFocus = extras?.getString(MediaStore.EXTRA_MEDIA_FOCUS),
+            title = extras?.getString(MediaStore.EXTRA_MEDIA_TITLE),
+            artist = extras?.getString(MediaStore.EXTRA_MEDIA_ARTIST),
+            album = extras?.getString(MediaStore.EXTRA_MEDIA_ALBUM),
+            playlist = extras?.getString(MediaStore.EXTRA_MEDIA_PLAYLIST),
+        )
+
+    /**
+     * Handles an unstructured voice command ("Play music on SimpMusic").
+     *
+     * Mirrors [onPlaybackResumption] ordering: if a track is already loaded in the player, resume it
+     * without letting Media3 apply an empty list over it; if the player is empty, schedule the
+     * restore/fallback on a later main-thread message so Media3's inline empty-list handling runs
+     * before [MediaPlayerHandler.restoreQueueAndPlay] primes the player.
+     */
+    private fun handleVoiceResumeOrDefault(
+        mediaSession: MediaSession,
+        requestId: Int,
+    ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+        if (mediaSession.player.mediaItemCount > 0) {
+            mediaSession.player.play()
+            return Futures.immediateFailedFuture(
+                IllegalStateException("Resumed current player item without replacing media items"),
+            )
+        }
+        scope.launch {
+            if (requestId != setMediaItemCalls.get()) return@launch
+            if (mediaPlayerHandler.restoreQueueAndPlay()) return@launch
+            if (requestId != setMediaItemCalls.get()) return@launch
+            val liked = songRepository.getLikedSongs().first()
+            if (requestId != setMediaItemCalls.get()) return@launch
+            if (liked.isNotEmpty() && playList(liked, PLAY_ALL, null, context.getString(R.string.favorites))) {
+                return@launch
+            }
+            val downloaded = songRepository.getDownloadedSongs().first().orEmpty()
+            if (requestId != setMediaItemCalls.get()) return@launch
+            if (downloaded.isNotEmpty()) {
+                playList(downloaded, PLAY_ALL, null, context.getString(R.string.downloaded))
+            }
+        }
+        return Futures.immediateFuture(
+            MediaSession.MediaItemsWithStartPosition(emptyList(), C.INDEX_UNSET, C.TIME_UNSET),
+        )
+    }
+
+    /**
+     * Resolves a Media3 voice search plan (`playFromSearch` from Android Auto, Google Assistant, or
+     * Gemini) and loads playback through [MediaPlayerHandler]. Drops stale requests if a newer
+     * [onSetMediaItems] call arrived while DB/network lookups were in flight.
+     */
+    private suspend fun playFromVoicePlan(
+        plan: VoiceSearchPlan,
+        requestId: Int,
+    ): Boolean {
+        return when (plan) {
+            VoiceSearchPlan.ResumeOrDefault -> false
+
+            is VoiceSearchPlan.Playlist -> {
+                val localPlaylists =
+                    localPlaylistRepository.getAllLocalPlaylists().first().map { it.id to it.title }
+                if (requestId != setMediaItemCalls.get()) return false
+                val matchedId = VoiceSearchQuery.matchLocalPlaylist(plan.name, localPlaylists)
+                if (matchedId != null) {
+                    val (title, songs) = localPlaylistSongs(matchedId.toString()) ?: (null to emptyList())
+                    if (requestId != setMediaItemCalls.get()) return false
+                    if (title != null && songs.isNotEmpty()) {
+                        return playList(
+                            songs,
+                            PLAY_ALL,
+                            matchedId.toString(),
+                            "${context.getString(R.string.playlists)} \"$title\"",
+                        )
+                    }
+                }
+                searchAndPlaySong(plan.fallbackQuery, requestId)
+            }
+
+            is VoiceSearchPlan.SongQuery -> {
+                searchAndPlaySong(plan.query, requestId)
+            }
+        }
+    }
+
+    private suspend fun searchAndPlaySong(
+        query: String,
+        requestId: Int,
+    ): Boolean {
+        val tracks =
+            withContext(Dispatchers.IO) {
+                when (val resource = searchRepository.getSearchDataSong(query).lastOrNull()) {
+                    is Resource.Success -> resource.data?.toListTrack().orEmpty()
+                    else -> emptyList()
+                }
+            }
+        if (requestId != setMediaItemCalls.get() || tracks.isEmpty()) return false
+        val explicitOk = explicitAllowed()
+        if (requestId != setMediaItemCalls.get()) return false
+        val chosen = tracks.firstOrNull { !it.isExplicit || explicitOk } ?: tracks.first()
+        return playRadio(chosen)
     }
 
     /** Loads the queue for [mediaId], a path built by [onGetChildren] or [onGetSearchResult]; false when there is nothing to play. */
