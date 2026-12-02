@@ -66,7 +66,7 @@ internal class QuickJsEngine(
 
                         else -> {
                             if (c.code < 0x20) {
-                                append("\\u%04x".format(c.code))
+                                append(unicodeEscape(c.code))
                             } else {
                                 append(c)
                             }

@@ -5,32 +5,25 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
 import kotlin.coroutines.CoroutineContext
 
-object BrotliEncoder : ContentEncoder {
-    override val name: String
-        get() = "br"
+// iOS has no Brotli decoder, and NSURLSession already undoes transport compression. A pass-through
+// "identity" codec keeps the shared brotli() call as it is without advertising "br" to the server.
+private object IdentityPassThrough : ContentEncoder {
+    override val name: String = "identity"
 
     override fun encode(
         source: ByteReadChannel,
         coroutineContext: CoroutineContext,
-    ): ByteReadChannel {
-        TODO("Not yet implemented")
-    }
+    ): ByteReadChannel = source
 
     override fun encode(
         source: ByteWriteChannel,
         coroutineContext: CoroutineContext,
-    ): ByteWriteChannel {
-        TODO("Not yet implemented")
-    }
+    ): ByteWriteChannel = source
 
     override fun decode(
         source: ByteReadChannel,
         coroutineContext: CoroutineContext,
-    ): ByteReadChannel {
-        TODO("Not yet implemented")
-    }
+    ): ByteReadChannel = source
 }
 
-actual fun createBrotliEncoder(): ContentEncoder {
-    TODO("Not yet implemented")
-}
+actual fun createBrotliEncoder(): ContentEncoder = IdentityPassThrough

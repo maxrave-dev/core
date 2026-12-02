@@ -424,6 +424,17 @@ class Ytmusic {
             parameter("prettyPrint", false)
         }
 
+    internal suspend fun nativePlayer(client: YouTubeClient, videoId: String, visitor: String?, cpn: String) =
+        httpClient.post("https://www.youtube.com/youtubei/v1/player") {
+            contentType(ContentType.Application.Json)
+            header(HttpHeaders.UserAgent, client.userAgent)
+            header("X-YouTube-Client-Name", client.xClientName.toString())
+            header("X-YouTube-Client-Version", client.clientVersion)
+            setBody(PlayerBody(context = client.toContext(locale, visitor), videoId = videoId,
+                playlistId = null, cpn = cpn, playbackContext = PlayerBody.PlaybackContext()))
+            parameter("prettyPrint", false)
+        }
+
     suspend fun noLogInPlayer(
         videoId: String,
         cookie: String,

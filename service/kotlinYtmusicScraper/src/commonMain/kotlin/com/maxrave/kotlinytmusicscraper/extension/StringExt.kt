@@ -1,13 +1,9 @@
 package com.maxrave.kotlinytmusicscraper.extension
 
-import java.security.MessageDigest
 import kotlin.random.Random
 
-fun String.sha256(): String {
-    val digest = MessageDigest.getInstance("SHA-256")
-    val hash = digest.digest(toByteArray())
-    return hash.fold("", { str, it -> str + "%02x".format(it) })
-}
+// MessageDigest on Android and Desktop (StringExt.android.kt / StringExt.jvm.kt); okio on iOS.
+expect fun String.sha256(): String
 
 fun randomString(length: Int): String {
     val chars = "0123456789abcdef"

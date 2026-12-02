@@ -16,8 +16,10 @@ kotlin {
         minSdk = 26
     }
 
-    // Android sends, Desktop receives; iOS takes no part. With JVM-based targets only, commonMain can
-    // use javax.crypto directly — no expect/actual for the cipher.
+    // Android and iOS send, the Desktop receives. The cipher, gzip and UDP are expect/actual: JDK code
+    // in androidMain and jvmMain, CommonCrypto/zlib/posix in iosMain.
+    iosArm64()
+    iosSimulatorArm64()
     jvm()
 
     sourceSets {
