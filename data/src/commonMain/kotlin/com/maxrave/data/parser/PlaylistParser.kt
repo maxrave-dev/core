@@ -19,11 +19,34 @@ import com.maxrave.kotlinytmusicscraper.pages.PodcastItem
 import com.maxrave.logger.Logger
 import kotlinx.datetime.LocalDateTime
 
-internal fun parseTrackCountFromSubtitle(runs: List<String>?): Int {
+private val groupedTrackCount = Regex("""\p{Nd}{1,3}([., ])\p{Nd}{3}(?:\1\p{Nd}{3})*""")
+private val compactTrackCount = Regex("""(\p{Nd}+)(?:[.,](\p{Nd}+))?""")
+
+internal fun parseTrackCountFromSubtitle(runs: List<String?>?): Int {
     if (runs.isNullOrEmpty()) return 0
-    val raw = if (runs.size >= 5) runs.getOrNull(2) else runs.firstOrNull()
-    val digits = raw?.trim()?.takeWhile { !it.isLetter() }?.filter { it.isDigit() }
-    return digits?.toIntOrNull() ?: 0
+    val raw = runs[if (runs.size >= 5) 2 else 0] ?: return 0
+    val text = raw.trim().replace('\u00A0', ' ').replace('\u202F', ' ')
+    val prefix = text.takeWhile { it.isDigit() || it in "., " }
+    val number = prefix.trimEnd()
+    val unit = text.drop(prefix.length).takeWhile { !it.isWhitespace() }
+    val decimalPlaces = when (unit.uppercase()) {
+        "K" -> 3
+        "M" -> 6
+        "B" -> 9
+        else -> 0
+    }
+    if (decimalPlaces == 0) {
+        // A label may follow a space, but an unknown suffix glued to the number is not a count.
+        if (unit.isNotEmpty() && prefix.length == number.length) return 0
+        val digits = if (groupedTrackCount.matches(number)) number.filter(Char::isDigit) else number
+        return digits.toIntOrNull() ?: 0
+    }
+
+    // With K/M/B, a comma or period is decimal. Shift digits exactly, without Float rounding.
+    val match = compactTrackCount.matchEntire(number) ?: return 0
+    val fraction = match.groupValues[2].trimEnd('0')
+    if (fraction.length > decimalPlaces) return 0
+    return (match.groupValues[1] + fraction.padEnd(decimalPlaces, '0')).toIntOrNull() ?: 0
 }
 
 internal fun parsePlaylistData(
@@ -66,7 +89,6 @@ internal fun parsePlaylistData(
                 }
                 val secondSubtitle = header.secondSubtitle.runs
                 Logger.w("PlaylistParser", "secondSubtitle: $secondSubtitle")
-                trackCount = parseTrackCountFromSubtitle(secondSubtitle?.mapNotNull { it.text })
                 if (!secondSubtitle.isNullOrEmpty() && secondSubtitle.size > 2) {
                     duration += secondSubtitle.getOrNull(2)?.text
                 }
@@ -117,9 +139,11 @@ internal fun parsePlaylistData(
                     )
                 listAuthor.add(author)
                 Logger.d("PlaylistParser", "author: $author")
-                val editableSecondSubtitle = header.header.musicDetailHeaderRenderer?.secondSubtitle?.runs
-                trackCount = parseTrackCountFromSubtitle(editableSecondSubtitle?.mapNotNull { it.text })
-                if (editableSecondSubtitle?.size ?: 0 > 4) {
+                if (header.header.musicDetailHeaderRenderer
+                        ?.secondSubtitle
+                        ?.runs
+                        ?.size!! > 4
+                ) {
                     duration +=
                         header.header.musicDetailHeaderRenderer
                             ?.secondSubtitle
@@ -167,7 +191,7 @@ internal fun parsePlaylistData(
                         ?.text
                 Logger.d("PlaylistParser", "title: $title")
                 val secondSubtitle = header.secondSubtitle?.runs
-                trackCount = parseTrackCountFromSubtitle(secondSubtitle?.mapNotNull { it.text })
+                trackCount = parseTrackCountFromSubtitle(secondSubtitle?.map { it.text })
                 year =
                     header.subtitle
                         ?.runs
@@ -328,7 +352,7 @@ internal fun parsePlaylistData(
             privacy = "PUBLIC",
             thumbnails = listThumbnails,
             title = title,
-            trackCount = if (trackCount == 0) listTrack.size else trackCount,
+            trackCount = if (trackCount == 0) listContent.size else trackCount,
             tracks = listTrack,
             year = year,
         )
