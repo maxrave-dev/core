@@ -19,6 +19,36 @@ import com.maxrave.kotlinytmusicscraper.pages.PodcastItem
 import com.maxrave.logger.Logger
 import kotlinx.datetime.LocalDateTime
 
+private val groupedTrackCount = Regex("""\p{Nd}{1,3}([., ])\p{Nd}{3}(?:\1\p{Nd}{3})*""")
+private val compactTrackCount = Regex("""(\p{Nd}+)(?:[.,](\p{Nd}+))?""")
+
+internal fun parseTrackCountFromSubtitle(runs: List<String?>?): Int {
+    if (runs.isNullOrEmpty()) return 0
+    val raw = runs[if (runs.size >= 5) 2 else 0] ?: return 0
+    val text = raw.trim().replace('\u00A0', ' ').replace('\u202F', ' ')
+    val prefix = text.takeWhile { it.isDigit() || it in "., " }
+    val number = prefix.trimEnd()
+    val unit = text.drop(prefix.length).takeWhile { !it.isWhitespace() }
+    val decimalPlaces = when (unit.uppercase()) {
+        "K" -> 3
+        "M" -> 6
+        "B" -> 9
+        else -> 0
+    }
+    if (decimalPlaces == 0) {
+        // A label may follow a space, but an unknown suffix glued to the number is not a count.
+        if (unit.isNotEmpty() && prefix.length == number.length) return 0
+        val digits = if (groupedTrackCount.matches(number)) number.filter(Char::isDigit) else number
+        return digits.toIntOrNull() ?: 0
+    }
+
+    // With K/M/B, a comma or period is decimal. Shift digits exactly, without Float rounding.
+    val match = compactTrackCount.matchEntire(number) ?: return 0
+    val fraction = match.groupValues[2].trimEnd('0')
+    if (fraction.length > decimalPlaces) return 0
+    return (match.groupValues[1] + fraction.padEnd(decimalPlaces, '0')).toIntOrNull() ?: 0
+}
+
 internal fun parsePlaylistData(
     header: Any?,
     listContent: List<MusicShelfRenderer.Content>,
@@ -161,34 +191,7 @@ internal fun parsePlaylistData(
                         ?.text
                 Logger.d("PlaylistParser", "title: $title")
                 val secondSubtitle = header.secondSubtitle?.runs
-                if (!secondSubtitle.isNullOrEmpty()) {
-                    /**
-                     * Fuck Kotlin
-                     * Ref: https://stackoverflow.com/q/48379981/20605098
-                     */
-                    trackCount =
-                        try {
-                            if (secondSubtitle.size >= 5) {
-                                secondSubtitle
-                                    .getOrNull(2)
-                                    ?.text
-                                    ?.split("\\s".toRegex())
-                                    ?.firstOrNull()
-                                    ?.toInt() ?: 0
-                            } else {
-                                secondSubtitle
-                                    .firstOrNull()
-                                    ?.text
-                                    ?.split("\\s".toRegex())
-                                    ?.firstOrNull()
-                                    ?.toInt() ?: 0
-                            }
-                        } catch (e: Exception) {
-                            Logger.e("PlaylistParser", "Error parsing track count: ${e.message}")
-                            e.printStackTrace()
-                            0
-                        }
-                }
+                trackCount = parseTrackCountFromSubtitle(secondSubtitle?.map { it.text })
                 year =
                     header.subtitle
                         ?.runs
