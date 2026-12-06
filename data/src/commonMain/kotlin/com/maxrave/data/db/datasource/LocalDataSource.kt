@@ -579,7 +579,9 @@ internal class LocalDataSource(
 
     suspend fun insertPairSongLocalPlaylist(pairSongLocalPlaylist: PairSongLocalPlaylist) {
         databaseDao.insertPairSongLocalPlaylist(pairSongLocalPlaylist)
-        syncRecorder.playlistTrack(pairSongLocalPlaylist.playlistId, pairSongLocalPlaylist.songId, inPlaylist = true)
+        pairSongLocalPlaylist.songId?.let { songId ->
+            syncRecorder.playlistTrack(pairSongLocalPlaylist.playlistId, songId, inPlaylist = true)
+        }
     }
 
     suspend fun getNextPositionOfLocalPlaylist(playlistId: Long) =
