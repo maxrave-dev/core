@@ -718,8 +718,10 @@ class Ytmusic {
             parameter("service", "YouTube")
         }
 
+    // Fork builds ship their own releases. Never ask the upstream project, or its
+    // releases would raise the update dialog here.
     suspend fun checkForGithubReleaseUpdate() =
-        httpClient.get("https://api.github.com/repos/maxrave-dev/SimpMusic/releases/latest") {
+        httpClient.get("https://api.github.com/repos/lenvora/SimpMusic-Fork/releases/latest") {
             contentType(ContentType.Application.Json)
         }
 
