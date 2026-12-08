@@ -60,4 +60,13 @@ class ListenPayloadTest {
         assertFalse("duration_ms" in info)
         assertFalse("origin_url" in info)
     }
+
+    @Test
+    fun importCarriesEveryUsableListenWithItsOwnTime() {
+        val body = importPayload(listOf(track to 100L, track.copy(artist = " ") to 200L, track to 300L))!!
+        assertEquals("import", body["listen_type"]!!.jsonPrimitive.content)
+        val times = (body["payload"] as JsonArray).map { it.jsonObject["listened_at"]!!.jsonPrimitive.long }
+        assertEquals(listOf(100L, 300L), times)
+        assertNull(importPayload(listOf(track.copy(track = "") to 1L)))
+    }
 }

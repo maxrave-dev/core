@@ -3,6 +3,7 @@ package com.maxrave.data.dataStore
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import com.maxrave.common.SETTINGS_FILENAME
+import com.maxrave.data.librarysync.documents
 import createDataStore
 import kotlinx.cinterop.ExperimentalForeignApi
 import platform.Foundation.NSDocumentDirectory
@@ -23,3 +24,5 @@ producePath = {
     requireNotNull(documentDirectory).path + "/$SETTINGS_FILENAME.preferences_pb"
 }
 )
+
+actual fun createLocalDataStore(name: String): DataStore<Preferences> = createDataStore(producePath = { documents() + "/$name.preferences_pb" })

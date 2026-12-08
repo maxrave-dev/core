@@ -1,0 +1,89 @@
+package com.maxrave.data.scrobble
+
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import kotlinx.coroutines.flow.first
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+/** A play a service could not take when it happened, with when its playback started. */
+@Serializable
+internal data class PendingScrobble(
+    val artist: String,
+    val track: String,
+    val album: String? = null,
+    val albumArtist: String? = null,
+    val durationSeconds: Int? = null,
+    val videoId: String? = null,
+    val startedAtEpochSeconds: Long,
+)
+
+/**
+ * Plays waiting for Last.fm or ListenBrainz, oldest first, one list per service, in a preferences
+ * file of its own: it is not in the settings backup, so a restored backup never resends another
+ * device's plays. Each list belongs to the account it was recorded for and is dropped as soon as
+ * another account asks for it, so a play never lands on the wrong profile.
+ */
+internal class ScrobbleQueue(
+    private val store: DataStore<Preferences>,
+) {
+    enum class Service(
+        key: String,
+    ) {
+        LASTFM("lastfm"),
+        LISTENBRAINZ("listenbrainz"),
+        ;
+
+        val account = stringPreferencesKey("${key}_account")
+        val pending = stringPreferencesKey("${key}_pending")
+    }
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    /** What is waiting for [account], oldest first. Another account's list is dropped first. */
+    suspend fun pending(
+        service: Service,
+        account: String,
+    ): List<PendingScrobble> {
+        val stored = store.data.first()
+        if (stored[service.account] != account) {
+            if (stored[service.pending] != null) store.edit { it.remove(service.pending) }
+            return emptyList()
+        }
+        return decode(stored[service.pending])
+    }
+
+    /** Adds [play] at the end. Past [MAX_PENDING] the oldest plays go first. */
+    suspend fun add(
+        service: Service,
+        account: String,
+        play: PendingScrobble,
+    ) {
+        store.edit { prefs ->
+            val current = if (prefs[service.account] == account) decode(prefs[service.pending]) else emptyList()
+            prefs[service.account] = account
+            prefs[service.pending] = json.encodeToString((current + play).takeLast(MAX_PENDING))
+        }
+    }
+
+    /** Removes the oldest [count] plays, the ones just sent. */
+    suspend fun dropFirst(
+        service: Service,
+        count: Int,
+    ) {
+        store.edit { prefs ->
+            val rest = decode(prefs[service.pending]).drop(count)
+            if (rest.isEmpty()) prefs.remove(service.pending) else prefs[service.pending] = json.encodeToString(rest)
+        }
+    }
+
+    private fun decode(text: String?): List<PendingScrobble> =
+        text?.let { runCatching { json.decodeFromString<List<PendingScrobble>>(it) }.getOrNull() }.orEmpty()
+
+    companion object {
+        /** About a day of nonstop listening; offline longer than that, the oldest plays go. */
+        const val MAX_PENDING = 500
+    }
+}

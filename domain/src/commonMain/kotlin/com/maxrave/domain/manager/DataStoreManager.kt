@@ -161,6 +161,14 @@ interface DataStoreManager {
 
     suspend fun setRadioAudioOnly(audioOnly: Boolean)
 
+    /**
+     * Whether radios and the queue Endless queue extends skip songs by channels on AiSList.
+     * Scoped like [radioAudioOnly]: a playlist or album the user picked plays what it contains.
+     */
+    val skipAiArtists: Flow<String>
+
+    suspend fun setSkipAiArtists(skip: Boolean)
+
     val playerVolume: Flow<Float>
 
     suspend fun setPlayerVolume(volume: Float)

@@ -1,5 +1,7 @@
 package com.maxrave.data.scrobble
 
+import com.maxrave.data.dataStore.createLocalDataStore
+import com.maxrave.data.scrobble.ScrobbleQueue.Service
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.logger.Logger
@@ -9,12 +11,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.simpmusic.lastfm.LastfmOutcome
+import org.simpmusic.lastfm.LastfmScrobble
 import org.simpmusic.lastfm.LastfmTrack
+import org.simpmusic.lastfm.MAX_SCROBBLE_BATCH
 import org.simpmusic.lastfm.isLastfmAvailable
 import org.simpmusic.lastfm.scrobble
+import org.simpmusic.lastfm.scrobbleBatch
 import org.simpmusic.lastfm.updateNowPlaying
 import org.simpmusic.listenbrainz.ListenBrainzOutcome
 import org.simpmusic.listenbrainz.ListenBrainzTrack
+import org.simpmusic.listenbrainz.MAX_IMPORT_BATCH
+import org.simpmusic.listenbrainz.submitImport
 import org.simpmusic.listenbrainz.submitListen
 import org.simpmusic.listenbrainz.submitPlayingNow
 import kotlin.time.Clock
@@ -41,6 +48,15 @@ class Scrobbler(
     private val scrobbleAfterSeconds = 240
 
     private val mutex = Mutex()
+
+    // shortcut: built here rather than injected because each player handler makes exactly one
+    // Scrobbler, so there is one per process, which is what DataStore requires of a file. A second
+    // Scrobbler in the same process would need this moved into a Koin single.
+    private val queue = ScrobbleQueue(createLocalDataStore("scrobble_queue"))
+
+    /** One send per service at a time, so the queue is never read and sent twice. */
+    private val lastfmSend = Mutex()
+    private val listenBrainzSend = Mutex()
 
     private var currentVideoId: String? = null
     private var currentSong: SongEntity? = null
@@ -115,24 +131,98 @@ class Scrobbler(
             startedAt = startedAtEpochSeconds
         }
 
+        val pending = song.toPendingScrobble(startedAt)
         coroutineScope {
             launch {
                 val sessionKey = lastfmSessionKeyOrNull() ?: return@launch
-                val track = song.toLastfmTrack()
-                when (val outcome = scrobble(sessionKey = sessionKey, track = track, startedAtEpochSeconds = startedAt)) {
-                    is LastfmOutcome.Ok -> Logger.d(TAG, "Last.fm scrobbled: ${track.artist} - ${track.track}")
-                    is LastfmOutcome.Ignored ->
-                        // Codes 1 and 2 mean Last.fm filtered the artist or track name, which is how bad
-                        // metadata surfaces — worth a loud log rather than a silent drop.
-                        Logger.w(TAG, "Last.fm scrobble ignored (${outcome.code}): ${outcome.message}")
-                    is LastfmOutcome.Error -> handleLastfmError(outcome, "track.scrobble")
+                val account = dataStoreManager.lastfmUsername.first()
+                lastfmSend.withLock {
+                    // Cached plays go first, as Last.fm's scrobbling guide asks; while they cannot be
+                    // sent, this one would not get through either, so it joins them.
+                    if (!flushLastfm(sessionKey, account)) {
+                        queue.add(Service.LASTFM, account, pending)
+                        return@withLock
+                    }
+                    val track = song.toLastfmTrack()
+                    when (val outcome = scrobble(sessionKey = sessionKey, track = track, startedAtEpochSeconds = startedAt)) {
+                        is LastfmOutcome.Ok -> Logger.d(TAG, "Last.fm scrobbled: ${track.artist} - ${track.track}")
+                        is LastfmOutcome.Ignored ->
+                            // Codes 1 and 2 mean Last.fm filtered the artist or track name, which is how bad
+                            // metadata surfaces — worth a loud log rather than a silent drop.
+                            Logger.w(TAG, "Last.fm scrobble ignored (${outcome.code}): ${outcome.message}")
+                        is LastfmOutcome.Error -> {
+                            if (outcome.isWorthRetrying) {
+                                queue.add(Service.LASTFM, account, pending)
+                                Logger.w(TAG, "Last.fm scrobble kept for later (${outcome.code}): ${outcome.message}")
+                            }
+                            handleLastfmError(outcome, "track.scrobble")
+                        }
+                    }
                 }
             }
             launch {
                 val token = listenBrainzTokenOrNull() ?: return@launch
-                val track = song.toListenBrainzTrack()
-                handleListenBrainz(submitListen(token, track, startedAt), track, "single")
+                val account = dataStoreManager.listenBrainzUsername.first()
+                listenBrainzSend.withLock {
+                    if (!flushListenBrainz(token, account)) {
+                        queue.add(Service.LISTENBRAINZ, account, pending)
+                        return@withLock
+                    }
+                    val track = song.toListenBrainzTrack()
+                    val outcome = submitListen(token, track, startedAt)
+                    if (outcome is ListenBrainzOutcome.Error && outcome.retryable) {
+                        queue.add(Service.LISTENBRAINZ, account, pending)
+                        Logger.w(TAG, "ListenBrainz listen kept for later: ${outcome.message}")
+                    }
+                    handleListenBrainz(outcome, track, "single")
+                }
             }
+        }
+    }
+
+    /**
+     * Sends Last.fm the plays it missed, oldest first, 50 at a time. False while they still cannot
+     * be sent (offline, Last.fm down, the session rejected); a batch Last.fm calls malformed is
+     * dropped, since sending it again would fail the same way.
+     */
+    private suspend fun flushLastfm(
+        sessionKey: String,
+        account: String,
+    ): Boolean {
+        while (true) {
+            val batch = queue.pending(Service.LASTFM, account).take(MAX_SCROBBLE_BATCH)
+            if (batch.isEmpty()) return true
+            val outcome = scrobbleBatch(sessionKey, batch.map { it.toLastfmScrobble() })
+            if (outcome is LastfmOutcome.Error) {
+                handleLastfmError(outcome, "track.scrobble (${batch.size} cached)")
+                if (outcome.isWorthRetrying || outcome.needsReauth) return false
+            }
+            queue.dropFirst(Service.LASTFM, batch.size)
+            Logger.i(TAG, "Last.fm: sent ${batch.size} cached scrobbles")
+        }
+    }
+
+    /** [flushLastfm] for ListenBrainz, as `import` submissions. */
+    private suspend fun flushListenBrainz(
+        token: String,
+        account: String,
+    ): Boolean {
+        while (true) {
+            val batch = queue.pending(Service.LISTENBRAINZ, account).take(MAX_IMPORT_BATCH)
+            if (batch.isEmpty()) return true
+            val outcome = submitImport(token, batch.map { it.toListenBrainzTrack() to it.startedAtEpochSeconds })
+            when (outcome) {
+                is ListenBrainzOutcome.Ok -> Logger.i(TAG, "ListenBrainz: sent ${batch.size} cached listens")
+                is ListenBrainzOutcome.InvalidToken -> {
+                    handleListenBrainz(outcome, batch.first().toListenBrainzTrack(), "import")
+                    return false
+                }
+                is ListenBrainzOutcome.Error -> {
+                    Logger.e(TAG, "ListenBrainz import of ${batch.size} failed: ${outcome.message}")
+                    if (outcome.retryable) return false
+                }
+            }
+            queue.dropFirst(Service.LISTENBRAINZ, batch.size)
         }
     }
 
@@ -178,6 +268,29 @@ class Scrobbler(
         }
     }
 }
+
+/** No network (-1), or Last.fm offline, unavailable or rate limiting: the play is fine, the moment was not. */
+private val LastfmOutcome.Error.isWorthRetrying: Boolean get() = code == -1 || retryable
+
+private fun SongEntity.toPendingScrobble(startedAtEpochSeconds: Long): PendingScrobble =
+    PendingScrobble(
+        artist = artistName?.firstOrNull().orEmpty(),
+        track = title,
+        album = albumName,
+        albumArtist = artistName?.firstOrNull(),
+        durationSeconds = durationSeconds,
+        videoId = videoId,
+        startedAtEpochSeconds = startedAtEpochSeconds,
+    )
+
+private fun PendingScrobble.toLastfmScrobble(): LastfmScrobble =
+    LastfmScrobble(
+        track = LastfmTrack(artist = artist, track = track, album = album, albumArtist = albumArtist, durationSeconds = durationSeconds),
+        startedAtEpochSeconds = startedAtEpochSeconds,
+    )
+
+private fun PendingScrobble.toListenBrainzTrack(): ListenBrainzTrack =
+    ListenBrainzTrack(artist = artist, track = track, album = album, durationSeconds = durationSeconds, videoId = videoId)
 
 /**
  * Last.fm takes a single artist name, not SimpMusic's list.

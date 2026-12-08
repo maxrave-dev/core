@@ -12,7 +12,7 @@ import platform.Foundation.NSUserDomainMask
 // iOS takes no part in library sync; the file only exists so the shared recorder has state to read,
 // and it stays unpaired, so nothing is ever recorded.
 @OptIn(ExperimentalForeignApi::class)
-private fun documents(): String {
+internal fun documents(): String {
     val directory: NSURL? =
         NSFileManager.defaultManager.URLForDirectory(
             directory = NSDocumentDirectory,

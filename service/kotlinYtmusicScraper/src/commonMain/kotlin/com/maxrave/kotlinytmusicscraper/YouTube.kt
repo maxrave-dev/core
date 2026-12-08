@@ -919,6 +919,11 @@ class YouTube {
             ytMusic.checkForFdroidUpdate().body<FdroidResponse>()
         }
 
+    suspend fun getAiArtistBlocklist(): Result<String> =
+        runCatching {
+            ytMusic.aiArtistBlocklist().bodyAsText()
+        }
+
     /**
      * SHA-256 of our release signing certificates: F-Droid ships the APK we sign, so it pins our keys.
      * The field is either one inline value or a YAML list (`- <hex>` per line), e.g. after a key rotation.

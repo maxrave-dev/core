@@ -9,6 +9,7 @@ import com.maxrave.domain.data.entities.analytics.query.TopPlayedTracks
 import com.maxrave.domain.data.model.analytics.AnalyticsPeriodStats
 import com.maxrave.domain.data.model.analytics.DecadePlays
 import com.maxrave.domain.data.model.analytics.ListeningFingerprint
+import com.maxrave.domain.data.model.analytics.ListeningYear
 import com.maxrave.domain.repository.AnalyticsRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -19,6 +20,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDateTime
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDate
+import kotlinx.datetime.atTime
 import kotlin.math.ln
 import kotlin.math.sqrt
 import kotlin.time.ExperimentalTime
@@ -165,6 +167,17 @@ internal class AnalyticsRepositoryImpl(
                 ),
             )
         }.flowOn(Dispatchers.IO)
+
+    override suspend fun getListeningYear(year: Int): ListeningYear =
+        withContext(Dispatchers.IO) {
+            val start = LocalDate(year, 1, 1).atTime(0, 0)
+            val end = LocalDate(year, 12, 31).atTime(23, 59, 59)
+            listeningYearOf(
+                year = year,
+                plays = analyticsDatasource.getSongPlaysInRange(start, end),
+                artistFirstPlays = analyticsDatasource.getArtistFirstPlaysInRange(start, end),
+            )
+        }
 
     @OptIn(ExperimentalTime::class)
     override suspend fun getPeriodStats(

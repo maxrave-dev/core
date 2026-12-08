@@ -560,6 +560,19 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val skipAiArtists =
+        settingsDataStore.data.map { preferences ->
+            preferences[SKIP_AI_ARTISTS] ?: FALSE
+        }
+
+    override suspend fun setSkipAiArtists(skip: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[SKIP_AI_ARTISTS] = if (skip) TRUE else FALSE
+            }
+        }
+    }
+
     override val playerVolume: Flow<Float> =
         settingsDataStore.data.map { preferences ->
             preferences[PLAYER_VOLUME] ?: 1.0f
@@ -1960,6 +1973,7 @@ internal class DataStoreManagerImpl(
         val WATCH_VIDEO_INSTEAD_OF_PLAYING_AUDIO =
             stringPreferencesKey("watch_video_instead_of_playing_audio")
         val RADIO_AUDIO_ONLY = stringPreferencesKey("radio_audio_only")
+        val SKIP_AI_ARTISTS = stringPreferencesKey("skip_ai_artists")
         val VIDEO_QUALITY = stringPreferencesKey("video_quality")
         val PLAYER_VOLUME = floatPreferencesKey("player_volume")
         val SPDC = stringPreferencesKey("sp_dc")
@@ -2063,3 +2077,11 @@ internal class DataStoreManagerImpl(
 }
 
 expect fun createDataStoreInstance(): DataStore<Preferences>
+
+/**
+ * A preferences file of its own beside the settings file, for state that belongs to this install
+ * only: backups copy the settings file, never these. [name] is the file name without
+ * `.preferences_pb`. DataStore allows one instance per file, so each name is created once, by a
+ * Koin single.
+ */
+expect fun createLocalDataStore(name: String): DataStore<Preferences>

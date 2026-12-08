@@ -63,8 +63,10 @@ sealed interface ListenBrainzOutcome {
 
     data object InvalidToken : ListenBrainzOutcome
 
+    /** [retryable] when the listen never got a real answer: no network, a rate limit (429) or a 5xx. */
     data class Error(
         val message: String,
+        val retryable: Boolean = false,
     ) : ListenBrainzOutcome
 }
 
@@ -119,6 +121,18 @@ suspend fun submitListen(
     listenedAtEpochSeconds: Long,
 ): ListenBrainzOutcome = submit(token, listenPayload(track, listenedAtEpochSeconds))
 
+/** Listens this many to a request at most; ListenBrainz's own limit is 1000. */
+const val MAX_IMPORT_BATCH = 500
+
+/**
+ * Sends listens that could not be sent when they happened, as one `import` submission. Listens with
+ * a blank artist or track name are left out, as [submitListen] leaves them out.
+ */
+suspend fun submitImport(
+    token: String,
+    listens: List<Pair<ListenBrainzTrack, Long>>,
+): ListenBrainzOutcome = submit(token, importPayload(listens))
+
 private suspend fun submit(
     token: String,
     payload: JsonObject?,
@@ -134,12 +148,16 @@ private suspend fun submit(
         when {
             response.status.isSuccess() -> ListenBrainzOutcome.Ok
             response.status == HttpStatusCode.Unauthorized -> ListenBrainzOutcome.InvalidToken
-            else -> ListenBrainzOutcome.Error("HTTP ${response.status.value}: ${response.bodyAsText().take(200)}")
+            else ->
+                ListenBrainzOutcome.Error(
+                    message = "HTTP ${response.status.value}: ${response.bodyAsText().take(200)}",
+                    retryable = response.status == HttpStatusCode.TooManyRequests || response.status.value >= 500,
+                )
         }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        ListenBrainzOutcome.Error(e.message ?: e::class.simpleName.orEmpty())
+        ListenBrainzOutcome.Error(e.message ?: e::class.simpleName.orEmpty(), retryable = true)
     }
 }
 
@@ -155,24 +173,36 @@ internal fun listenPayload(
     if (track.artist.isBlank() || track.track.isBlank()) return null
     return buildJsonObject {
         put("listen_type", if (listenedAtEpochSeconds == null) "playing_now" else "single")
-        putJsonArray("payload") {
-            add(
-                buildJsonObject {
-                    listenedAtEpochSeconds?.let { put("listened_at", it) }
-                    putJsonObject("track_metadata") {
-                        put("artist_name", track.artist)
-                        put("track_name", track.track)
-                        track.album?.takeIf { it.isNotBlank() }?.let { put("release_name", it) }
-                        putJsonObject("additional_info") {
-                            track.durationSeconds?.takeIf { it > 0 }?.let { put("duration_ms", it * 1000L) }
-                            put("media_player", CLIENT_NAME)
-                            put("submission_client", CLIENT_NAME)
-                            put("music_service", "music.youtube.com")
-                            track.videoId?.let { put("origin_url", "https://music.youtube.com/watch?v=$it") }
-                        }
-                    }
-                },
-            )
-        }
+        putJsonArray("payload") { add(listenObject(track, listenedAtEpochSeconds)) }
     }
 }
+
+/** An `import` body for [listens] (track, when it started). Null when none has both names. */
+internal fun importPayload(listens: List<Pair<ListenBrainzTrack, Long>>): JsonObject? {
+    val usable = listens.filter { (track, _) -> track.artist.isNotBlank() && track.track.isNotBlank() }
+    if (usable.isEmpty()) return null
+    return buildJsonObject {
+        put("listen_type", "import")
+        putJsonArray("payload") { usable.forEach { (track, at) -> add(listenObject(track, at)) } }
+    }
+}
+
+private fun listenObject(
+    track: ListenBrainzTrack,
+    listenedAtEpochSeconds: Long?,
+): JsonObject =
+    buildJsonObject {
+        listenedAtEpochSeconds?.let { put("listened_at", it) }
+        putJsonObject("track_metadata") {
+            put("artist_name", track.artist)
+            put("track_name", track.track)
+            track.album?.takeIf { it.isNotBlank() }?.let { put("release_name", it) }
+            putJsonObject("additional_info") {
+                track.durationSeconds?.takeIf { it > 0 }?.let { put("duration_ms", it * 1000L) }
+                put("media_player", CLIENT_NAME)
+                put("submission_client", CLIENT_NAME)
+                put("music_service", "music.youtube.com")
+                track.videoId?.let { put("origin_url", "https://music.youtube.com/watch?v=$it") }
+            }
+        }
+    }
