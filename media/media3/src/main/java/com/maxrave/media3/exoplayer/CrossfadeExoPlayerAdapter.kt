@@ -1372,7 +1372,10 @@ internal class CrossfadeExoPlayerAdapter(
             castRemotePlayer?.let { remote ->
                 return remote.duration.takeIf { it > 0 } ?: 0L
             }
-            return currentPlayer?.duration ?: cachedDuration
+            // During a crossfade the timeline is the incoming track's, as the position poll and
+            // Desktop report it; the outgoing length made its lyrics and canvas fetch twice.
+            val timelinePlayer = if (isCrossfading) secondaryPlayer ?: currentPlayer else currentPlayer
+            return timelinePlayer?.duration ?: cachedDuration
         }
 
     override val bufferedPosition: Long
