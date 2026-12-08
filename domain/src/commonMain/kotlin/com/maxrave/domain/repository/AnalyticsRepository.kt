@@ -2,6 +2,7 @@ package com.maxrave.domain.repository
 
 import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
 import com.maxrave.domain.data.model.analytics.AnalyticsPeriodStats
+import com.maxrave.domain.data.model.analytics.ListeningYear
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedAlbum
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtist
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtistTime
@@ -87,4 +88,7 @@ interface AnalyticsRepository {
         startTimestamp: LocalDateTime,
         endTimestamp: LocalDateTime,
     ): AnalyticsPeriodStats
+
+    /** Plays per day and the milestones of one calendar year, 1 January to 31 December. */
+    suspend fun getListeningYear(year: Int): ListeningYear
 }

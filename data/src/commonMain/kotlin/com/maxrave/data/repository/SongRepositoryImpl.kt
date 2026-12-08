@@ -8,6 +8,7 @@ import com.maxrave.data.mapping.toYouTubeComment
 import com.maxrave.data.mapping.toYouTubeCommentsPage
 import com.maxrave.data.mapping.toSongItemForDownload
 import com.maxrave.data.mapping.toWatchEndpoint
+import com.maxrave.data.radio.AiArtistFilter
 import com.maxrave.domain.data.entities.QueueEntity
 import com.maxrave.domain.data.entities.DownloadState
 import com.maxrave.domain.data.entities.SongEntity
@@ -28,6 +29,7 @@ import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.YouTubeLikeStatus
 import com.maxrave.domain.utils.isLive
+import com.maxrave.domain.utils.isEndlessQueueId
 import com.maxrave.domain.utils.isRadioQueueId
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.kotlinytmusicscraper.models.SongItem
@@ -62,6 +64,7 @@ internal class SongRepositoryImpl(
     private val dataStoreManager: DataStoreManager,
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
+    private val aiArtistFilter: AiArtistFilter,
 ) : SongRepository {
     override fun getAllSongs(limit: Int): Flow<List<SongEntity>> =
         flow {
@@ -444,6 +447,14 @@ internal class SongRepositoryImpl(
         return songs.ifEmpty { this }
     }
 
+    /**
+     * Drops songs by AI channels from a radio, or from the radio Endless queue extends a queue with,
+     * while that setting is on. Takes [isEndlessQueueId] rather than [isRadioQueueId]: a curated
+     * `RDCLAK…` mix is a finite playlist, and playlists play what they contain.
+     */
+    private suspend fun List<SongItem>.skipAiArtists(isRadio: Boolean): List<SongItem> =
+        if (isRadio) aiArtistFilter.skipAiArtists(this) { song -> song.artists.map { it.name } } else this
+
     override fun getContinueTrack(
         playlistId: String,
         continuation: String,
@@ -472,7 +483,11 @@ internal class SongRepositoryImpl(
                             // own playlistId.
                             val isRadio =
                                 playlistId.startsWith("RRDAMVM") || playlistId.isRadioQueueId()
-                            data.addAll(next.items.preferAudioWhenRadioAudioOnly(isRadio))
+                            data.addAll(
+                                next.items
+                                    .preferAudioWhenRadioAudioOnly(isRadio)
+                                    .skipAiArtists(playlistId.startsWith("RRDAMVM") || playlistId.isEndlessQueueId()),
+                            )
                             newContinuation = next.continuation
                             emit(Pair(data.toListTrack(), newContinuation))
                         }.onFailure { exception ->
@@ -504,7 +519,8 @@ internal class SongRepositoryImpl(
                                 values.getPlaylistContinuation()
                             emit(
                                 Pair<ArrayList<Track>?, String?>(
-                                    dataMore.toListTrack(),
+                                    // A radio opened as a page pages through here, not the branch above.
+                                    dataMore.skipAiArtists(playlistId.isEndlessQueueId()).toListTrack(),
                                     newContinuation,
                                 ),
                             )
@@ -664,7 +680,8 @@ internal class SongRepositoryImpl(
                                 .filter { it.id != videoId }
                                 .toSet()
                                 .toList()
-                                .preferAudioWhenRadioAudioOnly(isRadio = true),
+                                .preferAudioWhenRadioAudioOnly(isRadio = true)
+                                .skipAiArtists(isRadio = true),
                         )
                         val nextContinuation = next.continuation
                         emit(Resource.Success<Pair<List<Track>, String?>>(Pair(data.toListTrack().toList(), nextContinuation)))
@@ -753,9 +770,10 @@ internal class SongRepositoryImpl(
                     .next(endpoint.toWatchEndpoint())
                     .onSuccess { next ->
                         val items =
-                            next.items.preferAudioWhenRadioAudioOnly(
-                                isRadio = endpoint.playlistId?.isRadioQueueId() == true,
-                            )
+                            next.items
+                                .preferAudioWhenRadioAudioOnly(
+                                    isRadio = endpoint.playlistId?.isRadioQueueId() == true,
+                                ).skipAiArtists(isRadio = endpoint.playlistId?.isEndlessQueueId() == true)
                         emit(Resource.Success(Pair(items.toListTrack(), next.continuation)))
                     }.onFailure {
                         it.printStackTrace()

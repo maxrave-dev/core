@@ -83,6 +83,8 @@ kotlin {
                 // application id (only Full builds do).
                 implementation(projects.discord)
                 implementation(projects.listenTogether)
+                // ListenBrainz needs no app secret, so every build carries it.
+                implementation(projects.listenbrainz)
 
                 // Last.fm (gated: real scrobbler for full builds, no-op stub for FOSS builds)
                 if (isFullBuild) {

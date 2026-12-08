@@ -161,6 +161,14 @@ interface DataStoreManager {
 
     suspend fun setRadioAudioOnly(audioOnly: Boolean)
 
+    /**
+     * Whether radios and the queue Endless queue extends skip songs by channels on AiSList.
+     * Scoped like [radioAudioOnly]: a playlist or album the user picked plays what it contains.
+     */
+    val skipAiArtists: Flow<String>
+
+    suspend fun setSkipAiArtists(skip: Boolean)
+
     val playerVolume: Flow<Float>
 
     suspend fun setPlayerVolume(volume: Float)
@@ -622,6 +630,21 @@ interface DataStoreManager {
 
     suspend fun setLastfmScrobbleEnabled(enabled: Boolean)
 
+    /** ListenBrainz user token, pasted from listenbrainz.org/settings. Valid until the user resets it there. */
+    val listenBrainzToken: Flow<String>
+
+    /** The ListenBrainz username the token belongs to, kept only so settings can show it. */
+    val listenBrainzUsername: Flow<String>
+
+    suspend fun setListenBrainzSession(
+        token: String,
+        username: String,
+    )
+
+    val listenBrainzScrobbleEnabled: Flow<String>
+
+    suspend fun setListenBrainzScrobbleEnabled(enabled: Boolean)
+
     val localTrackingEnabled: Flow<String>
 
     suspend fun setLocalTrackingEnabled(enabled: Boolean)
@@ -703,9 +726,15 @@ interface DataStoreManager {
         const val AI_PROVIDER_OPENAI = "openai"
         const val AI_PROVIDER_CUSTOM_OPENAI = "custom_openai"
 
+        /** Kilo's gateway: lyrics translation works with no key, and it has a default model. */
+        const val AI_PROVIDER_KILO = "kilo"
+
+        /** Kilo's own router over its free models, the one model that needs no account. */
+        const val AI_KILO_MODEL = "kilo-auto/free"
+
         /**
          * OpenAI-compatible providers the AI client has a preset base URL for, as stored setting →
-         * provider name. None has a default model, so Settings asks for a model ID.
+         * provider name. None but [AI_PROVIDER_KILO] has a default model, so Settings asks for a model ID.
          */
         val AI_PROVIDER_PRESETS: Map<String, String> =
             linkedMapOf(
@@ -718,6 +747,7 @@ interface DataStoreManager {
                 "fireworks" to "Fireworks AI",
                 "cerebras" to "Cerebras",
                 "anthropic" to "Anthropic",
+                AI_PROVIDER_KILO to "Kilo (free, no API key)",
             )
 
         const val LOCAL_PLAYLIST_FILTER_OLDER_FIRST = "older_first"

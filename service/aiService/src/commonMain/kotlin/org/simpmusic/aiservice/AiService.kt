@@ -14,6 +14,10 @@ import com.maxrave.domain.data.model.metadata.Lyrics
 import com.maxrave.domain.data.model.taste.TasteException
 import com.maxrave.domain.data.model.taste.TasteInput
 import com.maxrave.domain.data.model.taste.TasteReading
+import com.maxrave.domain.manager.DataStoreManager
+import io.ktor.client.plugins.api.Send
+import io.ktor.client.plugins.api.createClientPlugin
+import io.ktor.http.HttpHeaders
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
@@ -42,7 +46,19 @@ class AiService(
         }
     private val openAI: OpenAI by lazy {
         val presetHost = aiHost.presetHost
-        if (presetHost != null) {
+        if (presetHost != null && apiKey.isEmpty()) {
+            // Only Kilo gets here (AiClient builds no service without a key otherwise). Its free
+            // models take anonymous calls, i.e. no Authorization header at all, while the library
+            // always sends "Bearer <token>" and Kilo refuses an empty one as invalid_token.
+            OpenAI(
+                OpenAIConfig(
+                    token = apiKey,
+                    timeout = REQUEST_TIMEOUT,
+                    host = presetHost,
+                    httpClientConfig = { install(DropEmptyBearer) },
+                ),
+            )
+        } else if (presetHost != null) {
             OpenAI(host = presetHost, token = apiKey, timeout = REQUEST_TIMEOUT)
         } else {
             val baseUrl = customBaseUrl ?: "https://api.openai.com/v1/"
@@ -66,6 +82,7 @@ class AiService(
             when (aiHost) {
                 AIHost.GEMINI -> ModelId("gemini-2.0-flash")
                 AIHost.OPENAI, AIHost.CUSTOM_OPENAI -> ModelId("gpt-4o")
+                AIHost.KILO -> ModelId(DataStoreManager.AI_KILO_MODEL)
                 else -> throw TasteException(TasteException.Kind.NOT_CONFIGURED, message = "No model ID set for ${aiHost.name}")
             }
         }
@@ -224,6 +241,7 @@ class AiService(
      * key/value list. DeepSeek takes only `json_object`; Groq, Mistral, xAI, Fireworks, Cerebras
      * and OpenRouter document it for every model, while `json_schema` is per model on most of
      * them. Together documents `json_schema` only; the custom endpoint keeps the format it had.
+     * Kilo takes `json_object`, and refuses the open `json_schema` (no `properties`) with a 400.
      */
     private val translationFormat: ChatResponseFormat
         get() =
@@ -237,7 +255,7 @@ class AiService(
                 }
 
                 AIHost.DEEPSEEK, AIHost.GROQ, AIHost.MISTRAL, AIHost.XAI, AIHost.FIREWORKS,
-                AIHost.CEREBRAS, AIHost.OPENROUTER,
+                AIHost.CEREBRAS, AIHost.OPENROUTER, AIHost.KILO,
                 -> {
                     ChatResponseFormat.JsonObject
                 }
@@ -373,6 +391,9 @@ enum class AIHost(
     FIREWORKS(OpenAIHost.Fireworks),
     CEREBRAS(OpenAIHost.Cerebras),
     ANTHROPIC(OpenAIHost.Anthropic),
+
+    /** Works with no key: free models only, 200 requests an hour per IP (kilo.ai/docs/gateway/authentication). */
+    KILO(OpenAIHost(baseUrl = "https://ai-gateway.kilo.ai/api/v1/")),
     ;
 
     companion object {
@@ -380,3 +401,17 @@ enum class AIHost(
         fun fromSetting(provider: String): AIHost = entries.firstOrNull { it.name.equals(provider, ignoreCase = true) } ?: GEMINI
     }
 }
+
+/**
+ * Removes the `Authorization: Bearer ` the library's Auth plugin adds for an empty token, so the
+ * call goes out anonymous. Auth adds it while building the request; this runs later, at send.
+ */
+private val DropEmptyBearer =
+    createClientPlugin("DropEmptyBearer") {
+        on(Send) { request ->
+            if (request.headers[HttpHeaders.Authorization]?.removePrefix("Bearer")?.isBlank() == true) {
+                request.headers.remove(HttpHeaders.Authorization)
+            }
+            proceed(request)
+        }
+    }

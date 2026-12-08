@@ -6,9 +6,11 @@ import androidx.datastore.core.ReadScope
 import androidx.datastore.core.Storage
 import androidx.datastore.core.StorageConnection
 import androidx.datastore.core.WriteScope
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.PreferencesFileSerializer
+import androidx.datastore.preferences.core.emptyPreferences
 import com.maxrave.common.SETTINGS_FILENAME
 import com.maxrave.data.io.getHomeFolderPath
 import kotlinx.coroutines.sync.Mutex
@@ -23,6 +25,19 @@ actual fun createDataStoreInstance(): DataStore<Preferences> =
                     File(getHomeFolderPath(listOf(".simpmusic")), "$SETTINGS_FILENAME.preferences_pb").absoluteFile
                 },
             ),
+    )
+
+// Same storage as the settings file, for the same Windows reason (see ReadsWaitForWritesStorage).
+actual fun createLocalDataStore(name: String): DataStore<Preferences> =
+    PreferenceDataStoreFactory.create(
+        storage =
+            ReadsWaitForWritesStorage(
+                FileStorage(PreferencesFileSerializer) {
+                    File(getHomeFolderPath(listOf(".simpmusic")), "$name.preferences_pb").absoluteFile
+                },
+            ),
+        // A file that cannot be read starts over empty instead of failing every write to it.
+        corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
     )
 
 /**

@@ -744,6 +744,12 @@ class Ytmusic {
             "https://raw.githubusercontent.com/f-droid/fdroiddata/master/metadata/com.maxrave.simpmusic.yml",
         )
 
+    /** AiSList's high-confidence list of AI channels, one `@handle` per line (CC BY-NC 4.0). */
+    suspend fun aiArtistBlocklist() =
+        httpClient.get(
+            "https://raw.githubusercontent.com/Override92/AiSList/main/AiSList/aislist_blocklist.txt",
+        )
+
     suspend fun playlist(playlistId: String) =
         httpClient.post("browse") {
             ytClient(WEB_REMIX, !cookie.isNullOrEmpty())

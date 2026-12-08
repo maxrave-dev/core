@@ -101,7 +101,7 @@ val repositoryModule =
         }
 
         single<PlaylistRepository>(createdAtStart = true) {
-            PlaylistRepositoryImpl(get(), get(), get())
+            PlaylistRepositoryImpl(get(), get(), get(), get())
         }
 
         single<PodcastRepository>(createdAtStart = true) {
@@ -113,7 +113,7 @@ val repositoryModule =
         }
 
         single<SongRepository>(createdAtStart = true) {
-            SongRepositoryImpl(get(), get(), get())
+            SongRepositoryImpl(get(), get(), get(), get())
         }
 
         single<StreamRepository>(createdAtStart = true) {

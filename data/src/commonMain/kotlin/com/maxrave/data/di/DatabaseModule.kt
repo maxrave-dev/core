@@ -6,12 +6,14 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.maxrave.data.dataStore.DataStoreManagerImpl
 import com.maxrave.data.dataStore.createDataStoreInstance
+import com.maxrave.data.dataStore.createLocalDataStore
 import com.maxrave.data.db.Converters
 import com.maxrave.data.db.MusicDatabase
 import com.maxrave.data.db.SyncDao
 import com.maxrave.data.librarysync.SyncChangeRecorder
 import com.maxrave.data.librarysync.SyncPrefs
 import com.maxrave.data.librarysync.createLibrarySyncDataStore
+import com.maxrave.data.radio.AiArtistFilter
 import com.maxrave.data.db.datasource.AnalyticsDatasource
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.db.getDatabaseBuilder
@@ -76,6 +78,11 @@ val databaseModule =
         // Move YouTube from Singleton to Koin DI
         single(createdAtStart = true) {
             YouTube()
+        }
+
+        // AiSList, cached in its own file outside the settings backup (see AiArtistFilter).
+        single(createdAtStart = true) {
+            AiArtistFilter(get<YouTube>(), get<DataStoreManager>(), createLocalDataStore("ai_artist_list"))
         }
 
         single(createdAtStart = true) {

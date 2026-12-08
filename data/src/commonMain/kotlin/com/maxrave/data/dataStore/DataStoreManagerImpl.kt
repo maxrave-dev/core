@@ -560,6 +560,19 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val skipAiArtists =
+        settingsDataStore.data.map { preferences ->
+            preferences[SKIP_AI_ARTISTS] ?: FALSE
+        }
+
+    override suspend fun setSkipAiArtists(skip: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[SKIP_AI_ARTISTS] = if (skip) TRUE else FALSE
+            }
+        }
+    }
+
     override val playerVolume: Flow<Float> =
         settingsDataStore.data.map { preferences ->
             preferences[PLAYER_VOLUME] ?: 1.0f
@@ -1801,6 +1814,43 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val listenBrainzToken: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[LISTENBRAINZ_TOKEN] ?: ""
+        }
+
+    override val listenBrainzUsername: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[LISTENBRAINZ_USERNAME] ?: ""
+        }
+
+    /** Written as a pair in one edit, like [setLastfmSession]; an empty token clears both. */
+    override suspend fun setListenBrainzSession(
+        token: String,
+        username: String,
+    ) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[LISTENBRAINZ_TOKEN] = token
+                settings[LISTENBRAINZ_USERNAME] = if (token.isEmpty()) "" else username
+            }
+        }
+        Logger.i("Auth", if (token.isEmpty()) "ListenBrainz: token cleared" else "ListenBrainz: token saved")
+    }
+
+    override val listenBrainzScrobbleEnabled: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[LISTENBRAINZ_SCROBBLE_ENABLED] ?: TRUE
+        }
+
+    override suspend fun setListenBrainzScrobbleEnabled(enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[LISTENBRAINZ_SCROBBLE_ENABLED] = if (enabled) TRUE else FALSE
+            }
+        }
+    }
+
     override val localTrackingEnabled: Flow<String> =
         settingsDataStore.data.map { preferences ->
             preferences[LOCAL_TRACKING_ENABLED] ?: FALSE
@@ -1923,6 +1973,7 @@ internal class DataStoreManagerImpl(
         val WATCH_VIDEO_INSTEAD_OF_PLAYING_AUDIO =
             stringPreferencesKey("watch_video_instead_of_playing_audio")
         val RADIO_AUDIO_ONLY = stringPreferencesKey("radio_audio_only")
+        val SKIP_AI_ARTISTS = stringPreferencesKey("skip_ai_artists")
         val VIDEO_QUALITY = stringPreferencesKey("video_quality")
         val PLAYER_VOLUME = floatPreferencesKey("player_volume")
         val SPDC = stringPreferencesKey("sp_dc")
@@ -2009,6 +2060,10 @@ internal class DataStoreManagerImpl(
         val LASTFM_USERNAME = stringPreferencesKey("lastfm_username")
         val LASTFM_SCROBBLE_ENABLED = stringPreferencesKey("lastfm_scrobble_enabled")
 
+        val LISTENBRAINZ_TOKEN = stringPreferencesKey("listenbrainz_token")
+        val LISTENBRAINZ_USERNAME = stringPreferencesKey("listenbrainz_username")
+        val LISTENBRAINZ_SCROBBLE_ENABLED = stringPreferencesKey("listenbrainz_scrobble_enabled")
+
         val LOCAL_TRACKING_ENABLED = stringPreferencesKey("local_tracking_enabled")
 
         val BLOG_NOTIFICATION_ENABLED = stringPreferencesKey("blog_notification_enabled")
@@ -2022,3 +2077,11 @@ internal class DataStoreManagerImpl(
 }
 
 expect fun createDataStoreInstance(): DataStore<Preferences>
+
+/**
+ * A preferences file of its own beside the settings file, for state that belongs to this install
+ * only: backups copy the settings file, never these. [name] is the file name without
+ * `.preferences_pb`. DataStore allows one instance per file, so each name is created once, by a
+ * Koin single.
+ */
+expect fun createLocalDataStore(name: String): DataStore<Preferences>

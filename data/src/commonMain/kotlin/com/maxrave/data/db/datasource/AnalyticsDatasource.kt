@@ -106,6 +106,16 @@ internal class AnalyticsDatasource(
         endTimestamp: LocalDateTime,
     ) = databaseDao.getPlaybackSamplesInRange(startTimestamp, endTimestamp)
 
+    suspend fun getSongPlaysInRange(
+        startTimestamp: LocalDateTime,
+        endTimestamp: LocalDateTime,
+    ) = databaseDao.getSongPlaysInRange(startTimestamp, endTimestamp)
+
+    suspend fun getArtistFirstPlaysInRange(
+        startTimestamp: LocalDateTime,
+        endTimestamp: LocalDateTime,
+    ) = databaseDao.getArtistFirstPlaysInRange(startTimestamp, endTimestamp)
+
     suspend fun getDistinctTrackCountInRange(
         startTimestamp: LocalDateTime,
         endTimestamp: LocalDateTime,

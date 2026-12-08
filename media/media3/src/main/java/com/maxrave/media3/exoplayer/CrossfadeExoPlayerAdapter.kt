@@ -1,5 +1,6 @@
 package com.maxrave.media3.exoplayer
 
+import androidx.media3.datasource.HttpDataSource
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioDeviceInfo
@@ -1372,7 +1373,10 @@ internal class CrossfadeExoPlayerAdapter(
             castRemotePlayer?.let { remote ->
                 return remote.duration.takeIf { it > 0 } ?: 0L
             }
-            return currentPlayer?.duration ?: cachedDuration
+            // During a crossfade the timeline is the incoming track's, as the position poll and
+            // Desktop report it; the outgoing length made its lyrics and canvas fetch twice.
+            val timelinePlayer = if (isCrossfading) secondaryPlayer ?: currentPlayer else currentPlayer
+            return timelinePlayer?.duration ?: cachedDuration
         }
 
     override val bufferedPosition: Long
@@ -1694,6 +1698,12 @@ internal class CrossfadeExoPlayerAdapter(
                     },
                 errorCodeName = error.errorCodeName,
                 message = error.message,
+                cause = error,
+                httpCode =
+                    generateSequence<Throwable>(error) { it.cause }
+                        .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                        .firstOrNull()
+                        ?.responseCode,
             )
         Logger.e(TAG, "Playback error: ${error.message}")
         listeners.forEach { it.onPlayerError(genericError) }

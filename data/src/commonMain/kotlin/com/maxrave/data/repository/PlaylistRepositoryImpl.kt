@@ -5,6 +5,7 @@ import com.maxrave.data.extension.getFullDataFromDB
 import com.maxrave.data.mapping.toListTrack
 import com.maxrave.data.mapping.toTrack
 import com.maxrave.data.mapping.toYouTubeWatchEndpoint
+import com.maxrave.data.radio.AiArtistFilter
 import com.maxrave.data.parser.parseLibraryPlaylist
 import com.maxrave.data.parser.parseNextLibraryPlaylist
 import com.maxrave.data.parser.parsePlaylistData
@@ -50,6 +51,7 @@ internal class PlaylistRepositoryImpl(
     private val dataStoreManager: DataStoreManager,
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
+    private val aiArtistFilter: AiArtistFilter,
 ) : PlaylistRepository {
     override fun getAllPlaylists(limit: Int): Flow<List<PlaylistEntity>> =
         flow {
@@ -142,8 +144,10 @@ internal class PlaylistRepositoryImpl(
             // answers with no tracks, while /next plays it. Such an id falls through to /next.
             if (radioId.isRadioMix()) {
                 val browsed = getRDATRadioData(radioId, viewString).firstOrNull()
-                if (browsed is Resource.Success && !browsed.data?.first?.tracks.isNullOrEmpty()) {
-                    emit(browsed)
+                val page = browsed?.data
+                if (browsed is Resource.Success && page != null && page.first.tracks.isNotEmpty()) {
+                    val tracks = aiArtistFilter.skipAiArtists(page.first.tracks) { track -> track.artists.orEmpty().map { it.name } }
+                    emit(Resource.Success(page.copy(first = page.first.copy(tracks = tracks))))
                     return@flow
                 }
             }
@@ -174,7 +178,11 @@ internal class PlaylistRepositoryImpl(
                                     count = 3
                                 }
                         }
-                        val listTrackResult = data.toListTrack()
+                        // The seed track is added after this, so a radio started from an AI song keeps it.
+                        val listTrackResult =
+                            aiArtistFilter
+                                .skipAiArtists(data.toList()) { song -> song.artists.map { it.name } }
+                                .toListTrack()
                         if (originalTrack != null) {
                             listTrackResult.add(0, originalTrack.toTrack())
                         }

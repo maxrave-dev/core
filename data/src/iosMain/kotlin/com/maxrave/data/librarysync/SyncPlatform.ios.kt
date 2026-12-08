@@ -17,7 +17,7 @@ import platform.Foundation.NSUserDomainMask
 // The iPhone pairs with the Desktop as an Android phone does. The pairing file is beside the settings
 // file and, like it, never part of a backup.
 @OptIn(ExperimentalForeignApi::class)
-private fun documents(): String {
+internal fun documents(): String {
     val directory: NSURL? =
         NSFileManager.defaultManager.URLForDirectory(
             directory = NSDocumentDirectory,

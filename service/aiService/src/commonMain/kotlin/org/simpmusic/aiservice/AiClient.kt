@@ -37,10 +37,14 @@ class AiClient {
 
     private fun rebuildAiService() {
         aiService =
-            if (apiKey != null) {
+            if (host == AIHost.KILO) {
+                // Keyless free tier only. Picking Kilo in Settings clears the shared key and sets its model;
+                // pinning both here also covers a key that comes back with a restored backup.
+                AiService(aiHost = host, apiKey = "")
+            } else if (apiKey != null) {
                 AiService(
                     aiHost = host,
-                    apiKey = apiKey!!,
+                    apiKey = apiKey.orEmpty(),
                     customModelId = customModelId,
                     customBaseUrl = customBaseUrl,
                     customHeaders = customHeaders,
@@ -93,6 +97,9 @@ class AiClient {
      * above never see this library's own exception types.
      */
     suspend fun describeTaste(input: TasteInput): Result<TasteReading> {
+        // The taste prompt carries listening history, and Kilo's keyless free tier may route to
+        // providers that log prompts (kilo.ai/docs), so it only ever goes out under the user's own key.
+        if (apiKey.isNullOrEmpty() || host == AIHost.KILO) return Result.failure(TasteException(TasteException.Kind.NOT_CONFIGURED))
         val service = aiService ?: return Result.failure(TasteException(TasteException.Kind.NOT_CONFIGURED))
         return try {
             Result.success(service.describeTaste(input))

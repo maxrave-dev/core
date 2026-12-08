@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.annotation.DrawableRes
 import androidx.core.net.toUri
 import androidx.media3.common.C
@@ -54,6 +55,7 @@ import com.maxrave.domain.utils.toListTrack
 import com.maxrave.domain.utils.toPlaylistEntity
 import com.maxrave.domain.utils.toSongEntity
 import com.maxrave.domain.utils.toTrack
+import com.maxrave.domain.utils.trackMatchScore
 import com.maxrave.logger.Logger
 import com.maxrave.media3.R
 import com.maxrave.media3.extension.toMediaItem
@@ -598,13 +600,13 @@ internal class SimpleMediaSessionCallback(
         }
 
     /**
-     * Something tapped in the car. The queue is loaded through [MediaPlayerHandler], and the session
-     * gets an empty item list back, as it always has. When nothing could be found to play, the
-     * future fails instead: Media3 then leaves the player alone (the legacy Android Auto path drops
-     * the request, newer controllers get ERROR_UNKNOWN). Media3 applies even an empty list to the
-     * player, and for that case it cleared the playlist under a player still in use: the FOSS build
-     * kept playing the previous song, the Full build crashed in CastPlayer with "Empty playlist only
-     * allowed in STATE_IDLE or STATE_ENDED" (Sentry ANDROID-EER).
+     * Something tapped in the car, or asked for by voice ([playFromVoice]). The queue is loaded through
+     * [MediaPlayerHandler], and the session gets an empty item list back, as it always has. When nothing
+     * could be found to play, the future fails instead: Media3 then leaves the player alone (the legacy
+     * Android Auto path drops the request, newer controllers get ERROR_UNKNOWN). Media3 applies even an
+     * empty list to the player, and for that case it cleared the playlist under a player still in use: the
+     * FOSS build kept playing the previous song, the Full build crashed in CastPlayer with "Empty playlist
+     * only allowed in STATE_IDLE or STATE_ENDED" (Sentry ANDROID-EER).
      */
     @UnstableApi
     override fun onSetMediaItems(
@@ -614,17 +616,71 @@ internal class SimpleMediaSessionCallback(
         startIndex: Int,
         startPositionMs: Long,
     ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
-        val mediaId = mediaItems.firstOrNull()?.mediaId
+        val item = mediaItems.firstOrNull()
+        val mediaId = item?.mediaId
+        // "Play X" said to the assistant arrives as an item with no media id and no link, only words.
+        val spoken = item?.requestMetadata?.takeIf { mediaId.isNullOrEmpty() && it.mediaUri == null }
         return Futures.transformAsync(
-            scope.future { if (playFromCar(mediaId)) MediaSession.MediaItemsWithStartPosition(emptyList(), startIndex, startPositionMs) else null },
+            scope.future {
+                val playing = if (spoken != null) playFromVoice(spoken) else playFromCar(mediaId)
+                if (playing) MediaSession.MediaItemsWithStartPosition(emptyList(), startIndex, startPositionMs) else null
+            },
             { result ->
                 result?.let { Futures.immediateFuture(it) } ?: run {
-                    Logger.w(TAG, "onSetMediaItems: nothing to play for $mediaId")
+                    Logger.w(TAG, "onSetMediaItems: nothing loaded for $mediaId")
                     Futures.immediateFailedFuture<MediaSession.MediaItemsWithStartPosition>(IllegalStateException("Nothing to play for $mediaId"))
                 }
             },
             MoreExecutors.directExecutor(),
         )
+    }
+
+    /**
+     * Plays what the user asked the car's assistant (Gemini) for: a playlist of theirs when the words are
+     * its name, otherwise the song that matches best, as its radio. Nothing named ("play music") resumes
+     * the queue, or plays Favorites when there is none to resume.
+     */
+    private suspend fun playFromVoice(request: MediaItem.RequestMetadata): Boolean {
+        val query = request.searchQuery.orEmpty().trim()
+
+        fun extra(key: String) = request.extras?.getString(key)?.ifBlank { null }
+
+        Logger.i(TAG, "Voice request: \"$query\", extras ${request.extras?.keySet()}")
+        if (query.isEmpty()) {
+            scope.launch {
+                if (!mediaPlayerHandler.restoreQueueAndPlay()) playFromCar("$FAVORITE/$PLAY_ALL")
+            }
+            // Not a success: Media3 would then apply its empty list over the queue being resumed.
+            return false
+        }
+
+        val name = extra(MediaStore.EXTRA_MEDIA_PLAYLIST) ?: query
+        val playlist =
+            when {
+                name.equals(context.getString(R.string.favorites), ignoreCase = true) -> FAVORITE
+                name.equals(context.getString(R.string.downloaded), ignoreCase = true) -> DOWNLOADED
+                else ->
+                    localPlaylistRepository
+                        .getAllLocalPlaylists()
+                        .first()
+                        .firstOrNull { it.title.equals(name, ignoreCase = true) }
+                        ?.let { "$PLAYLIST/${it.id}" }
+            }
+        // An empty playlist plays nothing, so the words are then searched as a song.
+        if (playlist != null && playFromCar("$playlist/$PLAY_ALL")) return true
+
+        val tracks = searchRepository.getSearchDataSong(query).lastOrNull()?.data?.toListTrack().orEmpty()
+        val title = extra(MediaStore.EXTRA_MEDIA_TITLE)
+        val artists = listOfNotNull(extra(MediaStore.EXTRA_MEDIA_ARTIST))
+        val track =
+            if (title == null) {
+                // The words may hold the artist too ("Hotel California Eagles"), and matching those against
+                // titles favours covers that name the original artist. YouTube's own first result is better.
+                tracks.firstOrNull()
+            } else {
+                tracks.maxByOrNull { trackMatchScore(title, artists, it.title, it.artists.toListName()) }
+            }
+        return playRadio(track ?: return false)
     }
 
     /** Loads the queue for [mediaId], a path built by [onGetChildren] or [onGetSearchResult]; false when there is nothing to play. */

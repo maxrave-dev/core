@@ -2192,6 +2192,8 @@ class MpvPlayerAdapter(
                     // screen (the "black video until next/prev" bug).
                     localCurrentMediaItemIndex = nextIndex
                     unpinCurrent()
+                    // The incoming track's length, 0 until mpv knows it; the outgoing one must not stand in for it.
+                    cachedDuration = nextPlayer.length.coerceAtLeast(0L)
                     _currentVideoFrames.value = nextPlayer.videoFrames
                     notifyListeners {
                         onMediaItemTransition(

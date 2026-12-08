@@ -29,6 +29,12 @@ data class SongPlaySample(
     @ColumnInfo(name = "listenedSecond") val listenedSecond: Long,
 )
 
+/** When an artist was first played inside a span. [timestamp] is a `LocalDateTime` as in [PlaybackSample]. */
+data class ArtistFirstPlay(
+    @ColumnInfo(name = "channelId") val channelId: String,
+    @ColumnInfo(name = "timestamp") val timestamp: LocalDateTime,
+)
+
 /**
  * Plays whose album carries a release year, bucketed by decade.
  *
