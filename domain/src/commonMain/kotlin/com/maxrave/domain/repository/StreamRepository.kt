@@ -60,4 +60,7 @@ interface StreamRepository {
      * describes one extraction rather than the format row, which outlives it in the cache.
      */
     fun getExtractSource(videoId: String): String?
+
+    /** The two-letter country YouTube places this connection in (VPN included), or null when it cannot be read. */
+    suspend fun getYouTubeCountry(): String?
 }

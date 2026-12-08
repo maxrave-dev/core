@@ -2949,7 +2949,9 @@ internal class MediaServiceHandlerImpl(
 
             else -> {
                 Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")
-                pushPlayerError(error)
+                // The tier that gave this track its stream, as the info sheet shows it.
+                val videoId = player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
+                pushPlayerError(error.copy(source = videoId?.let { streamRepository.getExtractSource(it) }))
                 if (isAppInForeground()) {
                     showToast(ToastType.PlayerError(error.errorCodeName))
                 } else {
