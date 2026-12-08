@@ -1673,11 +1673,15 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    // One instance: MiniPlayer collects this on every recomposition, and a new Flow each time
+    // restarted its DataStore collector at every progress tick.
+    private val _enableLiquidGlass =
+        settingsDataStore.data.map { preferences ->
+            preferences[LIQUID_GLASS] ?: FALSE
+        }
+
     override val enableLiquidGlass: Flow<String>
-        get() =
-            settingsDataStore.data.map { preferences ->
-                preferences[LIQUID_GLASS] ?: FALSE
-            }
+        get() = _enableLiquidGlass
 
     override suspend fun setEnableLiquidGlass(enable: Boolean) {
         withContext(Dispatchers.IO) {

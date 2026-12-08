@@ -82,6 +82,9 @@ internal class IosAudioCache(
     private val analysisJobs = mutableMapOf<String, Job>()
     private val analysisLock = Mutex()
 
+    /** One track is decoded and measured at a time. */
+    private val decodeLock = Mutex()
+
     /** Only touched from the loader's delegate callbacks, which AVFoundation runs on [loaderQueue]. */
     private val requestJobs = mutableMapOf<AVAssetResourceLoadingRequest, Job>()
 
@@ -409,8 +412,8 @@ internal class IosAudioCache(
         val job =
             analysisLock.withLock {
                 analysisJobs[videoId]?.takeIf { it.isActive } ?: scope.launch {
-                    val pcm = decode8k(source) ?: return@launch
-                    analyses.value = (analyses.value + (videoId to analyze(pcm))).let { map ->
+                    val analysis = decodeLock.withLock { decode8k(source)?.let(::analyze) } ?: return@launch
+                    analyses.value = (analyses.value + (videoId to analysis)).let { map ->
                         // Keep the most recent few; a track's analysis is cheap to rebuild from its file.
                         if (map.size > MAX_ANALYSES) map.entries.drop(map.size - MAX_ANALYSES).associate { it.key to it.value } else map
                     }

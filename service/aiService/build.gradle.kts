@@ -57,6 +57,8 @@ kotlin {
                 implementation(projects.domain)
                 implementation(libs.ktor.client.core)
                 implementation(libs.gemini.kotlin)
+                // The per-platform engine (Darwin on iOS, OkHttp elsewhere), as the other services use.
+                implementation(projects.ktorExt)
             }
         }
 

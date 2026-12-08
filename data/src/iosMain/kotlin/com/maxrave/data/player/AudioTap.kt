@@ -24,14 +24,11 @@ import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.set
 import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.value
-import platform.AVFoundation.AVMediaTypeAudio
+import platform.AVFoundation.AVAssetTrack
 import platform.AVFoundation.AVMutableAudioMix
 import platform.AVFoundation.AVMutableAudioMixInputParameters
 import platform.AVFoundation.AVPlayerItem
-import platform.AVFoundation.AVPlayerItemTrack
 import platform.AVFoundation.audioMix
-import platform.AVFoundation.mediaType
-import platform.AVFoundation.tracks
 import platform.CoreAudioTypes.AudioBuffer
 import platform.CoreAudioTypes.AudioBufferList
 import platform.CoreAudioTypes.AudioStreamBasicDescription
@@ -62,6 +59,7 @@ import kotlin.math.floor
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.tanh
+import kotlin.time.TimeSource
 
 /** Ten ISO octave centres, the same bands Android's EqualizerAudioProcessor and mpv's `equalizer` run. */
 private val EQ_BANDS_HZ = intArrayOf(31, 62, 125, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000)
@@ -154,7 +152,28 @@ internal class TrackAudioProcessor(
     private val pitchShifter = PitchShifter()
     private val eightD = EightDKernel(settings.orbit)
 
+    // A crossfade's volume and DJ sweep, worked out here per sample. Stepping AVPlayer.volume from the
+    // main thread moved it in jumps (+6 dB at a time at the start of a fade-in) whenever the main thread
+    // got round to it.
+    @Volatile private var fade: Fade? = null
+
     fun markStarted() = eightD.markStarted()
+
+    /** Silent until [startFade]: the incoming track of a crossfade, already playing but not heard yet. */
+    fun cue() {
+        fade = Fade.CUED
+    }
+
+    fun startFade(
+        durationMs: Long,
+        fadeIn: Boolean,
+    ) {
+        fade = Fade(fadeIn, durationMs.coerceAtLeast(1).toDouble(), TimeSource.Monotonic.markNow())
+    }
+
+    fun endFade() {
+        fade = null
+    }
 
     fun prepare(
         maxFrames: Int,
@@ -240,6 +259,25 @@ internal class TrackAudioProcessor(
         lastPeak = peak
         lastSourceSeconds = sourceEndSeconds
 
+        // The fade's gain at both ends of this buffer, ramped across it.
+        val currentFade = fade
+        var fadeGain = 1f
+        var fadeStep = 0f
+        if (currentFade != null) {
+            val startProgress = currentFade.progress(0.0)
+            fadeGain = currentFade.gain(startProgress)
+            fadeStep = (currentFade.gain(currentFade.progress(frames * 1000.0 / sampleRate)) - fadeGain) / frames
+            if (djFilterEnabled && currentFade.started) {
+                val sweep = IosAutoMix.sigmoid(startProgress)
+                djCutoffHz =
+                    if (djFilterType == BiquadFilter.FilterType.LOW_PASS) {
+                        IosAutoMix.exponentialInterpolate(IosAutoMix.LPF_START_HZ, IosAutoMix.LPF_END_HZ, sweep)
+                    } else {
+                        IosAutoMix.exponentialInterpolate(IosAutoMix.HPF_START_HZ, IosAutoMix.HPF_END_HZ, sweep)
+                    }
+            }
+        }
+
         applyEqualizer(frames)
         applyDelayAndReverb(frames)
         applyDjFilter(frames)
@@ -248,8 +286,9 @@ internal class TrackAudioProcessor(
         val gain = normalizeGain
 
         for (i in 0 until frames) {
-            val a = limit(left[i] * gain)
-            val b = limit(right[i] * gain)
+            val a = limit(left[i] * gain * fadeGain)
+            val b = limit(right[i] * gain * fadeGain)
+            fadeGain += fadeStep
             if (interleavedStereo) {
                 l[i * 2] = a
                 l[i * 2 + 1] = b
@@ -429,6 +468,31 @@ internal class TrackAudioProcessor(
     }
 }
 
+/** An equal-power crossfade curve on the monotonic clock; [startedAt] null holds it at its start. */
+private class Fade(
+    val fadeIn: Boolean,
+    val durationMs: Double,
+    val startedAt: TimeSource.Monotonic.ValueTimeMark?,
+) {
+    val started get() = startedAt != null
+
+    /** 0..1, [aheadMs] after now. */
+    fun progress(aheadMs: Double): Float {
+        val start = startedAt ?: return 0f
+        val elapsedMs = start.elapsedNow().inWholeMicroseconds / 1_000.0
+        return ((elapsedMs + aheadMs) / durationMs).coerceIn(0.0, 1.0).toFloat()
+    }
+
+    fun gain(progress: Float): Float {
+        val angle = progress * PI / 2
+        return (if (fadeIn) sin(angle) else cos(angle)).toFloat()
+    }
+
+    companion object {
+        val CUED = Fade(fadeIn = true, durationMs = 1.0, startedAt = null)
+    }
+}
+
 /** A growable float queue; grows while reverb settles, then only moves its contents. */
 private class FloatFifo {
     private var data = FloatArray(0)
@@ -605,18 +669,14 @@ private fun tapProcess(
 }
 
 /**
- * Puts [processor] on [item]'s audio track. Needs the item's tracks, so call it once the item is ready.
- * Returns false when the item has no audio track AVFoundation can tap (an HLS stream, for one): the
- * item then plays as it would have without effects.
+ * Puts [processor] on [item]'s audio [track], taken from the item's asset. Call it before the item goes
+ * into a player: on an item that is already playing it rebuilds the audio chain, silent for ~0.1 s.
  */
 internal fun attachAudioTap(
     item: AVPlayerItem,
+    track: AVAssetTrack,
     processor: TrackAudioProcessor,
 ): Boolean {
-    val track =
-        item.tracks
-            .mapNotNull { (it as? AVPlayerItemTrack)?.assetTrack }
-            .firstOrNull { it.mediaType == AVMediaTypeAudio } ?: return false
     val tap: MTAudioProcessingTapRef =
         memScoped {
             val callbacks = alloc<MTAudioProcessingTapCallbacks>()

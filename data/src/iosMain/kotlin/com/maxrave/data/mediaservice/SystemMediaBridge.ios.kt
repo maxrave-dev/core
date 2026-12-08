@@ -13,6 +13,8 @@ import platform.Foundation.*
 import platform.MediaPlayer.*
 import platform.UIKit.UIImage
 import kotlin.coroutines.resume
+import kotlin.math.abs
+import kotlin.time.DurationUnit
 import kotlin.time.TimeSource
 
 internal fun createSystemMediaBridge(): SystemMediaBridge = IosSystemMediaBridge()
@@ -24,8 +26,10 @@ private class IosSystemMediaBridge : SystemMediaBridge {
     private val targets = mutableListOf<Pair<MPRemoteCommand, Any>>()
     private var info = mutableMapOf<Any?, Any?>()
     private var playing = false
+    // The player's speed, from the last elapsed update; the Lock Screen runs its clock at this rate.
+    private var speed = 1.0
     private var artworkUrl: String? = null
-    private var lastElapsedPublish: TimeSource.Monotonic.ValueTimeMark? = null
+    private var publishedAt: TimeSource.Monotonic.ValueTimeMark? = null
 
     override fun initialize(): Boolean = true
 
@@ -73,7 +77,7 @@ private class IosSystemMediaBridge : SystemMediaBridge {
                 MPNowPlayingInfoPropertyPlaybackQueueIndex to info.queueIndex,
                 MPNowPlayingInfoPropertyPlaybackQueueCount to info.queueCount,
             )
-            publish()
+            publish(info.elapsedTimeSeconds)
         }
     }
 
@@ -90,15 +94,16 @@ private class IosSystemMediaBridge : SystemMediaBridge {
             if (artworkUrl != url) return@withContext
             val image = UIImage.imageWithData(data) ?: return@withContext
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(image.size) { image }
-            publish()
+            publish(systemElapsed())
         }
     }
 
     override fun updatePlaybackState(isPlaying: Boolean) {
         scope.launch {
             playing = isPlaying
-            info[MPNowPlayingInfoPropertyPlaybackRate] = if (isPlaying) 1.0 else 0.0
-            publish()
+            val elapsed = systemElapsed()
+            info[MPNowPlayingInfoPropertyPlaybackRate] = if (isPlaying) speed else 0.0
+            publish(elapsed)
         }
     }
 
@@ -111,19 +116,24 @@ private class IosSystemMediaBridge : SystemMediaBridge {
     }
 
     // Called on every progress tick. The duration is only known once the track has loaded, after
-    // updateNowPlayingInfo ran, so it rides along here; iOS extrapolates the elapsed time from the
-    // rate, so publishing once a second (or when the duration changes) is enough.
+    // updateNowPlayingInfo ran, so it rides along here. iOS runs the elapsed time itself from the last
+    // value and the rate, and every publish sends the artwork across processes again, so this publishes
+    // only when the system's clock is off: a seek, a stall, a new length or speed.
     override fun updateElapsedTime(seconds: Double, rate: Double, durationSeconds: Double) {
+        // Read on the caller's thread; the block below can wait behind a frame on the main thread,
+        // and the position has moved on by then.
+        val readAt = TimeSource.Monotonic.markNow()
         scope.launch {
+            speed = rate
+            val publishedRate = if (playing) rate else 0.0
+            val position = seconds + readAt.elapsedNow().toDouble(DurationUnit.SECONDS) * publishedRate
             val durationChanged = durationSeconds > 0 && info[MPMediaItemPropertyPlaybackDuration] != durationSeconds
-            val due = lastElapsedPublish?.let { it.elapsedNow().inWholeMilliseconds >= ELAPSED_PUBLISH_MS } ?: true
-            if (!durationChanged && !due) return@launch
+            val rateChanged = info[MPNowPlayingInfoPropertyPlaybackRate] != publishedRate
+            if (!durationChanged && !rateChanged && abs(position - systemElapsed()) < ELAPSED_DRIFT_SECONDS) return@launch
             if (durationSeconds > 0) info[MPMediaItemPropertyPlaybackDuration] = durationSeconds
             commands.changePlaybackPositionCommand.enabled = durationSeconds > 0
-            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = seconds
-            info[MPNowPlayingInfoPropertyPlaybackRate] = if (playing) rate else 0.0
-            lastElapsedPublish = TimeSource.Monotonic.markNow()
-            publish()
+            info[MPNowPlayingInfoPropertyPlaybackRate] = publishedRate
+            publish(position)
         }
     }
 
@@ -136,7 +146,18 @@ private class IosSystemMediaBridge : SystemMediaBridge {
         }
     }
 
-    private fun publish() { center.nowPlayingInfo = info.toMap() }
+    /** Where the Lock Screen's own clock stands: the last elapsed time sent, run on at the rate sent with it. */
+    private fun systemElapsed(): Double {
+        val elapsed = info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double ?: 0.0
+        val rate = info[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?: 0.0
+        return elapsed + (publishedAt?.elapsedNow()?.toDouble(DurationUnit.SECONDS) ?: 0.0) * rate
+    }
+
+    private fun publish(elapsedSeconds: Double) {
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsedSeconds
+        publishedAt = TimeSource.Monotonic.markNow()
+        center.nowPlayingInfo = info.toMap()
+    }
     override fun clearNowPlayingInfo() { scope.launch { info.clear(); artworkUrl = null; center.nowPlayingInfo = null } }
     override fun release() {
         scope.launch {
@@ -148,4 +169,5 @@ private class IosSystemMediaBridge : SystemMediaBridge {
     }
 }
 
-private const val ELAPSED_PUBLISH_MS = 1_000L
+// A whole second let every track keep its own offset of up to a second for its whole length.
+private const val ELAPSED_DRIFT_SECONDS = 0.25

@@ -2784,6 +2784,9 @@ class SharedMediaPlayerHandler(
             PlayerConstants.STATE_READY -> {
                 Logger.d(TAG, "onPlaybackStateChanged: Ready")
                 _simpleMediaState.value = SimpleMediaState.Ready(player.duration)
+                // The player knows the length from here on, and the app's timeline takes it now;
+                // paused, no progress tick would hand it to the Lock Screen.
+                updateMacOSElapsedTime()
             }
 
             else -> {
@@ -2819,6 +2822,9 @@ class SharedMediaPlayerHandler(
         if (!player.isPlaying) {
             _simpleMediaState.value = SimpleMediaState.Progress(positionMs)
         }
+        // The Lock Screen too: paused, nothing else would move its clock until play. The seek's own
+        // target, since AVPlayer may still report the old time until the seek completes.
+        updateMacOSElapsedTime(positionMs)
     }
 
     override fun onMediaItemTransition(
@@ -3228,6 +3234,7 @@ class SharedMediaPlayerHandler(
                         override fun onChangePlaybackPosition(positionSeconds: Double) {
                             Logger.d(TAG, "macOS Remote: Seek to ${positionSeconds}s")
                             coroutineScope.launch {
+                                resetPositionSmoothing()
                                 player.seekTo((positionSeconds * 1000).toLong())
                                 // Mirrors the Forward/Backward RPC refresh: a scrub moves the
                                 // position, so Discord's client-side timestamps need refreshing too.
@@ -3256,9 +3263,9 @@ class SharedMediaPlayerHandler(
                 title = songEntity.title,
                 artist = songEntity.artistName?.connectArtists() ?: "Unknown Artist",
                 album = songEntity.albumName ?: "",
-                durationSeconds = getPlayerDuration() / 1000.0,
+                durationSeconds = nowPlayingDurationMs() / 1000.0,
                 elapsedTimeSeconds = player.contentPosition / 1000.0,
-                playbackRate = 1.0,
+                playbackRate = player.playbackParameters.speed.toDouble(),
                 artworkUrl = songEntity.thumbnails,
                 queueIndex = player.currentMediaItemIndex,
                 queueCount = queueData.value.data.listTracks.size,
@@ -3301,9 +3308,25 @@ class SharedMediaPlayerHandler(
     /**
      * Update macOS Now Playing elapsed time (called periodically)
      */
-    private fun updateMacOSElapsedTime() {
-        systemMedia?.updateElapsedTime(player.currentPosition / 1000.0, 1.0, getPlayerDuration() / 1000.0)
+    private fun updateMacOSElapsedTime(positionMs: Long = player.currentPosition) {
+        systemMedia?.updateElapsedTime(
+            positionMs / 1000.0,
+            player.playbackParameters.speed.toDouble(),
+            nowPlayingDurationMs() / 1000.0,
+        )
     }
+
+    /**
+     * The length the app's timeline shows (SharedViewModel): the player's once it knows it, the
+     * catalog's until then. The Lock Screen asked the player alone, which answers 0 until the item
+     * has loaded, so a track started or restored paused kept a different length there.
+     */
+    private fun nowPlayingDurationMs(): Long =
+        getPlayerDuration().takeIf { it > 0L }
+            ?: nowPlayingState.value.songEntity
+                ?.takeIf { song -> player.currentMediaItem?.mediaId?.endsWith(song.videoId) == true }
+                ?.let { it.durationSeconds.toLong() * 1000L }
+            ?: 0L
 
     /**
      * Clear macOS Now Playing info

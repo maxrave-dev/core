@@ -5,7 +5,9 @@ import com.maxrave.domain.data.model.metadata.Lyrics
 import com.maxrave.domain.data.model.taste.TasteException
 import com.maxrave.domain.data.model.taste.TasteInput
 import com.maxrave.domain.data.model.taste.TasteReading
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration.Companion.seconds
 
 class AiClient {
     private var aiService: AiService? = null
@@ -81,7 +83,12 @@ class AiClient {
     suspend fun listModels(): Result<List<String>> {
         val service = aiService ?: return Result.failure(IllegalStateException("AI service is not initialized. Please set host and apiKey."))
         return try {
-            Result.success(service.listModels())
+            // The client only bounds socket reads (2 min) and nothing else, so a request that never
+            // connects kept the picker loading for good. withTimeoutOrNull, not withTimeout: its
+            // TimeoutCancellationException is a CancellationException and would be rethrown below.
+            withTimeoutOrNull(MODEL_LIST_TIMEOUT) { service.listModels() }
+                ?.let { Result.success(it) }
+                ?: Result.failure(IllegalStateException("No model list within $MODEL_LIST_TIMEOUT"))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -118,5 +125,8 @@ class AiClient {
     private companion object {
         /** Bad request, bad key, no access, unknown model: retrying cannot help, Settings can. */
         val REJECTED_STATUS = setOf(400, 401, 403, 404)
+
+        /** Past this the picker gives up on the list and asks for the ID to be typed. */
+        val MODEL_LIST_TIMEOUT = 15.seconds
     }
 }

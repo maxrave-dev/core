@@ -297,31 +297,32 @@ internal class IosAutoMix(
          * `internalPlaybackPitch` — the baseline here is simply 1.0.
          */
         internal const val NATURAL_PITCH_SCALE = 1.0f
-    }
 
-    // ========== DJ crossfade math (ported from CrossfadeExoPlayerAdapter) ==========
+        // ========== DJ crossfade math (ported from CrossfadeExoPlayerAdapter) ==========
+        // In the companion: the audio tap sweeps the filter itself, buffer by buffer.
 
-    /**
-     * S-curve (sigmoid) function for DJ filter crossfade timing.
-     * Keeps both tracks near full spectrum at the start and end, with a steep transition in the
-     * middle — like a real DJ mixer crossfader.
-     */
-    internal fun sigmoid(
-        t: Float,
-        k: Float = DJ_FILTER_SIGMOID_K,
-    ): Float = 1.0f / (1.0f + exp(-k * (t - 0.5f)))
+        /**
+         * S-curve (sigmoid) function for DJ filter crossfade timing.
+         * Keeps both tracks near full spectrum at the start and end, with a steep transition in the
+         * middle — like a real DJ mixer crossfader.
+         */
+        internal fun sigmoid(
+            t: Float,
+            k: Float = DJ_FILTER_SIGMOID_K,
+        ): Float = 1.0f / (1.0f + exp(-k * (t - 0.5f)))
 
-    /**
-     * Exponential interpolation between two values.
-     * Frequency perception is logarithmic, so this produces a natural-sounding sweep.
-     */
-    internal fun exponentialInterpolate(
-        start: Float,
-        end: Float,
-        t: Float,
-    ): Float {
-        if (start <= 0f || end <= 0f) return end
-        return exp(ln(start) + (ln(end) - ln(start)) * t)
+        /**
+         * Exponential interpolation between two values.
+         * Frequency perception is logarithmic, so this produces a natural-sounding sweep.
+         */
+        internal fun exponentialInterpolate(
+            start: Float,
+            end: Float,
+            t: Float,
+        ): Float {
+            if (start <= 0f || end <= 0f) return end
+            return exp(ln(start) + (ln(end) - ln(start)) * t)
+        }
     }
 
     internal fun lerp(
