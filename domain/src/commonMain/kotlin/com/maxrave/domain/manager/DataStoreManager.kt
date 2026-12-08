@@ -718,9 +718,15 @@ interface DataStoreManager {
         const val AI_PROVIDER_OPENAI = "openai"
         const val AI_PROVIDER_CUSTOM_OPENAI = "custom_openai"
 
+        /** Kilo's gateway: lyrics translation works with no key, and it has a default model. */
+        const val AI_PROVIDER_KILO = "kilo"
+
+        /** Kilo's own router over its free models, the one model that needs no account. */
+        const val AI_KILO_MODEL = "kilo-auto/free"
+
         /**
          * OpenAI-compatible providers the AI client has a preset base URL for, as stored setting →
-         * provider name. None has a default model, so Settings asks for a model ID.
+         * provider name. None but [AI_PROVIDER_KILO] has a default model, so Settings asks for a model ID.
          */
         val AI_PROVIDER_PRESETS: Map<String, String> =
             linkedMapOf(
@@ -733,6 +739,7 @@ interface DataStoreManager {
                 "fireworks" to "Fireworks AI",
                 "cerebras" to "Cerebras",
                 "anthropic" to "Anthropic",
+                AI_PROVIDER_KILO to "Kilo (free, no API key)",
             )
 
         const val LOCAL_PLAYLIST_FILTER_OLDER_FIRST = "older_first"
