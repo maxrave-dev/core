@@ -622,6 +622,21 @@ interface DataStoreManager {
 
     suspend fun setLastfmScrobbleEnabled(enabled: Boolean)
 
+    /** ListenBrainz user token, pasted from listenbrainz.org/settings. Valid until the user resets it there. */
+    val listenBrainzToken: Flow<String>
+
+    /** The ListenBrainz username the token belongs to, kept only so settings can show it. */
+    val listenBrainzUsername: Flow<String>
+
+    suspend fun setListenBrainzSession(
+        token: String,
+        username: String,
+    )
+
+    val listenBrainzScrobbleEnabled: Flow<String>
+
+    suspend fun setListenBrainzScrobbleEnabled(enabled: Boolean)
+
     val localTrackingEnabled: Flow<String>
 
     suspend fun setLocalTrackingEnabled(enabled: Boolean)

@@ -1801,6 +1801,43 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val listenBrainzToken: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[LISTENBRAINZ_TOKEN] ?: ""
+        }
+
+    override val listenBrainzUsername: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[LISTENBRAINZ_USERNAME] ?: ""
+        }
+
+    /** Written as a pair in one edit, like [setLastfmSession]; an empty token clears both. */
+    override suspend fun setListenBrainzSession(
+        token: String,
+        username: String,
+    ) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[LISTENBRAINZ_TOKEN] = token
+                settings[LISTENBRAINZ_USERNAME] = if (token.isEmpty()) "" else username
+            }
+        }
+        Logger.i("Auth", if (token.isEmpty()) "ListenBrainz: token cleared" else "ListenBrainz: token saved")
+    }
+
+    override val listenBrainzScrobbleEnabled: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[LISTENBRAINZ_SCROBBLE_ENABLED] ?: TRUE
+        }
+
+    override suspend fun setListenBrainzScrobbleEnabled(enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[LISTENBRAINZ_SCROBBLE_ENABLED] = if (enabled) TRUE else FALSE
+            }
+        }
+    }
+
     override val localTrackingEnabled: Flow<String> =
         settingsDataStore.data.map { preferences ->
             preferences[LOCAL_TRACKING_ENABLED] ?: FALSE
@@ -2008,6 +2045,10 @@ internal class DataStoreManagerImpl(
         val LASTFM_SESSION_KEY = stringPreferencesKey("lastfm_session_key")
         val LASTFM_USERNAME = stringPreferencesKey("lastfm_username")
         val LASTFM_SCROBBLE_ENABLED = stringPreferencesKey("lastfm_scrobble_enabled")
+
+        val LISTENBRAINZ_TOKEN = stringPreferencesKey("listenbrainz_token")
+        val LISTENBRAINZ_USERNAME = stringPreferencesKey("listenbrainz_username")
+        val LISTENBRAINZ_SCROBBLE_ENABLED = stringPreferencesKey("listenbrainz_scrobble_enabled")
 
         val LOCAL_TRACKING_ENABLED = stringPreferencesKey("local_tracking_enabled")
 
