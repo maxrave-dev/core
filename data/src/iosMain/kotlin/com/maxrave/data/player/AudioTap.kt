@@ -7,6 +7,7 @@ import com.maxrave.data.player.dsp.BiquadFilter
 import com.maxrave.data.player.dsp.EchoKernel
 import com.maxrave.data.player.dsp.EightDKernel
 import com.maxrave.data.player.dsp.PartitionedConvolver
+import com.maxrave.data.player.dsp.Sonic
 import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.EightDOrbit
 import com.maxrave.domain.data.player.ReverbImpulseResponse
@@ -55,7 +56,6 @@ import kotlin.concurrent.Volatile
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.floor
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.tanh
@@ -85,19 +85,21 @@ internal class IosAudioSettings {
 
     @Volatile var effects: AudioEffects = AudioEffects.NONE
 
-    /** Pitch as a ratio, 1 = unchanged. Speed is AVPlayer's rate; pitch alone has to happen here. */
+    /** Pitch as a ratio, 1 = unchanged: AVAudioUnitTimePitch for songs, the tap's shifter for video. */
     @Volatile var pitch: Float = 1f
 
     val orbit = EightDOrbit()
 }
 
 /**
- * One player item's audio chain, in Android's order: equalizer, delay, reverb, the crossfade's DJ
- * filter, pitch, 8D, then the normalisation gain. AVPlayer hands it float PCM in place; everything
- * here runs on AVFoundation's render thread, so nothing in [process] allocates once prepared.
+ * One track's audio chain, in Android's order: equalizer, delay, reverb, the crossfade's DJ filter,
+ * pitch (video only: songs shift theirs in AVAudioUnitTimePitch), 8D, then the crossfade's volume and the
+ * normalisation gain. It runs on the audio render thread, for an engine deck ([process] on [left] and
+ * [right]) or in AVPlayer's audio tap ([processBufferList]), so nothing in it allocates once configured.
  */
 internal class TrackAudioProcessor(
     private val settings: IosAudioSettings,
+    private val shiftsPitch: Boolean,
 ) {
     /** Linear gain from the track's loudness; above 1 the output is soft-limited instead of clipped. */
     @Volatile var normalizeGain: Float = 1f
@@ -108,23 +110,17 @@ internal class TrackAudioProcessor(
 
     @Volatile var djFilterType: BiquadFilter.FilterType = BiquadFilter.FilterType.LOW_PASS
 
-    /** AutoMix key shift on the outgoing track, on top of the user pitch. */
-    @Volatile var extraPitch: Float = 1f
-
-    /** Peak of the last buffer, 0..1, for the skip-silence check. */
-    @Volatile var lastPeak: Float = 1f
-        private set
-
-    /** Source time, in seconds, of the end of the last buffer processed. */
-    @Volatile var lastSourceSeconds: Double = 0.0
-        private set
-
     private var sampleRate = 0
     private var channelCount = 0
     private var supported = false
     private var nonInterleaved = true
-    private var left = FloatArray(0)
-    private var right = FloatArray(0)
+
+    /** The working buffers [process] runs on, [maxFrames] long. */
+    var left = FloatArray(0)
+        private set
+    var right = FloatArray(0)
+        private set
+    val maxFrames: Int get() = left.size
 
     // Equalizer
     private var appliedEq: EqCurve? = null
@@ -152,17 +148,12 @@ internal class TrackAudioProcessor(
     private val pitchShifter = PitchShifter()
     private val eightD = EightDKernel(settings.orbit)
 
-    // A crossfade's volume and DJ sweep, worked out here per sample. Stepping AVPlayer.volume from the
-    // main thread moved it in jumps (+6 dB at a time at the start of a fade-in) whenever the main thread
-    // got round to it.
+    // A crossfade's volume and DJ sweep, worked out here per sample, on the clock of the audio being
+    // rendered. Stepped from the main thread, a volume moved in jumps (+6 dB at a time at the start of a
+    // fade-in) whenever the main thread got round to it.
     @Volatile private var fade: Fade? = null
 
     fun markStarted() = eightD.markStarted()
-
-    /** Silent until [startFade]: the incoming track of a crossfade, already playing but not heard yet. */
-    fun cue() {
-        fade = Fade.CUED
-    }
 
     fun startFade(
         durationMs: Long,
@@ -175,19 +166,29 @@ internal class TrackAudioProcessor(
         fade = null
     }
 
+    /** The tap's format, as AVPlayer reports it; the engine calls [configure] directly. */
     fun prepare(
         maxFrames: Int,
         format: AudioStreamBasicDescription,
     ) {
-        sampleRate = format.mSampleRate.toInt()
+        val rate = format.mSampleRate.toInt()
         channelCount = format.mChannelsPerFrame.toInt()
         val isFloat = format.mFormatFlags and kAudioFormatFlagIsFloat != 0u && format.mBitsPerChannel == 32u
         nonInterleaved = format.mFormatFlags and kAudioFormatFlagIsNonInterleaved != 0u
-        supported = isFloat && sampleRate > 0 && channelCount in 1..2
         Logger.i(
             "AudioTap",
-            "prepare: ${sampleRate}Hz ch=$channelCount float=$isFloat nonInterleaved=$nonInterleaved maxFrames=$maxFrames supported=$supported",
+            "prepare: ${rate}Hz ch=$channelCount float=$isFloat nonInterleaved=$nonInterleaved maxFrames=$maxFrames",
         )
+        configure(rate, maxFrames)
+        supported = isFloat && rate > 0 && channelCount in 1..2
+    }
+
+    /** Sizes every buffer and builds the reverb for the settings in force, before any audio arrives. */
+    fun configure(
+        sampleRate: Int,
+        maxFrames: Int,
+    ) {
+        this.sampleRate = sampleRate
         val frames = maxFrames.coerceAtLeast(4_096)
         left = FloatArray(frames)
         right = FloatArray(frames)
@@ -199,8 +200,11 @@ internal class TrackAudioProcessor(
         reverbPreset = null
         convolvers = emptyArray()
         djApplied = Triple(0f, BiquadFilter.FilterType.LOW_PASS, 0)
-        pitchShifter.configure(sampleRate)
+        if (shiftsPitch) pitchShifter.configure(sampleRate, frames)
+        // Building the reverb (an impulse response and its FFTs) here keeps that work off the render thread.
+        syncEffects()
         flush()
+        supported = sampleRate > 0
     }
 
     fun unprepare() {
@@ -212,7 +216,7 @@ internal class TrackAudioProcessor(
     }
 
     /** A seek or a new stream: drop every history, keep the 8D phase (Android does the same). */
-    private fun flush() {
+    fun flush() {
         eqState.fill(0.0)
         echo.flush()
         convolvers.forEach { it.flush() }
@@ -222,11 +226,11 @@ internal class TrackAudioProcessor(
         pitchShifter.reset()
     }
 
-    fun process(
+    /** AVPlayer's audio tap: [list] holds [frames] of float PCM, processed in place. */
+    fun processBufferList(
         frames: Int,
         list: CPointer<AudioBufferList>,
         startOfStream: Boolean,
-        sourceEndSeconds: Double,
     ) {
         if (!supported || frames <= 0 || frames > left.size) return
         if (startOfStream) flush()
@@ -240,7 +244,6 @@ internal class TrackAudioProcessor(
         val interleavedStereo = !nonInterleaved && channelCount == 2
 
         // Read into the working arrays; a mono source is processed as two equal channels.
-        var peak = 0f
         for (i in 0 until frames) {
             val a: Float
             val b: Float
@@ -253,12 +256,26 @@ internal class TrackAudioProcessor(
             }
             left[i] = a
             right[i] = b
-            val m = maxOf(abs(a), abs(b))
-            if (m > peak) peak = m
         }
-        lastPeak = peak
-        lastSourceSeconds = sourceEndSeconds
+        process(frames)
+        for (i in 0 until frames) {
+            val a = left[i]
+            val b = right[i]
+            if (interleavedStereo) {
+                l[i * 2] = a
+                l[i * 2 + 1] = b
+            } else if (r != null) {
+                l[i] = a
+                r[i] = b
+            } else {
+                l[i] = (a + b) * 0.5f
+            }
+        }
+    }
 
+    /** Runs the chain over the first [frames] of [left] and [right], in place. */
+    fun process(frames: Int) {
+        if (!supported || frames <= 0 || frames > left.size) return
         // The fade's gain at both ends of this buffer, ramped across it.
         val currentFade = fade
         var fadeGain = 1f
@@ -267,7 +284,7 @@ internal class TrackAudioProcessor(
             val startProgress = currentFade.progress(0.0)
             fadeGain = currentFade.gain(startProgress)
             fadeStep = (currentFade.gain(currentFade.progress(frames * 1000.0 / sampleRate)) - fadeGain) / frames
-            if (djFilterEnabled && currentFade.started) {
+            if (djFilterEnabled) {
                 val sweep = IosAutoMix.sigmoid(startProgress)
                 djCutoffHz =
                     if (djFilterType == BiquadFilter.FilterType.LOW_PASS) {
@@ -281,23 +298,13 @@ internal class TrackAudioProcessor(
         applyEqualizer(frames)
         applyDelayAndReverb(frames)
         applyDjFilter(frames)
-        pitchShifter.process(left, right, frames, settings.pitch * extraPitch)
+        if (shiftsPitch) pitchShifter.process(left, right, frames, settings.pitch)
         applyEightD(frames)
         val gain = normalizeGain
-
         for (i in 0 until frames) {
-            val a = limit(left[i] * gain * fadeGain)
-            val b = limit(right[i] * gain * fadeGain)
+            left[i] = limit(left[i] * gain * fadeGain)
+            right[i] = limit(right[i] * gain * fadeGain)
             fadeGain += fadeStep
-            if (interleavedStereo) {
-                l[i * 2] = a
-                l[i * 2 + 1] = b
-            } else if (r != null) {
-                l[i] = a
-                r[i] = b
-            } else {
-                l[i] = (a + b) * 0.5f
-            }
         }
     }
 
@@ -361,7 +368,8 @@ internal class TrackAudioProcessor(
         return sample
     }
 
-    private fun applyDelayAndReverb(frames: Int) {
+    /** Takes on new delay and reverb settings; a new reverb preset builds its impulse response here. */
+    private fun syncEffects() {
         val effects = settings.effects
         if (effects !== appliedEffects) {
             appliedEffects = effects
@@ -381,7 +389,10 @@ internal class TrackAudioProcessor(
                 }
             }
         }
+    }
 
+    private fun applyDelayAndReverb(frames: Int) {
+        syncEffects()
         if (!echo.isBypassed) {
             echo.beginBuffer()
             for (i in 0 until frames) {
@@ -468,28 +479,21 @@ internal class TrackAudioProcessor(
     }
 }
 
-/** An equal-power crossfade curve on the monotonic clock; [startedAt] null holds it at its start. */
+/** An equal-power crossfade curve on the monotonic clock. */
 private class Fade(
     val fadeIn: Boolean,
     val durationMs: Double,
-    val startedAt: TimeSource.Monotonic.ValueTimeMark?,
+    val startedAt: TimeSource.Monotonic.ValueTimeMark,
 ) {
-    val started get() = startedAt != null
-
     /** 0..1, [aheadMs] after now. */
     fun progress(aheadMs: Double): Float {
-        val start = startedAt ?: return 0f
-        val elapsedMs = start.elapsedNow().inWholeMicroseconds / 1_000.0
+        val elapsedMs = startedAt.elapsedNow().inWholeMicroseconds / 1_000.0
         return ((elapsedMs + aheadMs) / durationMs).coerceIn(0.0, 1.0).toFloat()
     }
 
     fun gain(progress: Float): Float {
         val angle = progress * PI / 2
         return (if (fadeIn) sin(angle) else cos(angle)).toFloat()
-    }
-
-    companion object {
-        val CUED = Fade(fadeIn = true, durationMs = 1.0, startedAt = null)
     }
 }
 
@@ -547,31 +551,60 @@ private class FloatFifo {
 }
 
 /**
- * Pitch without a speed change, frames in = frames out as a tap requires: two read heads sweep a
- * short delay line at the pitch ratio, each faded by a sine window half a period apart, so their sum
- * keeps constant power.
+ * Pitch without a speed change, frames in = frames out as a tap requires: media3's [Sonic], the
+ * algorithm Android shifts pitch with, behind a fixed depth of processed frames. Sonic hands frames
+ * back in bursts of pitch periods, so nothing it made is played until [depth] frames are waiting;
+ * until then the dry signal plays on, and dry and shifted are crossfaded when a shift starts or ends.
  *
- * ponytail: a rotating-head shifter, not Android's Sonic; it warbles a little past ±4 semitones.
- * Port Sonic if pitch shifting becomes a feature people lean on.
+ * The rotating-head shifter this replaced summed two copies 30 ms apart, which cancelled each other
+ * every 0.5-1 s at AutoMix's one or two semitones, and read 30 ms of silence each time it switched on.
+ * ponytail: the shifted signal trails the dry one by the depth (~50-80 ms), so the crossfade at the
+ * start of a shift steps back that far once; building the delay up with a slight slow-down would hide it.
  */
 private class PitchShifter {
-    private val left = FloatArray(RING)
-    private val right = FloatArray(RING)
-    private var write = 0
-    private var delay = 0.0
-    private var window = 2_048.0
+    private var sonic: Sonic? = null
+    private var depth = 0
+    private var crossfadeStep = 1f
+    private var interleaved = FloatArray(0)
+    private var shiftedLeft = FloatArray(0)
+    private var shiftedRight = FloatArray(0)
+    private val queuedLeft = FloatFifo()
+    private val queuedRight = FloatFifo()
 
-    fun configure(sampleRate: Int) {
-        // ~60 ms grains: long enough to keep bass whole, short enough not to smear transients.
-        window = (sampleRate * 0.06).coerceIn(256.0, (RING - 4).toDouble())
+    /** Sonic is being fed. */
+    private var running = false
+
+    /** Its output is being played: [depth] frames were waiting before the first was taken. */
+    private var playing = false
+
+    /** 0 = dry, 1 = shifted. */
+    private var mix = 0f
+
+    fun configure(
+        sampleRate: Int,
+        maxFrames: Int,
+    ) {
+        val engine = Sonic(sampleRate, 2, maxFrames + 4 * (sampleRate / 65))
+        sonic = engine
+        // Sonic's backlog moves by at most a held-back window plus a period between two buffers.
+        depth = engine.maxRequiredFrameCount + engine.maxPeriodFrames + 64
+        crossfadeStep = 1f / (sampleRate * CROSSFADE_SECONDS).coerceAtLeast(1f)
+        interleaved = FloatArray(maxFrames * 2)
+        shiftedLeft = FloatArray(maxFrames)
+        shiftedRight = FloatArray(maxFrames)
+        // Grown here, once, so the render thread does not allocate.
+        queuedLeft.pushZeros(depth + maxFrames * 3)
+        queuedRight.pushZeros(depth + maxFrames * 3)
         reset()
     }
 
     fun reset() {
-        left.fill(0f)
-        right.fill(0f)
-        write = 0
-        delay = 0.0
+        sonic?.flush()
+        queuedLeft.clear()
+        queuedRight.clear()
+        running = false
+        playing = false
+        mix = 0f
     }
 
     fun process(
@@ -580,41 +613,49 @@ private class PitchShifter {
         frames: Int,
         ratio: Float,
     ) {
-        if (ratio == 1f || ratio <= 0f) {
-            if (delay != 0.0) reset()
-            return
+        val engine = sonic ?: return
+        val shift = ratio > 0f && ratio != 1f
+        if (!shift && !running) return
+        if (shift && !running) {
+            reset()
+            running = true
         }
-        val step = 1.0 - ratio
-        for (i in 0 until frames) {
-            left[write] = l[i]
-            right[write] = r[i]
-            delay += step
-            if (delay >= window) delay -= window
-            if (delay < 0) delay += window
-            val d2 = (delay + window / 2).let { if (it >= window) it - window else it }
-            val g1 = sin(PI * delay / window).toFloat()
-            val g2 = sin(PI * d2 / window).toFloat()
-            l[i] = g1 * read(left, delay) + g2 * read(left, d2)
-            r[i] = g1 * read(right, delay) + g2 * read(right, d2)
-            write = (write + 1) and MASK
-        }
-    }
+        if (shift) engine.pitch = ratio
 
-    private fun read(
-        ring: FloatArray,
-        delaySamples: Double,
-    ): Float {
-        val position = write - delaySamples
-        val whole = floor(position).toInt()
-        val t = (position - whole).toFloat()
-        val a = ring[whole and MASK]
-        val b = ring[(whole + 1) and MASK]
-        return a + (b - a) * t
+        for (i in 0 until frames) {
+            interleaved[2 * i] = l[i]
+            interleaved[2 * i + 1] = r[i]
+        }
+        engine.queueInput(interleaved, frames)
+        while (true) {
+            val got = engine.readOutput(interleaved, frames)
+            if (got == 0) break
+            for (i in 0 until got) {
+                shiftedLeft[i] = interleaved[2 * i]
+                shiftedRight[i] = interleaved[2 * i + 1]
+            }
+            queuedLeft.push(shiftedLeft, got)
+            queuedRight.push(shiftedRight, got)
+        }
+        if (!playing) {
+            if (queuedLeft.size < depth + frames) return
+            playing = true
+        }
+
+        val available = minOf(frames, queuedLeft.size)
+        queuedLeft.pop(shiftedLeft, available)
+        queuedRight.pop(shiftedRight, available)
+        val target = if (shift) 1f else 0f
+        for (i in 0 until available) {
+            mix = if (mix < target) minOf(target, mix + crossfadeStep) else maxOf(target, mix - crossfadeStep)
+            l[i] += (shiftedLeft[i] - l[i]) * mix
+            r[i] += (shiftedRight[i] - r[i]) * mix
+        }
+        if (!shift && mix == 0f) reset()
     }
 
     private companion object {
-        const val RING = 8_192
-        const val MASK = RING - 1
+        const val CROSSFADE_SECONDS = 0.03f
     }
 }
 
@@ -658,13 +699,7 @@ private fun tapProcess(
         val processor = MTAudioProcessingTapGetStorage(tap)?.asStableRef<TrackAudioProcessor>()?.get() ?: return
         val frames = numberFramesOut?.pointed?.value ?: numberFrames
         val start = (flagsOut?.pointed?.value ?: 0u) and kMTAudioProcessingTapFlag_StartOfStream != 0u
-        val endSeconds =
-            if (range.start.timescale > 0) {
-                (range.start.value + range.duration.value).toDouble() / range.start.timescale
-            } else {
-                -1.0
-            }
-        processor.process(frames.toInt(), bufferList, start, endSeconds)
+        processor.processBufferList(frames.toInt(), bufferList, start)
     }
 }
 

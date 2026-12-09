@@ -3,12 +3,13 @@
 package com.maxrave.data.player
 
 import com.maxrave.data.io.fileSystem
+import com.maxrave.data.player.engine.AudioByteSource
+import com.maxrave.data.player.engine.FileByteSource
 import com.maxrave.domain.mediaservice.automix.TrackStructure
 import com.maxrave.domain.mediaservice.automix.TrackStructureAnalyzer
 import com.maxrave.domain.mediaservice.player.BassEnvelope
 import com.maxrave.domain.mediaservice.player.WAVEFORM_BARS_PER_SECOND
 import com.maxrave.logger.Logger
-import kotlinx.cinterop.ObjCSignatureOverride
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.CancellationException
@@ -43,8 +44,7 @@ import platform.CoreFoundation.CFRelease
 import platform.CoreMedia.CMBlockBufferCopyDataBytes
 import platform.CoreMedia.CMBlockBufferGetDataLength
 import platform.CoreMedia.CMSampleBufferGetDataBuffer
-import platform.darwin.NSObject
-import platform.darwin.dispatch_queue_create
+import platform.posix.memcpy
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.sqrt
@@ -59,9 +59,9 @@ internal class TrackAnalysis(
 )
 
 /**
- * The iOS player cache: Android's SimpleCache and mpv's cache in one. A streamed track is played through
- * a resource loader that serves bytes from a file filled front to back, so a track heard once plays again
- * with no network, and the same file is what the waveform, the bass pulse, AutoMix and skip silence read.
+ * The iOS player cache: Android's SimpleCache and mpv's cache in one. A streamed track is read by the
+ * engine from a file filled front to back ([openReader]), so a track heard once plays again with no
+ * network, and the same file is what the waveform, the bass pulse, AutoMix and skip silence read.
  *
  * Files live in Library/Caches, which iOS may purge under storage pressure; [enforceLimit] keeps the
  * total under the user's cache size by dropping the least recently played. A partly filled file does
@@ -76,17 +76,12 @@ internal class IosAudioCache(
         ((NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, true).firstOrNull() as? String ?: "") + "/audio-cache").toPath()
     private val entries = mutableMapOf<String, Entry>()
     private val lock = Mutex()
-    private val loader = Loader()
-    private val loaderQueue = dispatch_queue_create("com.maxrave.simpmusic.audio-cache", null)
     private val analyses = MutableStateFlow<Map<String, TrackAnalysis>>(emptyMap())
     private val analysisJobs = mutableMapOf<String, Job>()
     private val analysisLock = Mutex()
 
     /** One track is decoded and measured at a time. */
     private val decodeLock = Mutex()
-
-    /** Only touched from the loader's delegate callbacks, which AVFoundation runs on [loaderQueue]. */
-    private val requestJobs = mutableMapOf<AVAssetResourceLoadingRequest, Job>()
 
     init {
         fileSystem().createDirectories(directory)
@@ -139,23 +134,20 @@ internal class IosAudioCache(
     }
 
     /**
-     * The URL AVPlayer should open for [videoId]: the cached file when it is whole, otherwise an asset
-     * served by the loader below from [remoteUrl], which starts filling the cache as a side effect.
+     * The bytes of [videoId] for the engine: the cached file when it is whole, otherwise the partial file
+     * the fill grows from [remoteUrl] (started here), read as it fills.
      */
-    fun asset(
+    fun openReader(
         videoId: String,
-        remoteUrl: String,
-    ): AVURLAsset {
+        remoteUrl: String?,
+    ): AudioByteSource {
         completeFile(videoId)?.let {
             touch(it)
-            // Files cached before the repair existed still carry the doubled length.
-            repairFragmentedDurations(it)
-            return AVURLAsset(uRL = NSURL.fileURLWithPath(it.toString()), options = null)
+            return FileByteSource(it)
         }
-        val asset = AVURLAsset(uRL = NSURL.URLWithString("$SCHEME://audio/$videoId")!!, options = null)
-        asset.resourceLoader.setDelegate(loader, loaderQueue)
-        scope.launch { fill(videoId, remoteUrl) }
-        return asset
+        val url = remoteUrl ?: error("$videoId is not cached")
+        scope.launch { fill(videoId, url) }
+        return StreamingSource(videoId)
     }
 
     /** Fetch the whole of [videoId] into the cache ahead of time, for the next track in the queue. */
@@ -241,105 +233,64 @@ internal class IosAudioCache(
         NSFileManager.defaultManager.setAttributes(mapOf(NSFileModificationDate to NSDate()), ofItemAtPath = file.toString(), error = null)
     }
 
-    /** One loader for every streamed asset; requests carry the video id in their URL. */
-    private inner class Loader :
-        NSObject(),
-        AVAssetResourceLoaderDelegateProtocol {
-        @ObjCSignatureOverride
-        override fun resourceLoader(
-            resourceLoader: AVAssetResourceLoader,
-            shouldWaitForLoadingOfRequestedResource: AVAssetResourceLoadingRequest,
-        ): Boolean {
-            val request = shouldWaitForLoadingOfRequestedResource
-            val videoId = request.request.URL?.lastPathComponent ?: return false
-            requestJobs.entries.removeAll { !it.value.isActive }
-            requestJobs[request] = scope.launch { serve(videoId, request) }
-            return true
-        }
-
-        @ObjCSignatureOverride
-        override fun resourceLoader(
-            resourceLoader: AVAssetResourceLoader,
-            didCancelLoadingRequest: AVAssetResourceLoadingRequest,
-        ) {
-            requestJobs.remove(didCancelLoadingRequest)?.cancel()
-        }
-    }
-
-    private suspend fun serve(
-        videoId: String,
-        request: AVAssetResourceLoadingRequest,
-    ) {
-        try {
-            var entry = entry(videoId)
-            var waited = 0
-            while (entry == null && waited < 100) {
+    /**
+     * A track still being cached: bytes behind the fill come from the partial file, bytes just ahead of it
+     * are waited for, and bytes far ahead (a seek) are fetched straight from the network, uncached.
+     */
+    private inner class StreamingSource(
+        private val videoId: String,
+    ) : AudioByteSource {
+        private suspend fun entry(): Entry {
+            repeat(ENTRY_WAITS) {
+                entry(videoId)?.let { return it }
                 delay(20)
-                waited++
-                entry = entry(videoId)
             }
-            entry ?: error("No source for $videoId")
-            // The total size arrives with the first chunk; a request asking only for it waits for that.
+            error("No source for $videoId")
+        }
+
+        override suspend fun length(): Long {
+            completeFile(videoId)?.let { return fileSystem().metadataOrNull(it)?.size ?: 0L }
+            val entry = entry()
+            // The total size arrives with the first chunk.
             while (entry.contentLength < 0) {
                 if (entry.filler?.isActive != true) {
                     val (_, total) = fetchRange(entry.url, 0, 1)
-                    if (total != null) entry.contentLength = total else error("Unknown content length")
+                    entry.contentLength = total ?: error("Unknown content length")
                 } else {
                     delay(20)
                 }
             }
-            request.contentInformationRequest?.let {
-                it.contentType = "public.mpeg-4-audio"
-                it.contentLength = entry.contentLength
-                it.byteRangeAccessSupported = true
-            }
-            val dataRequest = request.dataRequest
-            if (dataRequest == null) {
-                request.finishLoading()
-                return
-            }
-            var offset = dataRequest.requestedOffset
-            val end =
-                if (dataRequest.requestsAllDataToEndOfResource) {
-                    entry.contentLength
-                } else {
-                    minOf(entry.contentLength, dataRequest.requestedOffset + dataRequest.requestedLength)
-                }
-            while (offset < end) {
-                currentCoroutineContextEnsureActive()
-                val filled = entry.filled
-                val whole = completeFile(videoId)
-                when {
-                    whole != null || offset < filled -> {
-                        val available = if (whole != null) end else minOf(end, filled)
-                        val count = minOf(available - offset, SERVE_CHUNK)
-                        val path = whole ?: partialFile(videoId)
-                        val data = readFile(path, offset, count) ?: error("Cannot read cache")
-                        dataRequest.respondWithData(data)
-                        offset += data.length.toLong()
-                        if (data.length.toLong() == 0L) break
-                    }
-                    entry.filler?.isActive == true && offset - filled < AHEAD_WAIT -> delay(25)
-                    else -> {
-                        // Far ahead of the fill (a seek): fetch straight from the network, uncached.
-                        val (fetched, _) = fetchRange(entry.url, offset, minOf(end, offset + SERVE_CHUNK) - 1)
-                        if (fetched.length.toLong() == 0L) break
-                        val data = if (offset == 0L) fetched.withFragmentedDurationsZeroed() else fetched
-                        dataRequest.respondWithData(data)
-                        offset += data.length.toLong()
-                    }
-                }
-            }
-            request.finishLoading()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            Logger.w(TAG, "Serving $videoId failed: ${error.message}")
-            request.finishLoadingWithError(null)
+            return entry.contentLength
         }
+
+        override suspend fun read(
+            offset: Long,
+            count: Int,
+        ): ByteArray {
+            val end = minOf(length(), offset + count)
+            if (end <= offset) return ByteArray(0)
+            while (true) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                completeFile(videoId)?.let { whole -> readFile(whole, offset, end - offset)?.let { return it.toByteArray() } }
+                val entry = entry()
+                val filled = entry.filled
+                when {
+                    // The partial file may have just become the complete one; the next turn reads that.
+                    end <= filled -> readFile(partialFile(videoId), offset, end - offset)?.let { return it.toByteArray() }
+                    entry.filler?.isActive == true && end - filled < AHEAD_WAIT -> delay(25)
+                    else -> return fetchRange(entry.url, offset, end - 1).first.toByteArray()
+                }
+            }
+        }
+
+        override fun close() = Unit
     }
 
-    private suspend fun currentCoroutineContextEnsureActive() = kotlinx.coroutines.currentCoroutineContext().ensureActive()
+    private fun NSData.toByteArray(): ByteArray {
+        val bytes = ByteArray(length.toInt())
+        if (bytes.isNotEmpty()) bytes.usePinned { memcpy(it.addressOf(0), this.bytes, length) }
+        return bytes
+    }
 
     private fun readFile(
         path: Path,
@@ -537,11 +488,10 @@ internal class IosAudioCache(
 
     private companion object {
         const val TAG = "IosAudioCache"
-        const val SCHEME = "simpcache"
         const val COMPLETE = ".m4a"
         const val PARTIAL = ".part"
         const val CHUNK = 2L * 1024 * 1024
-        const val SERVE_CHUNK = 256L * 1024
+        const val ENTRY_WAITS = 100
         const val AHEAD_WAIT = 2L * 1024 * 1024
         const val MAX_ANALYSES = 8
         const val MAX_ANALYSIS_SECONDS = 15 * 60

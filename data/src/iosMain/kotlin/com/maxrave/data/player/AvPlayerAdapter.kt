@@ -4,6 +4,11 @@ package com.maxrave.data.player
 
 import com.maxrave.data.io.fileSystem
 import com.maxrave.data.player.dsp.BiquadFilter
+import com.maxrave.data.player.engine.AudioByteSource
+import com.maxrave.data.player.engine.AudioEngineHost
+import com.maxrave.data.player.engine.ENGINE_SAMPLE_RATE
+import com.maxrave.data.player.engine.EngineDeck
+import com.maxrave.data.player.engine.FileByteSource
 import com.maxrave.domain.data.player.*
 import com.maxrave.domain.extension.isVideo
 import com.maxrave.domain.manager.DataStoreManager
@@ -26,37 +31,49 @@ import platform.CoreMedia.*
 import platform.Foundation.*
 import platform.UIKit.UIDevice
 import platform.darwin.NSObjectProtocol
+import okio.Path.Companion.toPath
 import kotlin.coroutines.resume
-import kotlin.math.PI
-import kotlin.math.cos
+import kotlin.math.abs
 import kotlin.math.pow
-import kotlin.math.sin
 import kotlin.time.TimeSource
 
 /**
- * The iOS player: two AVPlayers ("decks") so a crossfade can run both at once, each item carrying an
- * audio tap ([TrackAudioProcessor]) for the equalizer, delay, reverb, 8D, pitch and normalisation, and
- * audio served through [IosAudioCache] so a track plays again without the network.
+ * The iOS player. Songs play through AVAudioEngine: two [EngineDeck]s, so a crossfade runs both at once,
+ * each decoding the AAC from [IosAudioCache] (or a download) into its own source node, through
+ * [TrackAudioProcessor] for the equalizer, delay, reverb, 8D and normalisation, then an
+ * AVAudioUnitTimePitch for speed and pitch. AVPlayer restarted its audio for every rate change, a hole of
+ * ~0.2 s on each step of an AutoMix tempo ramp; the time-pitch unit takes a new rate with no gap.
  *
- * All queue and AVFoundation mutations are serialized on the main dispatcher.
+ * Video, and audio YouTube only offers as HLS, play through one AVPlayer, the effects in its audio tap.
+ *
+ * All queue and player mutations are serialized on the main dispatcher.
  */
 class AvPlayerAdapter internal constructor(
     private val dataStore: DataStoreManager,
     private val streams: StreamRepository,
     private val cache: IosAudioCache,
 ) : MediaPlayerInterface {
-    private val decks = listOf(Deck(AVPlayer()), Deck(AVPlayer()))
-    private var deckIndex = 0
-    private val currentDeck get() = decks[deckIndex]
-    private val otherDeck get() = decks[1 - deckIndex]
-    private val currentPlayerFlow = MutableStateFlow(decks[0].player)
-
-    /** The player the listener hears as "current"; changes when a crossfade hands over. */
-    val currentPlayer: StateFlow<AVPlayer> = currentPlayerFlow.asStateFlow()
-    val nativePlayer: AVPlayer get() = currentDeck.player
-
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val audioSettings = IosAudioSettings()
+    private val engineDecks = listOf(EngineDeck(audioSettings), EngineDeck(audioSettings))
+    private val host = AudioEngineHost(engineDecks)
+    private var deckIndex = 0
+    private val currentDeck get() = engineDecks[deckIndex]
+    private val otherDeck get() = engineDecks[1 - deckIndex]
+
+    /** Video, and audio only offered as HLS. */
+    private val videoPlayer = AVPlayer()
+    private var videoProcessor: TrackAudioProcessor? = null
+    private var videoMediaId: String? = null
+
+    /** The player a video view shows. */
+    val currentPlayer: StateFlow<AVPlayer> = MutableStateFlow(videoPlayer).asStateFlow()
+    val nativePlayer: AVPlayer get() = videoPlayer
+
+    /** What the current track plays through; NONE while it loads. */
+    private enum class Backend { NONE, ENGINE, VIDEO }
+
+    private var backend = Backend.NONE
     private val autoMix = IosAutoMix(streams, scope) { id -> cache.analysis(id, downloadedAudio(id))?.structure }
     private val items = mutableListOf<GenericMediaItem>()
     private val order = mutableListOf<Int>()
@@ -89,17 +106,10 @@ class AvPlayerAdapter internal constructor(
     private var djCrossfadeEnabled = false
     private var skipCrossfadeInAlbum = false
     private var crossfadeJob: Job? = null
-    private var fadingDeck: Deck? = null
+    private var fadingDeck: EngineDeck? = null
     // The load a crossfade could not be set up for (next track unavailable or never ready): that
     // transition stays plain instead of retrying, and fetching the stream again, every tick.
     private var crossfadeGaveUpGeneration = -1L
-
-    /**
-     * Sound is leaving by AirPlay. AirPlay 2 carries one AVPlayer at a time: when the incoming deck starts,
-     * the outgoing one is cut off mid-song while the new one fades in, so no crossfade starts on this route
-     * (as Android skips it while casting). Refreshed by [publishOutputs] on every route change.
-     */
-    private var airPlayRoute = false
     private val metaRequested = mutableSetOf<String>()
 
     private var normalizeEnabled = false
@@ -112,24 +122,18 @@ class AvPlayerAdapter internal constructor(
     private var remoteEndHandled = false
     private var remoteStatusAt = TimeSource.Monotonic.markNow()
 
-    /** One AVPlayer and what belongs to its current item. */
-    private class Deck(
-        val player: AVPlayer,
-    ) {
-        var processor: TrackAudioProcessor? = null
-
-        // The processor's tap is on the item: effects apply, and a crossfade's volume runs inside it.
-        var tapped = false
-        var fadeGain = 1f
-        var mediaId: String? = null
-    }
-
     init {
-        decks.forEach {
-            it.player.automaticallyWaitsToMinimizeStalling = true
-            // AirPlay as an audio route, streamed from here: a receiver can't open simpcache:// (video
-            // AirPlay does not support a custom resource loader), and the taps (EQ, crossfade, 8D) only run on-device.
-            it.player.allowsExternalPlayback = false
+        videoPlayer.automaticallyWaitsToMinimizeStalling = true
+        // AirPlay as an audio route, streamed from here: the tap (EQ, 8D) only runs on-device.
+        videoPlayer.allowsExternalPlayback = false
+        host.onConfigurationChange = {
+            publishOutputs()
+            // iOS stopped the engine for a new route or sample rate. A moment later, so that a pause for
+            // the headphones coming out (a route change of its own) lands first and nothing reaches the speaker.
+            scope.launch {
+                delay(CONFIGURATION_SETTLE_MS)
+                if (backend == Backend.ENGINE && playWhenReady) applyPlayback()
+            }
         }
         scope.launch {
             dataStore.watchVideoInsteadOfPlayingAudio.collect { preference ->
@@ -171,27 +175,13 @@ class AvPlayerAdapter internal constructor(
         scope.launch {
             dataStore.normalizeVolume.collect {
                 normalizeEnabled = it == DataStoreManager.TRUE
-                decks.forEach { deck -> applyNormalization(deck) }
+                engineDecks.forEach { deck -> applyNormalization(deck.processor, deck.mediaId) }
+                applyNormalization(videoProcessor, videoMediaId)
             }
         }
         observers += notifications.addObserverForName(AVPlayerItemDidPlayToEndTimeNotification, null,
             NSOperationQueue.mainQueue) { notification ->
-            if (notification?.`object` == nativePlayer.currentItem) {
-                when {
-                    repeatMode == PlayerConstants.REPEAT_MODE_ONE -> {
-                        // The item is already here (and cached): loop it in place and report it the way
-                        // ExoPlayer does.
-                        pendingSeekPosition = 0
-                        nativePlayer.seekToTime(CMTimeMakeWithSeconds(0.0, 1000))
-                        listeners.toList().forEach {
-                            it.onMediaItemTransition(currentMediaItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
-                        }
-                        applyPlayback()
-                    }
-                    hasNextMediaItem() -> next(PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO)
-                    else -> { playWhenReady = false; setState(PlayerConstants.STATE_ENDED) }
-                }
-            }
+            if (backend == Backend.VIDEO && notification?.`object` == videoPlayer.currentItem) onTrackEnded()
         }
         observers += notifications.addObserverForName(AVAudioSessionInterruptionNotification, null,
             NSOperationQueue.mainQueue) { notification ->
@@ -216,7 +206,12 @@ class AvPlayerAdapter internal constructor(
             if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) pause()
         }
         observers += notifications.addObserverForName(AVAudioSessionMediaServicesWereResetNotification, null,
-            NSOperationQueue.mainQueue) { audioSessionActive = false }
+            NSOperationQueue.mainQueue) {
+            // Every audio object is gone, the engine's nodes included.
+            audioSessionActive = false
+            host.rebuild()
+            if (backend == Backend.ENGINE && playWhenReady) applyPlayback()
+        }
         publishOutputs()
         scope.launch {
             while (isActive) {
@@ -236,21 +231,37 @@ class AvPlayerAdapter internal constructor(
             }
             return
         }
-        val item = nativePlayer.currentItem
-        when (item?.status) {
-            AVPlayerItemStatusReadyToPlay -> if (state == PlayerConstants.STATE_BUFFERING) {
-                setState(PlayerConstants.STATE_READY)
-                setLoading(false)
-                prefetchNext()
-                applyPlayback()
+        when (backend) {
+            Backend.ENGINE -> {
+                val deck = currentDeck
+                val failure = deck.failure
+                if (failure != null && state != PlayerConstants.STATE_IDLE) {
+                    fail(failure)
+                } else if (state == PlayerConstants.STATE_READY) {
+                    // A stall mid-track: the engine wants frames the network has not brought yet.
+                    setLoading(playWhenReady && deck.starved)
+                    if (deck.finished) onTrackEnded()
+                }
             }
-            AVPlayerItemStatusFailed -> if (state != PlayerConstants.STATE_IDLE) {
-                fail(item.error?.localizedDescription ?: "Unable to play this stream")
+            Backend.VIDEO -> {
+                val item = videoPlayer.currentItem
+                when (item?.status) {
+                    AVPlayerItemStatusReadyToPlay -> if (state == PlayerConstants.STATE_BUFFERING) {
+                        setState(PlayerConstants.STATE_READY)
+                        setLoading(false)
+                        prefetchNext()
+                        applyPlayback()
+                    }
+                    AVPlayerItemStatusFailed -> if (state != PlayerConstants.STATE_IDLE) {
+                        fail(item.error?.localizedDescription ?: "Unable to play this stream")
+                    }
+                }
+                // A stall mid-track: AVPlayer wants to play but is waiting for data.
+                if (state == PlayerConstants.STATE_READY) {
+                    setLoading(playWhenReady && videoPlayer.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate)
+                }
             }
-        }
-        // A stall mid-track: AVPlayer wants to play but is waiting for data.
-        if (state == PlayerConstants.STATE_READY) {
-            setLoading(playWhenReady && nativePlayer.timeControlStatus == AVPlayerTimeControlStatusWaitingToPlayAtSpecifiedRate)
+            Backend.NONE -> Unit
         }
         val playing = isPlaying
         if (playing != lastPlaying) {
@@ -261,6 +272,23 @@ class AvPlayerAdapter internal constructor(
         if (playing) {
             skipSilenceIfNeeded()
             checkCrossfade()
+        }
+    }
+
+    /** The current track played to its end. */
+    private fun onTrackEnded() {
+        when {
+            repeatMode == PlayerConstants.REPEAT_MODE_ONE -> {
+                // The track is already here (and cached): loop it in place and report it the way ExoPlayer does.
+                pendingSeekPosition = 0
+                if (backend == Backend.ENGINE) currentDeck.seek(0) else videoPlayer.seekToTime(CMTimeMakeWithSeconds(0.0, 1000))
+                listeners.toList().forEach {
+                    it.onMediaItemTransition(currentMediaItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
+                }
+                applyPlayback()
+            }
+            hasNextMediaItem() -> next(PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+            else -> { playWhenReady = false; setState(PlayerConstants.STATE_ENDED) }
         }
     }
 
@@ -282,7 +310,9 @@ class AvPlayerAdapter internal constructor(
         listeners.toList().forEach { it.onIsLoadingChanged(value) }
     }
     private fun fail(message: String) {
-        nativePlayer.pause()
+        engineDecks.forEach { it.playing = false }
+        host.pause()
+        videoPlayer.pause()
         setLoading(false)
         setState(PlayerConstants.STATE_IDLE)
         listeners.toList().forEach { it.onPlayerError(PlayerError(2000, "AVPLAYER_ERROR", message)) }
@@ -300,86 +330,170 @@ class AvPlayerAdapter internal constructor(
             return
         }
         if (playWhenReady) {
-            if (activateAudio()) {
-                currentDeck.processor?.markStarted()
-                nativePlayer.playImmediatelyAtRate(playbackParameters.speed)
-            } else {
+            if (!activateAudio()) {
                 fail("Unable to activate the audio session")
+                return
+            }
+            when (backend) {
+                Backend.ENGINE -> startEngineDeck()
+                Backend.VIDEO -> {
+                    videoProcessor?.markStarted()
+                    videoPlayer.playImmediatelyAtRate(playbackParameters.speed)
+                }
+                Backend.NONE -> Unit
             }
         } else {
             // Pausing mid-fade lands on the incoming track, as Android and Desktop do; a next track
-            // still being cued (already playing, silent) is dropped.
+            // still being prepared is dropped.
             abortCrossfade()
-            nativePlayer.pause()
+            pauseEngine()
+            videoPlayer.pause()
         }
     }
-    private fun applyVolumes() {
-        decks.forEach { it.player.volume = volume * sleepFadeFactor * it.fadeGain }
+
+    /** Plays the current deck from where it stands; one still loading starts when [load] has it ready. */
+    private fun startEngineDeck() {
+        if (state != PlayerConstants.STATE_READY) return
+        if (!host.start()) {
+            fail("Unable to start the audio output")
+            return
+        }
+        val deck = currentDeck
+        if (!deck.playing) {
+            deck.processor?.markStarted()
+            deck.playing = true
+        }
     }
+
+    /**
+     * Holds the decks where they are. AirPlay and Bluetooth hold up to seconds of audio past what was heard,
+     * which a pause throws away, so the deck then starts over from what was heard.
+     */
+    private fun pauseEngine() {
+        val deck = currentDeck
+        val rewindTo =
+            currentPosition.takeIf {
+                backend == Backend.ENGINE && deck.playing && !deck.finished && host.outputLatencySeconds > PAUSE_REWIND_LATENCY_S
+            }
+        engineDecks.forEach { it.playing = false }
+        host.pause()
+        rewindTo?.let { deck.seek(it) }
+    }
+
+    private fun applyVolumes() {
+        val level = volume * sleepFadeFactor
+        host.volume = level
+        videoPlayer.volume = level
+    }
+
+    /** The user's speed and pitch on every deck but the one a crossfade is ramping. */
+    private fun applyTempo() {
+        engineDecks.forEach { if (it !== fadingDeck) it.setTempo(playbackParameters.speed, playbackParameters.pitch) }
+    }
+
+    private fun newEngineProcessor() =
+        TrackAudioProcessor(audioSettings, shiftsPitch = false).also { it.configure(ENGINE_SAMPLE_RATE, EngineDeck.MAX_RENDER_FRAMES) }
 
     private fun downloadedAudio(videoId: String) = audioDownloadPath(videoId).takeIf { fileSystem().exists(it) }
 
+    /** Where a track plays from. */
+    private sealed interface PlaybackSource {
+        /** AAC the engine reads, and what AVPlayer plays instead when the engine cannot read it. */
+        class Engine(
+            val bytes: AudioByteSource,
+            val fallback: NSURL,
+        ) : PlaybackSource
+
+        class Video(
+            val item: AVPlayerItem,
+        ) : PlaybackSource
+    }
+
     /**
-     * The item for [media] and whether its audio can be tapped (false for HLS). A download plays from
-     * disk; a song goes through the cache; video and live play from their HLS URL.
+     * Where [media] plays from: a download from disk, a song from the cache (filling it as it plays),
+     * video and live from their HLS URL.
      */
-    private suspend fun createItem(media: GenericMediaItem, wantsVideo: Boolean): AVPlayerItem {
+    private suspend fun openSource(
+        media: GenericMediaItem,
+        wantsVideo: Boolean,
+    ): PlaybackSource {
+        val id = media.mediaId
         if (wantsVideo) {
-            IosVideoDownloads.localUrl(media.mediaId)?.let { return AVPlayerItem.playerItemWithURL(it) }
+            IosVideoDownloads.localUrl(id)?.let { return PlaybackSource.Video(AVPlayerItem.playerItemWithURL(it)) }
         }
-        downloadedAudio(media.mediaId)?.let {
-            repairFragmentedDurations(it)
-            return AVPlayerItem.playerItemWithURL(NSURL.fileURLWithPath(it.toString()))
-        }
-        val uri = media.uri
-        if (!wantsVideo && uri != null && uri.startsWith("file://")) {
-            return AVPlayerItem.playerItemWithURL(NSURL.URLWithString(uri)!!)
-        }
+        downloadedAudio(id)?.let { return PlaybackSource.Engine(FileByteSource(it), NSURL.fileURLWithPath(it.toString())) }
         if (!wantsVideo) {
-            cache.completeFile(media.mediaId)?.let {
-                return AVPlayerItem.playerItemWithAsset(cache.asset(media.mediaId, ""))
-            }
+            cache.completeFile(id)?.let { return PlaybackSource.Engine(cache.openReader(id, null), NSURL.fileURLWithPath(it.toString())) }
         }
         val audio =
             if (wantsVideo) {
                 null
             } else {
                 withContext(Dispatchers.IO) {
-                    streams.getStream(dataStore, media.mediaId, false, false, audioMimeType = "audio/mp4").filterNotNull().firstOrNull()
+                    streams.getStream(dataStore, id, false, false, audioMimeType = "audio/mp4").filterNotNull().firstOrNull()
                 }
             }
         if (audio != null && !audio.contains(".m3u8")) {
-            return AVPlayerItem.playerItemWithAsset(cache.asset(media.mediaId, audio))
+            val url = NSURL.URLWithString(audio) ?: error("Invalid stream URL")
+            return PlaybackSource.Engine(cache.openReader(id, audio), url)
         }
         // HLS combines audio/video in a format AVFoundation can decode without the separate
         // WebM/Opus demuxing used by the Android and desktop engines.
         val muxed =
             audio ?: withContext(Dispatchers.IO) {
-                streams.getStream(dataStore, media.mediaId, false, wantsVideo, muxed = true).filterNotNull().firstOrNull()
+                streams.getStream(dataStore, id, false, wantsVideo, muxed = true).filterNotNull().firstOrNull()
             }
         val url = muxed?.let { NSURL.URLWithString(it) } ?: error("No playable stream was returned")
-        return AVPlayerItem.playerItemWithURL(url)
+        return PlaybackSource.Video(AVPlayerItem.playerItemWithURL(url))
+    }
+
+    /** What AVPlayer plays when the engine cannot read [source]; a file gets the duration repair AVFoundation needs. */
+    private fun fallbackItem(source: PlaybackSource.Engine): AVPlayerItem {
+        if (source.fallback.scheme == "file") source.fallback.path?.let { repairFragmentedDurations(it.toPath()) }
+        return AVPlayerItem.playerItemWithURL(source.fallback)
+    }
+
+    /** Loads [source] on the current deck; false when the engine cannot read it. */
+    private suspend fun loadEngine(
+        source: PlaybackSource.Engine,
+        mediaId: String,
+    ): Boolean {
+        val deck = currentDeck
+        val processor = newEngineProcessor()
+        val loadedAt = pendingSeekPosition
+        try {
+            deck.load(source.bytes, mediaId, loadedAt, processor)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Logger.w(TAG, "The engine cannot play $mediaId (${error.message}); AVPlayer plays it instead")
+            deck.stop()
+            return false
+        }
+        // A seek while it loaded.
+        if (pendingSeekPosition != loadedAt) deck.seek(pendingSeekPosition)
+        applyNormalization(processor, mediaId)
+        applyTempo()
+        return true
     }
 
     /**
-     * Gives [deck] a processor for [item], its tap already on the item's audio track when the item
-     * reaches the player. Added once the item was playing, the tap rebuilt its audio chain and cut the
-     * sound for ~0.1 s at the start of every track and right after a crossfade's hand-over. HLS has no
-     * audio track to tap and plays without effects.
+     * Gives the video player a processor for [item], its tap already on the item's audio track when the
+     * item reaches the player. Added once the item was playing, the tap rebuilt its audio chain and cut the
+     * sound for ~0.1 s at the start of every track. HLS has no audio track to tap and plays without effects.
      */
-    private suspend fun prepareDeck(
-        deck: Deck,
+    private suspend fun prepareVideo(
         item: AVPlayerItem,
         mediaId: String,
     ) {
         item.audioTimePitchAlgorithm = AVAudioTimePitchAlgorithmSpectral
-        val processor = TrackAudioProcessor(audioSettings)
-        deck.processor = processor
-        deck.mediaId = mediaId
-        deck.tapped = audioTrackOf(item)?.let { attachAudioTap(item, it, processor) } == true
+        val processor = TrackAudioProcessor(audioSettings, shiftsPitch = true)
+        val tapped = audioTrackOf(item)?.let { attachAudioTap(item, it, processor) } == true
         // Info, so it reaches the log file: whether EQ and effects can act on this track.
-        Logger.i(TAG, "Audio tap for $mediaId: ${if (deck.tapped) "attached" else "no tappable audio track"}")
-        applyNormalization(deck)
+        Logger.i(TAG, "Audio tap for $mediaId: ${if (tapped) "attached" else "no tappable audio track"}")
+        videoProcessor = processor.takeIf { tapped }
+        videoMediaId = mediaId
+        applyNormalization(videoProcessor, mediaId)
     }
 
     /** The audio track of [item]'s asset once AVFoundation has read it; null for HLS, which lists none. */
@@ -392,22 +506,11 @@ class AvPlayerAdapter internal constructor(
             }
         }
 
-    /** Seeks exactly and returns once AVPlayer is there, so what plays next starts where it should. */
-    private suspend fun awaitSeek(
-        player: AVPlayer,
-        positionMs: Long,
-    ) {
-        val exact = CMTimeMakeWithSeconds(0.0, 1000)
-        withTimeoutOrNull(READY_TIMEOUT_MS) {
-            suspendCancellableCoroutine<Unit> { continuation ->
-                player.seekToTime(
-                    CMTimeMakeWithSeconds(positionMs / 1000.0, 1000),
-                    toleranceBefore = exact,
-                    toleranceAfter = exact,
-                    completionHandler = { _ -> continuation.resume(Unit) },
-                )
-            }
-        }
+    private fun stopVideo() {
+        videoPlayer.pause()
+        videoPlayer.replaceCurrentItemWithPlayerItem(null)
+        videoProcessor = null
+        videoMediaId = null
     }
 
     private fun load(position: Long = 0) {
@@ -421,22 +524,39 @@ class AvPlayerAdapter internal constructor(
         pendingSeekPosition = position.coerceAtLeast(0)
         val media = currentMediaItem ?: return
         val wantsVideo = watchVideoEnabled && media.isVideo()
-        val deck = currentDeck
-        deck.player.pause()
-        deck.player.replaceCurrentItemWithPlayerItem(null)
-        deck.fadeGain = 1f
-        applyVolumes()
+        currentDeck.stop()
+        // Idle until the track is ready: a running engine renders silence for nothing.
+        host.pause()
+        stopVideo()
+        backend = Backend.NONE
         setState(PlayerConstants.STATE_BUFFERING)
         setLoading(true)
         loadJob = scope.launch {
             try {
-                val item = createItem(media, wantsVideo)
-                ensureActive()
+                val source = openSource(media, wantsVideo)
+                if (request != generation) {
+                    (source as? PlaybackSource.Engine)?.bytes?.close()
+                    return@launch
+                }
+                val item =
+                    when (source) {
+                        is PlaybackSource.Engine -> if (loadEngine(source, media.mediaId)) null else fallbackItem(source)
+                        is PlaybackSource.Video -> source.item
+                    }
                 if (request != generation) return@launch
-                prepareDeck(deck, item, media.mediaId)
+                if (item == null) {
+                    backend = Backend.ENGINE
+                    setState(PlayerConstants.STATE_READY)
+                    setLoading(false)
+                    prefetchNext()
+                    applyPlayback()
+                    return@launch
+                }
+                prepareVideo(item, media.mediaId)
                 if (request != generation) return@launch
-                deck.player.replaceCurrentItemWithPlayerItem(item)
-                if (pendingSeekPosition > 0) deck.player.seekToTime(CMTimeMakeWithSeconds(pendingSeekPosition / 1000.0, 1000))
+                videoPlayer.replaceCurrentItemWithPlayerItem(item)
+                backend = Backend.VIDEO
+                if (pendingSeekPosition > 0) videoPlayer.seekToTime(CMTimeMakeWithSeconds(pendingSeekPosition / 1000.0, 1000))
                 applyPlayback()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { if (request == generation) fail(error.message ?: "Playback failed") }
@@ -464,9 +584,12 @@ class AvPlayerAdapter internal constructor(
         }
     }
 
-    private fun applyNormalization(deck: Deck) {
-        val processor = deck.processor ?: return
-        val id = deck.mediaId ?: return
+    private fun applyNormalization(
+        processor: TrackAudioProcessor?,
+        id: String?,
+    ) {
+        processor ?: return
+        id ?: return
         if (!normalizeEnabled) {
             processor.normalizeGain = 1f
             return
@@ -484,7 +607,9 @@ class AvPlayerAdapter internal constructor(
     private fun enterRemote(name: String) {
         val position = currentPosition
         abortCrossfade()
-        decks.forEach { it.player.pause() }
+        engineDecks.forEach { it.playing = false }
+        host.pause()
+        videoPlayer.pause()
         remoteName = name
         listeners.toList().forEach { it.onCastStateChanged(GenericCastState(isRemote = true, deviceName = name)) }
         if (currentMediaItem != null) remoteLoad(position)
@@ -577,7 +702,9 @@ class AvPlayerAdapter internal constructor(
 
     private fun checkCrossfade() {
         if (crossfadeJob?.isActive == true || fadingDeck != null || crossfadeGaveUpGeneration == generation) return
-        if (!crossfadeEnabled || crossfadeSuppressed || airPlayRoute || repeatMode == PlayerConstants.REPEAT_MODE_ONE) return
+        if (!crossfadeEnabled || crossfadeSuppressed || repeatMode == PlayerConstants.REPEAT_MODE_ONE) return
+        // Both tracks must be on the engine: video and HLS play through AVPlayer.
+        if (backend != Backend.ENGINE) return
         if (state != PlayerConstants.STATE_READY) return
         val nextIndex = nextIndexOrNull() ?: return
         val current = currentMediaItem ?: return
@@ -610,13 +737,10 @@ class AvPlayerAdapter internal constructor(
     }
 
     /**
-     * Gets the next track ready on the other deck and fades into it.
-     *
-     * The incoming track starts playing silent (cued in its tap, or at volume 0 without one) and the
-     * hand-over waits until it is really sounding. Started at the hand-over, it stalled for 0.1–0.2 s
-     * first, and that stall reached the whole app as a pause and a spinner in the middle of the blend.
-     * Where the blend sits is worked out once the track is ready, not when the fade was asked for:
-     * getting the next track ready takes seconds while the outgoing one keeps playing.
+     * Gets the next track ready on the other deck and fades into it. Both decks play into one engine, so
+     * the hand-over has no gap, and AutoMix moves the outgoing track's speed and key on its time-pitch unit
+     * step by step without a dropout. Where the blend sits is worked out once the track is ready, not when
+     * the fade was asked for: getting the next track ready takes time while the outgoing one plays on.
      */
     private fun startCrossfade(
         nextIndex: Int,
@@ -632,20 +756,15 @@ class AvPlayerAdapter internal constructor(
         fun stillWanted() = requestGeneration == generation && playWhenReady && !released
 
         fun dropIncoming(giveUp: Boolean) {
-            incoming.player.pause()
-            incoming.player.replaceCurrentItemWithPlayerItem(null)
-            incoming.processor = null
-            incoming.tapped = false
-            incoming.fadeGain = 1f
-            applyVolumes()
+            incoming.stop()
             if (giveUp) crossfadeGaveUpGeneration = requestGeneration
         }
         crossfadeJob =
             scope.launch {
                 val media = items.getOrNull(nextIndex) ?: return@launch
-                val item =
+                val source =
                     try {
-                        createItem(media, wantsVideo = false)
+                        openSource(media, wantsVideo = false)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
@@ -653,22 +772,35 @@ class AvPlayerAdapter internal constructor(
                         crossfadeGaveUpGeneration = requestGeneration
                         return@launch
                     }
-                if (requestGeneration != generation) return@launch
-                prepareDeck(incoming, item, media.mediaId)
-                if (requestGeneration != generation) return@launch
-                // Silent until the fade starts: in its tap when it has one, by its volume when not.
-                if (incoming.tapped) incoming.processor?.cue() else incoming.fadeGain = 0f
-                applyVolumes()
-                incoming.player.replaceCurrentItemWithPlayerItem(item)
-                val waitStart = TimeSource.Monotonic.markNow()
-                while (item.status != AVPlayerItemStatusReadyToPlay) {
-                    if (item.status == AVPlayerItemStatusFailed || waitStart.elapsedNow().inWholeMilliseconds > READY_TIMEOUT_MS) {
-                        Logger.w(TAG, "Crossfade: next track never got ready, plain transition instead")
-                        dropIncoming(giveUp = true)
-                        return@launch
-                    }
-                    delay(TICK_MS)
+                if (source !is PlaybackSource.Engine) {
+                    // Only offered as HLS: AVPlayer plays it, after a plain transition.
+                    crossfadeGaveUpGeneration = requestGeneration
+                    return@launch
                 }
+                if (requestGeneration != generation) {
+                    source.bytes.close()
+                    return@launch
+                }
+                val processor = newEngineProcessor()
+                val firstGuess = plan?.startingAt(currentPosition)?.incomingStartMs ?: 0L
+                val loaded =
+                    try {
+                        withTimeout(READY_TIMEOUT_MS) { incoming.load(source.bytes, media.mediaId, firstGuess, processor) }
+                        true
+                    } catch (timeout: TimeoutCancellationException) {
+                        false
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        false
+                    }
+                if (!loaded) {
+                    Logger.w(TAG, "Crossfade: next track never got ready, plain transition instead")
+                    dropIncoming(giveUp = true)
+                    return@launch
+                }
+                applyNormalization(processor, media.mediaId)
+                incoming.setTempo(playbackParameters.speed, playbackParameters.pitch)
                 if (!stillWanted()) {
                     dropIncoming(giveUp = false)
                     return@launch
@@ -680,18 +812,13 @@ class AvPlayerAdapter internal constructor(
                     dropIncoming(giveUp = false)
                     return@launch
                 }
-                placed?.incomingStartMs?.takeIf { it > 0 }?.let { awaitSeek(incoming.player, it) }
-                if (!stillWanted()) {
-                    dropIncoming(giveUp = false)
-                    return@launch
-                }
-                incoming.processor?.markStarted()
-                incoming.player.playImmediatelyAtRate(playbackParameters.speed)
-                val cueStart = TimeSource.Monotonic.markNow()
-                while (incoming.player.timeControlStatus != AVPlayerTimeControlStatusPlaying &&
-                    cueStart.elapsedNow().inWholeMilliseconds < CUE_TIMEOUT_MS
-                ) {
-                    delay(CUE_POLL_MS)
+                // A fade that starts later than planned starts the incoming track as much later.
+                if (placed != null && abs(placed.incomingStartMs - firstGuess) > INCOMING_SLIP_MS) {
+                    val restarted = incoming.seek(placed.incomingStartMs)
+                    if (restarted == null || !incoming.awaitBuffered(restarted, CUE_TIMEOUT_MS)) {
+                        dropIncoming(giveUp = false)
+                        return@launch
+                    }
                 }
                 if (!stillWanted()) {
                     dropIncoming(giveUp = false)
@@ -708,23 +835,23 @@ class AvPlayerAdapter internal constructor(
                     }
                 val fadeMs = plannedMs.coerceAtLeast(MIN_FADE_MS)
                 val outgoingProcessor = outgoing.processor
-                val incomingProcessor = incoming.processor
                 if (djCrossfadeEnabled) {
                     outgoingProcessor?.djFilterType = BiquadFilter.FilterType.LOW_PASS
                     outgoingProcessor?.djCutoffHz = IosAutoMix.LPF_START_HZ
                     outgoingProcessor?.djFilterEnabled = true
-                    incomingProcessor?.djFilterType = BiquadFilter.FilterType.HIGH_PASS
-                    incomingProcessor?.djCutoffHz = IosAutoMix.HPF_START_HZ
-                    incomingProcessor?.djFilterEnabled = true
+                    processor.djFilterType = BiquadFilter.FilterType.HIGH_PASS
+                    processor.djCutoffHz = IosAutoMix.HPF_START_HZ
+                    processor.djFilterEnabled = true
                 }
-                // The ramps in the taps start before the listeners run, so their work cannot hold them up.
-                if (outgoing.tapped) outgoingProcessor?.startFade(fadeMs, fadeIn = false)
-                if (incoming.tapped) incomingProcessor?.startFade(fadeMs, fadeIn = true)
+                // The volumes ramp in the processors, on the clock of the audio being rendered.
+                outgoingProcessor?.startFade(fadeMs, fadeIn = false)
+                processor.startFade(fadeMs, fadeIn = true)
+                processor.markStarted()
+                incoming.playing = true
                 val fadeStart = TimeSource.Monotonic.markNow()
 
                 // Hand over: from here the incoming deck is "current", as Desktop does at the start of a fade.
-                deckIndex = decks.indexOf(incoming)
-                currentPlayerFlow.value = incoming.player
+                deckIndex = engineDecks.indexOf(incoming)
                 fadingDeck = outgoing
                 index = nextIndex
                 currentMediaItem?.let { pinnedNextItems.remove(it) }
@@ -732,31 +859,19 @@ class AvPlayerAdapter internal constructor(
                 listeners.toList().forEach { it.onCrossfadeStateChanged(true) }
                 listeners.toList().forEach { it.onMediaItemTransition(currentMediaItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO) }
 
-                // Left on the main thread: AVPlayer's rate, and the volume of a deck that has no tap.
+                // AutoMix: the outgoing track reaches the incoming one's tempo and key over the first part of the fade.
                 val speed = playbackParameters.speed
+                val pitch = playbackParameters.pitch
                 val rampTempo = speedRatio != 1f || pitchRatio != 1f
-                var outgoingRate = speed
-                for (step in 0..FADE_STEPS) {
-                    val wait = fadeMs * step / FADE_STEPS - fadeStart.elapsedNow().inWholeMilliseconds
-                    if (wait > 0) delay(wait)
+                while (true) {
                     val progress = (fadeStart.elapsedNow().inWholeMilliseconds.toFloat() / fadeMs).coerceIn(0f, 1f)
-                    val angle = progress * PI / 2
-                    if (!outgoing.tapped || !incoming.tapped) {
-                        if (!outgoing.tapped) outgoing.fadeGain = cos(angle).toFloat()
-                        if (!incoming.tapped) incoming.fadeGain = sin(angle).toFloat()
-                        applyVolumes()
-                    }
                     if (rampTempo) {
                         val linear = (progress / IosAutoMix.BPM_RAMP_PORTION).coerceAtMost(1f)
                         val ramp = linear * linear * (3f - 2f * linear)
-                        val rate = autoMix.quantize(autoMix.lerp(1f, speedRatio, ramp) * speed)
-                        // Written only when it moves: every write makes AVPlayer apply its rate again.
-                        if (rate != outgoingRate) {
-                            outgoingRate = rate
-                            outgoing.player.rate = rate
-                        }
-                        outgoingProcessor?.extraPitch = autoMix.quantize(autoMix.lerp(1f, pitchRatio, ramp))
+                        outgoing.setTempo(autoMix.lerp(1f, speedRatio, ramp) * speed, autoMix.lerp(1f, pitchRatio, ramp) * pitch)
                     }
+                    if (progress >= 1f) break
+                    delay(TEMPO_STEP_MS)
                 }
                 finishCrossfadeNow()
             }
@@ -768,24 +883,19 @@ class AvPlayerAdapter internal constructor(
         crossfadeJob?.cancel()
         crossfadeJob = null
         fadingDeck = null
-        fading.player.pause()
-        fading.player.replaceCurrentItemWithPlayerItem(null)
-        fading.fadeGain = 1f
-        fading.processor = null
-        fading.tapped = false
-        currentDeck.fadeGain = 1f
+        fading.stop()
         currentDeck.processor?.let {
             it.endFade()
             it.djFilterEnabled = false
         }
-        applyVolumes()
+        applyTempo()
         listeners.toList().forEach { it.onCrossfadeStateChanged(false) }
         prefetchNext()
     }
 
     /**
      * Called before anything moves the queue or stops playback: a fade in progress ends, and a next
-     * track still being prepared or cued (playing silent) is dropped.
+     * track still being prepared is dropped.
      */
     private fun abortCrossfade() {
         if (fadingDeck != null) {
@@ -793,12 +903,7 @@ class AvPlayerAdapter internal constructor(
         } else if (crossfadeJob?.isActive == true) {
             crossfadeJob?.cancel()
             crossfadeJob = null
-            otherDeck.player.pause()
-            otherDeck.player.replaceCurrentItemWithPlayerItem(null)
-            otherDeck.processor = null
-            otherDeck.tapped = false
-            otherDeck.fadeGain = 1f
-            applyVolumes()
+            otherDeck.stop()
         }
     }
 
@@ -860,14 +965,14 @@ class AvPlayerAdapter internal constructor(
     }
 
     override fun play() = mutate {
-        if (state == PlayerConstants.STATE_ENDED && nativePlayer.currentItem != null) {
+        if (state == PlayerConstants.STATE_ENDED && backend != Backend.NONE) {
             // A track parked at its end plays nothing; start it over, as Android and Desktop do.
             pendingSeekPosition = 0
-            nativePlayer.seekToTime(CMTimeMakeWithSeconds(0.0, 1000))
+            if (backend == Backend.ENGINE) currentDeck.seek(0) else videoPlayer.seekToTime(CMTimeMakeWithSeconds(0.0, 1000))
             setState(PlayerConstants.STATE_READY)
         }
         playWhenReady = true
-        if (nativePlayer.currentItem == null) prepare()
+        if (backend == Backend.NONE && loadJob?.isActive != true) prepare()
     }
     override fun pause() {
         playWhenReady = false
@@ -877,9 +982,13 @@ class AvPlayerAdapter internal constructor(
     override fun stop() = mutate {
         abortCrossfade()
         playWhenReady = false; loadJob?.cancel(); generation++; pendingSeekPosition = 0
-        nativePlayer.replaceCurrentItemWithPlayerItem(null); setLoading(false); setState(PlayerConstants.STATE_IDLE)
+        currentDeck.stop(); stopVideo(); backend = Backend.NONE
+        setLoading(false); setState(PlayerConstants.STATE_IDLE)
     }
-    override fun prepare() = mutate { if (index < 0 && items.isNotEmpty()) index = 0; if (nativePlayer.currentItem == null) load() }
+    override fun prepare() = mutate {
+        if (index < 0 && items.isNotEmpty()) index = 0
+        if (backend == Backend.NONE && loadJob?.isActive != true) load()
+    }
     override fun seekTo(positionMs: Long) = mutate {
         if (remoteActive) {
             IosCastHub.remote?.seek(positionMs.coerceAtLeast(0))
@@ -890,7 +999,11 @@ class AvPlayerAdapter internal constructor(
         abortCrossfade()
         val position = positionMs.coerceAtLeast(0)
         pendingSeekPosition = position
-        nativePlayer.seekToTime(CMTimeMakeWithSeconds(position / 1000.0, 1000))
+        when (backend) {
+            Backend.ENGINE -> currentDeck.seek(position)
+            Backend.VIDEO -> videoPlayer.seekToTime(CMTimeMakeWithSeconds(position / 1000.0, 1000))
+            Backend.NONE -> Unit
+        }
         listeners.toList().forEach { it.onSeeked(position) }
     }
     override fun seekTo(mediaItemIndex: Int, positionMs: Long) = mutate { select(mediaItemIndex, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_SEEK, positionMs) }
@@ -971,26 +1084,43 @@ class AvPlayerAdapter internal constructor(
     override fun getCurrentMediaTimeLine(): List<GenericMediaItem> = order.mapNotNull(items::getOrNull)
     override fun getUnshuffledIndex(shuffledIndex: Int): Int = order.getOrElse(shuffledIndex) { -1 }
     override val isPlaying get() =
-        if (remoteActive) IosCastHub.status.value.playing
-        else nativePlayer.timeControlStatus == AVPlayerTimeControlStatusPlaying && nativePlayer.error == null
+        when {
+            remoteActive -> IosCastHub.status.value.playing
+            backend == Backend.ENGINE ->
+                state == PlayerConstants.STATE_READY && host.running && currentDeck.playing && !currentDeck.starved
+            backend == Backend.VIDEO ->
+                videoPlayer.timeControlStatus == AVPlayerTimeControlStatusPlaying && videoPlayer.error == null
+            else -> false
+        }
     override val currentPosition get() =
-        if (remoteActive) {
-            // The receiver reports its position now and then; carry it forward while it plays.
-            val status = IosCastHub.status.value
-            status.positionMs + if (status.playing) remoteStatusAt.elapsedNow().inWholeMilliseconds else 0L
-        } else if (nativePlayer.currentItem?.status != AVPlayerItemStatusReadyToPlay) {
+        when {
+            remoteActive -> {
+                // The receiver reports its position now and then; carry it forward while it plays.
+                val status = IosCastHub.status.value
+                status.positionMs + if (status.playing) remoteStatusAt.elapsedNow().inWholeMilliseconds else 0L
+            }
+            backend == Backend.ENGINE -> currentDeck.positionMs(host.outputLatencySeconds)
+            backend == Backend.VIDEO && videoPlayer.currentItem?.status == AVPlayerItemStatusReadyToPlay ->
+                secondsToMillis(CMTimeGetSeconds(videoPlayer.currentTime()))
             // Still loading: where it will start, as ExoPlayer reports during preparation, not 0.
-            pendingSeekPosition
-        } else {
-            secondsToMillis(CMTimeGetSeconds(nativePlayer.currentTime()))
+            else -> pendingSeekPosition
         }
     override val duration get() =
-        if (remoteActive) IosCastHub.status.value.durationMs
-        else nativePlayer.currentItem?.let { secondsToMillis(CMTimeGetSeconds(it.duration)) } ?: 0L
-    override val bufferedPosition get() = nativePlayer.currentItem?.loadedTimeRanges?.lastOrNull()?.let {
-        val range = (it as NSValue).CMTimeRangeValue
-        secondsToMillis(CMTimeGetSeconds(CMTimeRangeGetEnd(range)))
-    } ?: 0L
+        when {
+            remoteActive -> IosCastHub.status.value.durationMs
+            backend == Backend.ENGINE -> currentDeck.durationMs
+            backend == Backend.VIDEO -> videoPlayer.currentItem?.let { secondsToMillis(CMTimeGetSeconds(it.duration)) } ?: 0L
+            else -> 0L
+        }
+    override val bufferedPosition get() =
+        when (backend) {
+            Backend.ENGINE -> currentDeck.bufferedMs
+            Backend.VIDEO -> videoPlayer.currentItem?.loadedTimeRanges?.lastOrNull()?.let {
+                val range = (it as NSValue).CMTimeRangeValue
+                secondsToMillis(CMTimeGetSeconds(CMTimeRangeGetEnd(range)))
+            } ?: 0L
+            Backend.NONE -> 0L
+        }
     override val bufferedPercentage get() = if (duration > 0) (bufferedPosition * 100 / duration).toInt().coerceIn(0, 100) else 0
     override val currentMediaItem get() = items.getOrNull(index)
     override val currentMediaItemIndex get() = index
@@ -1006,13 +1136,14 @@ class AvPlayerAdapter internal constructor(
     override var playWhenReady = false
         set(value) { mutate { field = value; applyPlayback() } }
 
-    /** Speed is AVPlayer's rate (pitch kept by the spectral algorithm); pitch is shifted in the tap. */
+    /** Songs: the decks' time-pitch units. Video: AVPlayer's rate (pitch kept by the spectral algorithm), pitch in the tap. */
     override var playbackParameters = GenericPlaybackParameters.DEFAULT
         set(value) {
             mutate {
                 field = value
                 audioSettings.pitch = value.pitch
-                applyPlayback()
+                applyTempo()
+                if (backend == Backend.VIDEO && playWhenReady) videoPlayer.rate = value.speed
             }
         }
     override val audioSessionId = PlayerConstants.AUDIO_SESSION_ID_UNSET
@@ -1062,7 +1193,7 @@ class AvPlayerAdapter internal constructor(
 
     private fun publishOutputs() {
         val ports = AVAudioSession.sharedInstance().currentRoute.outputs.filterIsInstance<AVAudioSessionPortDescription>()
-        airPlayRoute = ports.any { it.portType == AVAudioSessionPortAirPlay }
+        host.refreshLatency()
         outputs.value =
             ports
                 .map { port ->
@@ -1091,7 +1222,9 @@ class AvPlayerAdapter internal constructor(
     override fun removeListener(listener: MediaPlayerListener) { listeners.remove(listener) }
     override fun release() = mutate {
         released = true; generation++; loadJob?.cancel(); crossfadeJob?.cancel()
-        decks.forEach { it.player.pause(); it.player.replaceCurrentItemWithPlayerItem(null) }
+        engineDecks.forEach { it.release() }
+        host.rebuild()
+        stopVideo()
         observers.forEach(notifications::removeObserver); observers.clear(); listeners.clear(); scope.cancel()
     }
     private fun secondsToMillis(seconds: Double): Long = if (seconds.isFinite() && seconds >= 0) (seconds * 1000).toLong() else 0L
@@ -1099,14 +1232,24 @@ class AvPlayerAdapter internal constructor(
     private companion object {
         const val TAG = "AvPlayerAdapter"
         const val TICK_MS = 100L
-        const val FADE_STEPS = 50
         const val PREPARE_LEAD_MS = 1_500L
         const val PLAN_TOLERANCE_MS = 1_000L
         const val READY_TIMEOUT_MS = 8_000L
 
-        // How long a cued next track may take to start sounding before the fade starts anyway.
+        // How long the next track may take to decode again from a later start before the fade is dropped.
         const val CUE_TIMEOUT_MS = 3_000L
-        const val CUE_POLL_MS = 20L
+
+        // How often AutoMix moves the outgoing track's speed and key; the time-pitch unit takes any step.
+        const val TEMPO_STEP_MS = 50L
+
+        // A fade starting this much later than planned restarts the incoming track from the moved place.
+        const val INCOMING_SLIP_MS = 150L
+
+        // Output latency beyond which a pause rewinds to what was heard (AirPlay, Bluetooth).
+        const val PAUSE_REWIND_LATENCY_S = 0.3
+
+        // A route change settles before the engine restarts on the new output.
+        const val CONFIGURATION_SETTLE_MS = 150L
 
         // Shortest fade worth running when little of the outgoing track is left.
         const val MIN_FADE_MS = 500L

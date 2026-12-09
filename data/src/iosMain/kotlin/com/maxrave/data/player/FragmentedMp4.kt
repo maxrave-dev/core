@@ -1,16 +1,9 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
-
 package com.maxrave.data.player
 
 import com.maxrave.data.io.fileSystem
 import com.maxrave.logger.Logger
-import kotlinx.cinterop.addressOf
-import kotlinx.cinterop.usePinned
 import okio.Path
 import okio.use
-import platform.Foundation.NSData
-import platform.Foundation.create
-import platform.posix.memcpy
 
 /**
  * YouTube's audio is fragmented MP4 that still writes the whole length into mvhd, tkhd and mdhd.
@@ -58,16 +51,6 @@ internal fun repairFragmentedDurations(path: Path) {
             if (read > 0 && zeroFragmentedDurations(head)) handle.write(0, head, 0, read)
         }
     }.onFailure { Logger.w(TAG, "Could not repair the durations of $path: ${it.message}") }
-}
-
-/** The same repair on bytes that start at offset 0 of the file and go straight to AVFoundation. */
-internal fun NSData.withFragmentedDurationsZeroed(): NSData {
-    val count = length.toInt()
-    if (count == 0) return this
-    val bytes = ByteArray(count)
-    bytes.usePinned { memcpy(it.addressOf(0), this.bytes, length) }
-    if (!zeroFragmentedDurations(bytes)) return this
-    return bytes.usePinned { NSData.create(bytes = it.addressOf(0), length = length) }
 }
 
 private fun findBox(
