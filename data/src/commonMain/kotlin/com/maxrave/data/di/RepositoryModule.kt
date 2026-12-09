@@ -22,6 +22,8 @@ import com.maxrave.data.repository.SongRepositoryImpl
 import com.maxrave.data.repository.StreamRepositoryImpl
 import com.maxrave.data.repository.TasteRepositoryImpl
 import com.maxrave.data.repository.UpdateRepositoryImpl
+import com.maxrave.data.repository.UsageStatisticsRepositoryImpl
+import com.maxrave.data.dataStore.createLocalDataStore
 import com.maxrave.domain.repository.AccountRepository
 import com.maxrave.domain.repository.AlbumRepository
 import com.maxrave.domain.repository.AnalyticsRepository
@@ -41,6 +43,7 @@ import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.repository.TasteRepository
 import com.maxrave.domain.repository.UpdateRepository
+import com.maxrave.domain.repository.UsageStatisticsRepository
 import org.koin.core.qualifier.named
 import org.koin.dsl.module
 
@@ -131,5 +134,9 @@ val repositoryModule =
         // Lazy: only the taste card in Library asks for it.
         single<TasteRepository> {
             TasteRepositoryImpl(get(), get())
+        }
+
+        single<UsageStatisticsRepository> {
+            UsageStatisticsRepositoryImpl(createLocalDataStore("usage_statistics"))
         }
     }

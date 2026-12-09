@@ -10,6 +10,16 @@ interface TelemetrySink {
         attributes: Map<String, String>,
     )
 
+    /**
+     * Adds [value] to [name], summed when querying; a negative value takes back a row sent earlier with the same attributes.
+     * A distribution, because iOS counters take only positive whole numbers.
+     */
+    fun add(
+        name: String,
+        value: Double,
+        attributes: Map<String, String>,
+    ) {}
+
     /** Sends what is buffered now. Blocking: call it off the main thread. */
     fun flush() {}
 }
@@ -22,7 +32,7 @@ interface TelemetrySink {
  */
 object Telemetry {
     /** Bump when an event's meaning changes, so old and new numbers are not mixed. */
-    const val VERSION = "1"
+    const val VERSION = "2"
 
     @Volatile var sink: TelemetrySink? = null
 
@@ -50,6 +60,19 @@ object Telemetry {
         if (!enabled) return
         sink?.count(name, attributesOf(attributes))
     }
+
+    /** Adds [value] to [name] with exactly [attributes] (built by [attributes]), so a -1 later can take that row back. */
+    fun add(
+        name: String,
+        value: Double,
+        attributes: Map<String, String>,
+    ) {
+        if (!enabled) return
+        sink?.add(name, value, attributes)
+    }
+
+    /** What [event] would send: the persona, `tv` and [extra]. */
+    fun attributes(vararg extra: Pair<String, String>): Map<String, String> = attributesOf(extra)
 
     /**
      * Tags for a player error report: what failed, where the stream came from, and the persona.
