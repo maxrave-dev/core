@@ -15,9 +15,16 @@ import com.maxrave.domain.data.model.taste.TasteException
 import com.maxrave.domain.data.model.taste.TasteInput
 import com.maxrave.domain.data.model.taste.TasteReading
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.ktorext.getEngine
+import io.ktor.client.HttpClient
 import io.ktor.client.plugins.api.Send
 import io.ktor.client.plugins.api.createClientPlugin
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.request.parameter
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
+import io.ktor.http.isSuccess
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
@@ -26,6 +33,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
@@ -55,11 +66,12 @@ class AiService(
                     token = apiKey,
                     timeout = REQUEST_TIMEOUT,
                     host = presetHost,
+                    engine = getEngine().create(),
                     httpClientConfig = { install(DropEmptyBearer) },
                 ),
             )
         } else if (presetHost != null) {
-            OpenAI(host = presetHost, token = apiKey, timeout = REQUEST_TIMEOUT)
+            OpenAI(OpenAIConfig(token = apiKey, timeout = REQUEST_TIMEOUT, host = presetHost, engine = getEngine().create()))
         } else {
             val baseUrl = customBaseUrl ?: "https://api.openai.com/v1/"
             val config =
@@ -68,6 +80,7 @@ class AiService(
                     timeout = REQUEST_TIMEOUT,
                     host = OpenAIHost(baseUrl = baseUrl),
                     headers = customHeaders ?: emptyMap(),
+                    engine = getEngine().create(),
                 )
             OpenAI(config)
         }
@@ -89,16 +102,42 @@ class AiService(
     }
 
     /**
-     * The provider's model IDs, sorted, from its OpenAI-style `GET /models`. Throws when the provider
+     * The provider's model IDs, sorted, from its OpenAI-style `GET /models` (Anthropic: its own List
+     * Models API, [anthropicModels]). Throws when the provider
      * has no such endpoint or answers in another shape; Settings then asks for the ID by hand.
      * Gemini names its models `models/gemini-…` while requests use the bare ID, so the prefix goes.
      */
     suspend fun listModels(): List<String> =
-        openAI
-            .models()
-            .map { if (aiHost == AIHost.GEMINI) it.id.id.removePrefix("models/") else it.id.id }
-            .distinct()
-            .sorted()
+        when (aiHost) {
+            AIHost.ANTHROPIC -> anthropicModels()
+            else -> openAI.models().map { if (aiHost == AIHost.GEMINI) it.id.id.removePrefix("models/") else it.id.id }
+        }.distinct().sorted()
+
+    /**
+     * Anthropic documents no OpenAI-style `/models`: its own List Models API takes the key as
+     * `x-api-key` with an `anthropic-version`, and answers `data[].id`. `limit` goes up to 1000, so
+     * one page holds every model.
+     */
+    private suspend fun anthropicModels(): List<String> {
+        val client = HttpClient(getEngine())
+        try {
+            val response =
+                client.get("https://api.anthropic.com/v1/models") {
+                    parameter("limit", 1000)
+                    header("x-api-key", apiKey)
+                    header("anthropic-version", ANTHROPIC_VERSION)
+                }
+            check(response.status.isSuccess()) { "Anthropic model list: HTTP ${response.status.value}" }
+            return json
+                .parseToJsonElement(response.bodyAsText())
+                .jsonObject["data"]
+                ?.jsonArray
+                .orEmpty()
+                .mapNotNull { it.jsonObject["id"]?.jsonPrimitive?.contentOrNull }
+        } finally {
+            client.close()
+        }
+    }
 
     /**
      * One reading of the listener's taste from [input].
@@ -316,6 +355,8 @@ class AiService(
          * "Socket timeout has expired" while the provider is still working on it.
          */
         private val REQUEST_TIMEOUT = Timeout(socket = 2.minutes)
+
+        private const val ANTHROPIC_VERSION = "2023-06-01"
 
         private val translationJsonSchema: JsonObject =
             buildJsonObject {

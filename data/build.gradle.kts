@@ -132,6 +132,10 @@ kotlin {
 
         iosMain {
             dependencies {
+                // SharedMediaPlayerHandler (iOS only) uses atomicfu in place of java.util.concurrent.
+                implementation(libs.atomicfu)
+                // Login sync and library sync: the iPhone pairs with the Desktop as an Android phone does
+                implementation(projects.loginSync)
                 // Add iOS-specific dependencies here. This a source set created by Kotlin Gradle
                 // Plugin (KGP) that each specific iOS target (e.g., iosX64) depends on as
                 // part of KMP’s default source set hierarchy. Note that this source set depends

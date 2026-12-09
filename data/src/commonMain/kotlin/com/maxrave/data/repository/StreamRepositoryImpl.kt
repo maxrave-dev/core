@@ -91,6 +91,7 @@ internal class StreamRepositoryImpl(
         isDownloading: Boolean,
         isVideo: Boolean,
         muxed: Boolean,
+        audioMimeType: String?,
     ): Flow<String?> =
         flow {
             val itag =
@@ -170,11 +171,23 @@ internal class StreamRepositoryImpl(
                             ?: formatList.find { it.itag == ITAG.VIDEO_360P }
                             ?: formatList.find { !it.isAudio && it.url.isNullOrEmpty().not() }
                     val audioTwinItag = ITAG.highQualityTwinOf(itag)
+                    // Only a caller that names a decodable audio type (iOS/AVFoundation) narrows the choice;
+                    // with none, Android and Desktop pick exactly as before.
+                    val compatibleAudio = if (audioMimeType == null) formatList else
+                        formatList.filter { it.isAudio && it.mimeType?.startsWith(audioMimeType) == true }
                     val audioFormat =
-                        formatList.find { it.itag == itag } ?: if (audioTwinItag != null) {
-                            formatList.find { it.itag == audioTwinItag }
+                        if (audioMimeType == null) {
+                            formatList.find { it.itag == itag } ?: if (audioTwinItag != null) {
+                                formatList.find { it.itag == audioTwinItag }
+                            } else {
+                                formatList.find { it.isAudio && it.url.isNullOrEmpty().not() }
+                            }
                         } else {
-                            formatList.find { it.isAudio && it.url.isNullOrEmpty().not() }
+                            // The decodable list rarely holds the chosen itag (Opus 251/774 are not AAC), and its
+                            // first entry is the lowest rate (139, ~48 kbps). Without an exact match, take the best.
+                            compatibleAudio.find { it.itag == itag }
+                                ?: audioTwinItag?.let { twin -> compatibleAudio.find { it.itag == twin } }
+                                ?: compatibleAudio.filter { it.url.isNullOrEmpty().not() }.maxByOrNull { it.bitrate ?: 0 }
                         }
                     var format =
                         if (isVideo) {
@@ -182,6 +195,10 @@ internal class StreamRepositoryImpl(
                         } else {
                             audioFormat
                         }
+                    if (format == null && audioMimeType != null && !isVideo && !muxed) {
+                        format = compatibleAudio.maxByOrNull { it.bitrate ?: 0 }
+                        if (format == null) { emit(null); return@onSuccess }
+                    }
                     if (format == null) {
                         format = formatList.lastOrNull { it.url.isNullOrEmpty().not() }
                     }
