@@ -35,13 +35,13 @@ class TelemetryTest {
     @Test
     fun everyEventGoesOutWithThePersonaAndVersion() {
         install()
-        Telemetry.appPersona = mapOf("country" to "VN")
+        Telemetry.appPersona = mapOf("yt_region" to "VN")
         Telemetry.event("screen", "screen" to "replay_mix")
         Telemetry.event("screen", "screen" to "replay_mix")
 
         assertEquals(2, sink.counts.size)
         assertTrue(sink.counts.all { (name, attrs) -> name == "screen" && attrs["screen"] == "replay_mix" })
-        assertTrue(sink.counts.all { it.second["country"] == "VN" && it.second["tv"] == Telemetry.VERSION })
+        assertTrue(sink.counts.all { it.second["yt_region"] == "VN" && it.second["tv"] == Telemetry.VERSION })
     }
 
     @Test
@@ -54,9 +54,9 @@ class TelemetryTest {
 
     @Test
     fun playerErrorTagsCarryOnlyWhatIsKnown() {
-        Telemetry.appPersona = mapOf("country" to "VN")
+        Telemetry.appPersona = mapOf("yt_region" to "VN")
         val bare = Telemetry.playerErrorTags(PlayerError(2004, "ERROR_CODE_IO_BAD_HTTP_STATUS", null))
-        assertEquals("VN", bare["country"])
+        assertEquals("VN", bare["yt_region"])
         assertEquals("2004", bare["error_code"])
         assertTrue("http_code" !in bare && "source" !in bare)
 

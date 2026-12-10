@@ -44,8 +44,6 @@ internal class StreamRepositoryImpl(
 
     override fun getExtractSource(videoId: String): String? = youTube.getExtractSource(videoId)
 
-    override suspend fun getYouTubeCountry(): String? = youTube.detectedCountry()
-
     override suspend fun updateFormat(videoId: String) {
         localDataSource.getNewFormat(videoId)?.let { oldFormat ->
             Logger.d("Stream", "oldFormatExpired: ${oldFormat.expiredTime}")

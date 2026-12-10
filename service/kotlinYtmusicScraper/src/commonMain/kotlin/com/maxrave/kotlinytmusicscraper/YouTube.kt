@@ -2065,24 +2065,6 @@ class YouTube {
                 }
         }
 
-    /**
-     * The country YouTube places this connection in. sw.js_data answers with its own hl and gl, and
-     * gl follows the IP, not the request's language (measured 2026-12-08: en-US and ja-JP both got
-     * the same gl). The same array also carries the caller's IP address: nothing else is read from it.
-     */
-    suspend fun detectedCountry(): String? =
-        runCatching {
-            Json
-                .parseToJsonElement(ytMusic.getSwJsData().bodyAsText().substringAfter('\n'))
-                .jsonArray[0]
-                .jsonArray[2]
-                .jsonArray[0]
-                .jsonArray[0]
-                .jsonArray[1]
-                .jsonPrimitive.content
-                .takeIf { it.length == 2 && it.all { c -> c in 'A'..'Z' } }
-        }.getOrNull()
-
     suspend fun visitorData(): String? =
         try {
             Json
