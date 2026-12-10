@@ -92,7 +92,7 @@ val repositoryModule =
         }
 
         single<ImportRepository>(createdAtStart = true) {
-            ImportRepositoryImpl(get())
+            ImportRepositoryImpl(get(), get())
         }
 
         single<LocalPlaylistRepository>(createdAtStart = true) {

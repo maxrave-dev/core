@@ -48,6 +48,12 @@ internal class IosDownloads(
                     songs.updateDownloadState(id, DownloadState.STATE_DOWNLOADED)
                 }
             }
+            // A backup restored from another device brings its download marks but not its files
+            // (Android keeps downloads in its player cache, not as .m4a). A mark with no file shows the
+            // song as downloaded, fails offline, and makes auto download skip it, so it comes off.
+            songs.getDownloadedSongs().firstOrNull().orEmpty()
+                .filter { it.videoId !in jobs && !fileSystem().exists(audioDownloadPath(it.videoId)) }
+                .forEach { songs.updateDownloadState(it.videoId, DownloadState.STATE_NOT_DOWNLOADED) }
         }
     }
 

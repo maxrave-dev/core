@@ -6,8 +6,10 @@ import kotlinx.coroutines.flow.Flow
 /**
  * Writes a file produced by the SimpMusic web converter into the local database.
  *
- * The web side already resolved every track to a YouTube Music videoId, so this does no network
- * work at all — it parses, then writes songs and local playlists in batches.
+ * Two kinds of file come from the web. A converted export or backup already carries a YouTube Music
+ * videoId per track, so it is parsed and written with no network work. A file made from a Spotify or
+ * Apple Music link carries the source's track ids instead, so each track is first searched on
+ * YouTube Music ([ImportProgress.Matching]); tracks that cannot be found are left out.
  */
 interface ImportRepository {
     /**
@@ -33,6 +35,15 @@ interface ImportRepository {
 sealed interface ImportProgress {
     /** Reading and parsing the file. No counts are known yet. */
     data object Preparing : ImportProgress
+
+    /**
+     * [processed] of [total] tracks of a link file searched on YouTube Music. Nothing is written
+     * until every track has been searched, so cancelling here leaves the library untouched.
+     */
+    data class Matching(
+        val processed: Int,
+        val total: Int,
+    ) : ImportProgress
 
     /** [processed] of [total] songs written. Emitted once per batch, not once per song. */
     data class Importing(

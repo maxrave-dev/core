@@ -53,13 +53,59 @@ data class ImportPlaylist(
 )
 
 /**
+ * The file the SimpMusic web converter writes from a Spotify or Apple Music playlist or album link
+ * (`/tools/playlist-converter/link`).
+ *
+ * Unlike [ImportData] nothing here is matched yet: a song carries its source's own track id
+ * ([LinkImportSong.key]), so the app finds each one on YouTube Music before anything is written.
+ * Spotify and Apple Music files have the same shape and are read the same way. One file holds one
+ * playlist of up to 10,000 tracks.
+ */
+@Serializable
+data class LinkImportData(
+    val songs: List<LinkImportSong> = emptyList(),
+    val playlists: List<LinkImportPlaylist> = emptyList(),
+)
+
+/**
+ * One source track. [key] is unique across the file and is only how playlists name their songs; it
+ * is never sent anywhere.
+ *
+ * [artistName] holds one entry per artist for Spotify playlists, but one entry with the whole credit
+ * ("KAROL G, Judeline & rusowsky") for Spotify albums and Apple Music. [durationSeconds] is 0 when
+ * the source gave none.
+ */
+@Serializable
+data class LinkImportSong(
+    val key: String,
+    val title: String,
+    val artistName: List<String>? = null,
+    val albumName: String? = null,
+    val durationSeconds: Int = 0,
+    val isExplicit: Boolean = false,
+    val thumbnails: String? = null,
+)
+
+/** One playlist or album. [keys] carries the track order and may repeat a key. */
+@Serializable
+data class LinkImportPlaylist(
+    val title: String,
+    val thumbnail: String? = null,
+    val keys: List<String> = emptyList(),
+)
+
+/**
  * What an import actually wrote, reported to the user when it finishes.
  *
  * [skippedEntries] counts playlist entries whose videoId had no song in the file — a converter bug
  * rather than a user error, but worth surfacing so a half-empty playlist is not a mystery.
+ *
+ * [notFound] counts songs of a link file that could not be found on YouTube Music; they are left out
+ * of the library and of the playlist. Always 0 for a file that already carries videoIds.
  */
 data class ImportResult(
     val playlistsCreated: Int,
     val songsImported: Int,
     val skippedEntries: Int,
+    val notFound: Int = 0,
 )
