@@ -2,7 +2,6 @@ package org.simpmusic.lyrics.parser
 
 import com.charleskorn.kaml.AnchorsAndAliases
 import com.charleskorn.kaml.Yaml
-import com.charleskorn.kaml.YamlConfiguration
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -14,15 +13,12 @@ private const val MAX_LYRICSFILE_CHARACTERS = 1_000_000
 private const val MAX_RICH_SYNC_TIME_MS = 100 * 60_000L
 
 private val lyricsfileYaml =
-    Yaml(
-        configuration =
-            YamlConfiguration(
-                strictMode = false,
-                anchorsAndAliases = AnchorsAndAliases.Forbidden,
-                codePointLimit = MAX_LYRICSFILE_CHARACTERS,
-                maxNestingDepth = 12,
-            ),
-    )
+    Yaml {
+        strictMode = false
+        anchorsAndAliases = AnchorsAndAliases.Forbidden
+        codePointLimit = MAX_LYRICSFILE_CHARACTERS
+        maxNestingDepth = 12
+    }
 
 /** Prefer Lyricsfile without changing the legacy field fallbacks or record selection. */
 internal fun parseLrclibLyrics(record: LrclibObject): Lyrics? {
