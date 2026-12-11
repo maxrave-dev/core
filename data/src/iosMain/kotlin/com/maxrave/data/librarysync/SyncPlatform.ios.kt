@@ -8,30 +8,13 @@ import com.maxrave.logger.Logger
 import com.maxrave.data.dataStore.createClosableDataStore
 import kotlinx.coroutines.CancellationException
 import okio.Path.Companion.toPath
-import kotlinx.cinterop.ExperimentalForeignApi
-import platform.Foundation.NSDocumentDirectory
-import platform.Foundation.NSFileManager
-import platform.Foundation.NSURL
-import platform.Foundation.NSUserDomainMask
+import com.maxrave.data.io.appDataDirectory
 
 // The iPhone pairs with the Desktop as an Android phone does. The pairing file is beside the settings
 // file and, like it, never part of a backup.
-@OptIn(ExperimentalForeignApi::class)
-internal fun documents(): String {
-    val directory: NSURL? =
-        NSFileManager.defaultManager.URLForDirectory(
-            directory = NSDocumentDirectory,
-            inDomain = NSUserDomainMask,
-            appropriateForURL = null,
-            create = false,
-            error = null,
-        )
-    return requireNotNull(directory).path!!
-}
+actual fun createLibrarySyncDataStore(): DataStore<Preferences> = createClosableDataStore(appDataDirectory() + "/library_sync.preferences_pb")
 
-actual fun createLibrarySyncDataStore(): DataStore<Preferences> = createClosableDataStore(documents() + "/library_sync.preferences_pb")
-
-actual fun syncBackupDirectory(): String = documents() + "/sync-backups"
+actual fun syncBackupDirectory(): String = appDataDirectory() + "/sync-backups"
 
 private const val BACKUP_TAG = "LibrarySync"
 private const val BACKUPS_KEPT = 3
