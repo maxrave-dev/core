@@ -356,6 +356,17 @@ class JvmMediaPlayerHandlerImpl(
 
     private var getSkipSegmentsJob: Job? = null
 
+    /**
+     * The track whose failure was already handled. The player reports each failure twice (its own
+     * error, then a generic one), and the second report must not skip or pause a second time.
+     */
+    private var failedTrackHandled: String? = null
+
+    /** Tracks skipped in a row because they could not play; reset once a track starts playing. */
+    private var failedTracksSkipped = 0
+
+    private val maxFailedTracksSkipped = 3
+
     private var getFormatJob: Job? = null
 
     private var progressJob: Job? = null
@@ -2853,6 +2864,7 @@ class JvmMediaPlayerHandlerImpl(
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         _controlState.value = _controlState.value.copy(isPlaying = isPlaying)
         if (isPlaying) {
+            failedTracksSkipped = 0
             startProgressUpdate()
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
         } else {
@@ -2880,6 +2892,7 @@ class JvmMediaPlayerHandlerImpl(
         mediaItem: GenericMediaItem?,
         reason: Int,
     ) {
+        failedTrackHandled = null
         resetPositionSmoothing()
         Logger.w(TAG, "Checking current state before transition ${simpleMediaState.value}")
         val lastPlayed = nowPlayingState.value.songEntity
@@ -2996,6 +3009,7 @@ class JvmMediaPlayerHandlerImpl(
 //                } else {
 //                    Logger.w("Player Error", "App is not in foreground, skipping toast")
 //                }
+                failedTrackHandled = player.currentMediaItem?.mediaId
                 player.pause()
             }
 
@@ -3009,8 +3023,26 @@ class JvmMediaPlayerHandlerImpl(
 //                } else {
 //                    Logger.w("Player Error", "App is not in foreground, skipping toast")
 //                }
-                player.pause()
+                skipFailedTrackOrPause()
             }
+        }
+    }
+
+    /**
+     * Skips a track that cannot play, as YouTube Music does, instead of stopping the queue (#3027).
+     * Gives up after [maxFailedTracksSkipped] in a row, so a lost connection does not run through
+     * the whole queue, and pauses as before when nothing follows.
+     */
+    private fun skipFailedTrackOrPause() {
+        val failed = player.currentMediaItem?.mediaId
+        if (failed != null && failed == failedTrackHandled) return
+        failedTrackHandled = failed
+        if (failed != null && player.hasNextMediaItem() && failedTracksSkipped < maxFailedTracksSkipped) {
+            failedTracksSkipped++
+            Logger.w("Player Error", "Skipping $failed, it cannot be played ($failedTracksSkipped in a row)")
+            player.seekToNext()
+        } else {
+            player.pause()
         }
     }
 
