@@ -1,6 +1,5 @@
 package org.simpmusic.loginsync
 
-import com.maxrave.ktorext.getEngine
 import com.maxrave.logger.Logger
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
@@ -44,7 +43,7 @@ class LocatedDesktop(
 /** The phone's end of the paired channel. */
 class PairedSyncClient {
     private val http =
-        HttpClient(getEngine()) {
+        HttpClient(syncHttpEngine()) {
             expectSuccess = false
             install(HttpTimeout) {
                 connectTimeoutMillis = 4_000

@@ -8,6 +8,7 @@ import com.maxrave.data.loginsync.LoginBundle
 import com.maxrave.data.loginsync.LoginSyncAck
 import com.maxrave.data.loginsync.LoginSyncStore
 import com.maxrave.data.loginsync.loginSyncJson
+import com.maxrave.data.loginsync.retryThroughLocalNetworkAlert
 import com.maxrave.domain.data.model.librarysync.LibrarySyncException
 import com.maxrave.domain.data.model.librarysync.LibrarySyncProblem
 import com.maxrave.domain.data.model.librarysync.LibrarySyncState
@@ -21,11 +22,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -76,6 +80,14 @@ internal class LibrarySyncPhoneRepositoryImpl(
     @Volatile
     private var pendingHost: String? = null
 
+    // The coroutine running reach(). A newer scan or cancelPairing() cancels it, which also stops its
+    // retry and its request, so a superseded hello never writes the pending fields or reports an error.
+    @Volatile
+    private var reachJob: Job? = null
+
+    // One reach() at a time: the next one starts only once a cancelled one has unwound.
+    private val reaching = Mutex()
+
     init {
         scope.launch {
             prefs.state.collect { saved ->
@@ -98,10 +110,24 @@ internal class LibrarySyncPhoneRepositoryImpl(
     override suspend fun reach(qrText: String): DesktopInfo {
         val invite = SyncPairInvite.parse(qrText) ?: throw LibrarySyncException(LibrarySyncProblem.FAILED, "not a sync pairing code")
         requireLocalNetwork()
-        val (host, desktop) = transport { client.pairHello(invite, phoneHello()) }
-        pendingInvite = invite
-        pendingHost = host
-        return DesktopInfo(desktop.name, desktop.os)
+        val job = currentCoroutineContext().job
+        reachJob?.takeIf { it !== job }?.cancel()
+        reachJob = job
+        try {
+            return reaching.withLock {
+                val (host, desktop) =
+                    transport {
+                        retryThroughLocalNetworkAlert({ it is PairedSyncException && it.kind == PairedSyncException.Kind.UNREACHABLE }) {
+                            client.pairHello(invite, phoneHello())
+                        }
+                    }
+                pendingInvite = invite
+                pendingHost = host
+                DesktopInfo(desktop.name, desktop.os)
+            }
+        } finally {
+            if (reachJob === job) reachJob = null
+        }
     }
 
     override suspend fun pair(): SyncPeer {
@@ -128,12 +154,19 @@ internal class LibrarySyncPhoneRepositoryImpl(
             }
             engine.startPhoneOutbox()
         }
-        cancelPairing()
+        // Clears only this pairing's code: by now the sheet may have been closed and another code
+        // scanned, and cancelPairing() here would drop that scan's code or cancel its reach().
+        if (pendingInvite === invite) {
+            pendingInvite = null
+            pendingHost = null
+        }
         scope.launch { syncNow() }
         return SyncPeer(grant.desktopId, grant.name, grant.os)
     }
 
     override fun cancelPairing() {
+        reachJob?.cancel()
+        reachJob = null
         pendingInvite = null
         pendingHost = null
     }

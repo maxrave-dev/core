@@ -76,9 +76,14 @@ internal class AudioEngineHost(
         val built = AVAudioEngine()
         decks.forEach { deck ->
             val source =
-                AVAudioSourceNode(format = format) { isSilence, _, frameCount, data ->
-                    deck.render(isSilence, frameCount.toInt(), data)
-                }
+                // Named: Kotlin 2.5's iOS platform libraries also expose initWithFormat:realtimeSafeRenderBlock:
+                // with the same block type, so a trailing lambda no longer resolves.
+                AVAudioSourceNode(
+                    format = format,
+                    renderBlock = { isSilence, _, frameCount, data ->
+                        deck.render(isSilence, frameCount.toInt(), data)
+                    },
+                )
             val timePitch = AVAudioUnitTimePitch()
             built.attachNode(source)
             built.attachNode(timePitch)
