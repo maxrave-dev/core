@@ -37,6 +37,7 @@ class SimpMusicLyricsClient {
 
     private val hmacService = Hmac("HmacSHA256", "simpmusic-lyrics")
     private val lyricsService = SimpMusicLyrics()
+    private val sourceSearch = LyricsSourceSearch(lyricsService)
     private var insertingLyrics: Pair<String?, Boolean> = (null to false)
     private val isInsertingLyrics: Boolean
         get() = insertingLyrics.second
@@ -168,6 +169,15 @@ class SimpMusicLyricsClient {
                 ).body<BetterLyricsResponse>()
         rs.ttml
     }
+
+    suspend fun findLrcRedLyrics(search: LyricsSearch): Result<List<FoundLyrics>> = runCatching { sourceSearch.lrcRed(search) }
+
+    suspend fun findKuGouLyrics(search: LyricsSearch): Result<List<FoundLyrics>> = runCatching { sourceSearch.kuGou(search) }
+
+    suspend fun findNetEaseLyrics(search: LyricsSearch): Result<List<FoundLyrics>> = runCatching { sourceSearch.netEase(search) }
+
+    /** Every close LRCLIB record, for the user to choose from; [searchLrclibLyrics] picks one by itself. */
+    suspend fun findLrclibLyrics(search: LyricsSearch): Result<List<FoundLyrics>> = runCatching { sourceSearch.lrclib(search) }
 
     suspend fun searchAMArtist(
         name: String,

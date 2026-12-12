@@ -1,6 +1,7 @@
 package com.maxrave.domain.manager
 
 import com.maxrave.domain.data.model.discord.DiscordSession
+import com.maxrave.domain.data.model.lyrics.LyricsSourceSetting
 import com.maxrave.domain.data.model.network.ProxyConfiguration
 import com.maxrave.domain.data.player.EightDDirection
 import com.maxrave.domain.data.player.ReverbPreset
@@ -135,9 +136,15 @@ interface DataStoreManager {
 
     suspend fun setEnableTranslateLyric(enable: Boolean)
 
-    val lyricsProvider: Flow<String>
+    /** Every lyrics source in the order the user wants them asked. Emits only when the list changes. */
+    val lyricsSources: Flow<List<LyricsSourceSetting>>
 
-    suspend fun setLyricsProvider(provider: String)
+    suspend fun setLyricsSources(sources: List<LyricsSourceSetting>)
+
+    /** Keep asking further sources when one has lyrics without word times. */
+    val preferWordSyncedLyrics: Flow<Boolean>
+
+    suspend fun setPreferWordSyncedLyrics(prefer: Boolean)
 
     val translationLanguage: Flow<String>
 
@@ -677,9 +684,6 @@ interface DataStoreManager {
 
     companion object Values {
         const val SIMPMUSIC = "simpmusic"
-        const val YOUTUBE = "youtube"
-        const val LRCLIB = "lrclib"
-        const val BETTER_LYRICS = "better_lyrics"
 
         const val FDROID = "fdroid"
         const val GITHUB_FOSS_NIGHTLY = "github_foss_nightly"

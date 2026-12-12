@@ -15,6 +15,14 @@ internal enum class LineScript {
     DEVANAGARI,
     GURMUKHI,
     CYRILLIC,
+    BENGALI,
+    GUJARATI,
+    TAMIL,
+    TELUGU,
+    KANNADA,
+    MALAYALAM,
+    GREEK,
+    GEORGIAN,
 }
 
 private const val HIRAGANA_START = '぀'
@@ -48,6 +56,19 @@ internal fun Char.isGurmukhi(): Boolean = this in GURMUKHI_START..GURMUKHI_END
 
 internal fun Char.isCyrillic(): Boolean = this in CYRILLIC_START..CYRILLIC_END
 
+/** Scripts that belong to one language each, so one letter is enough to name it. */
+private val SINGLE_LANGUAGE_SCRIPTS =
+    listOf(
+        LineScript.BENGALI to listOf('\u0980'..'\u09FF'),
+        LineScript.GUJARATI to listOf('\u0A80'..'\u0AFF'),
+        LineScript.TAMIL to listOf('\u0B80'..'\u0BFF'),
+        LineScript.TELUGU to listOf('\u0C00'..'\u0C7F'),
+        LineScript.KANNADA to listOf('\u0C80'..'\u0CFF'),
+        LineScript.MALAYALAM to listOf('\u0D00'..'\u0D7F'),
+        LineScript.GREEK to listOf('\u0370'..'\u03FF'),
+        LineScript.GEORGIAN to listOf('\u10A0'..'\u10FF', '\u1C90'..'\u1CBF'),
+    )
+
 /**
  * The script [line] is predominantly written in.
  *
@@ -62,6 +83,9 @@ internal fun detectScript(line: String): LineScript {
     if (line.any { it.isGurmukhi() }) return LineScript.GURMUKHI
     if (line.any { it.isCyrillic() }) return LineScript.CYRILLIC
     if (line.any { it.isHan() }) return LineScript.HAN
+    SINGLE_LANGUAGE_SCRIPTS.forEach { (script, ranges) ->
+        if (line.any { char -> ranges.any { char in it } }) return script
+    }
     return LineScript.LATIN
 }
 

@@ -11,6 +11,9 @@ import com.maxrave.common.SELECTED_LANGUAGE
 import com.maxrave.common.SUPPORTED_LANGUAGE
 import com.maxrave.common.SponsorBlockType
 import com.maxrave.domain.data.model.discord.DiscordSession
+import com.maxrave.domain.data.model.lyrics.LyricsSource
+import com.maxrave.domain.data.model.lyrics.LyricsSourceOrder
+import com.maxrave.domain.data.model.lyrics.LyricsSourceSetting
 import com.maxrave.domain.data.model.network.ProxyConfiguration
 import com.maxrave.domain.data.player.ReverbPreset
 import com.maxrave.domain.data.player.EightDDirection
@@ -31,6 +34,7 @@ import com.maxrave.logger.Logger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
@@ -483,15 +487,35 @@ internal class DataStoreManagerImpl(
         }
     }
 
-    override val lyricsProvider =
-        settingsDataStore.data.map { preferences ->
-            preferences[LYRICS_PROVIDER] ?: SIMPMUSIC
-        }
+    // Every write to the settings file re-emits it (the playback position does every few seconds), and a new
+    // list makes the app ask for the playing song's lyrics again, hence distinctUntilChanged.
+    override val lyricsSources: Flow<List<LyricsSourceSetting>> =
+        settingsDataStore.data
+            .map { preferences ->
+                LyricsSourceOrder.read(
+                    stored = preferences[LYRICS_SOURCES],
+                    mainProvider = preferences[LYRICS_PROVIDER] ?: SIMPMUSIC,
+                    spotifyOn = preferences[SPOTIFY_LYRICS] == TRUE,
+                )
+            }.distinctUntilChanged()
 
-    override suspend fun setLyricsProvider(provider: String) {
+    override suspend fun setLyricsSources(sources: List<LyricsSourceSetting>) {
         withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
-                settings[LYRICS_PROVIDER] = provider
+                settings[LYRICS_SOURCES] = LyricsSourceOrder.write(sources)
+                LyricsSourceOrder.mainProvider(sources)?.let { settings[LYRICS_PROVIDER] = it }
+                sources.firstOrNull { it.source == LyricsSource.SPOTIFY }?.let { settings[SPOTIFY_LYRICS] = if (it.enabled) TRUE else FALSE }
+            }
+        }
+    }
+
+    override val preferWordSyncedLyrics: Flow<Boolean> =
+        settingsDataStore.data.map { preferences -> preferences[LYRICS_PREFER_WORD_SYNC] == TRUE }.distinctUntilChanged()
+
+    override suspend fun setPreferWordSyncedLyrics(prefer: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[LYRICS_PREFER_WORD_SYNC] = if (prefer) TRUE else FALSE
             }
         }
     }
@@ -1969,6 +1993,8 @@ internal class DataStoreManagerImpl(
         val SMART_DOWNLOADS_COUNT = intPreferencesKey("smart_downloads_count")
         val SMART_DOWNLOADS_LAST_RUN = longPreferencesKey("smart_downloads_last_run")
         val LYRICS_PROVIDER = stringPreferencesKey("lyrics_provider")
+        val LYRICS_SOURCES = stringPreferencesKey("lyrics_sources")
+        val LYRICS_PREFER_WORD_SYNC = stringPreferencesKey("lyrics_prefer_word_sync")
         val TRANSLATION_LANGUAGE = stringPreferencesKey("translation_language")
         val USE_TRANSLATION_LANGUAGE = stringPreferencesKey("use_translation_language")
 

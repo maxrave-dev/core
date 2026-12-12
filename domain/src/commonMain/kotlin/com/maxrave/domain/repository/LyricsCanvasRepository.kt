@@ -5,6 +5,8 @@ import com.maxrave.domain.data.entities.TranslatedLyricsEntity
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.browse.artist.ArtistEditorial
 import com.maxrave.domain.data.model.canvas.CanvasResult
+import com.maxrave.domain.data.model.lyrics.LyricsSource
+import com.maxrave.domain.data.model.lyrics.LyricsSourceAnswer
 import com.maxrave.domain.data.model.metadata.Lyrics
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.utils.Resource
@@ -13,7 +15,14 @@ import kotlinx.coroutines.flow.Flow
 interface LyricsCanvasRepository {
     fun getSavedLyrics(videoId: String): Flow<LyricsEntity?>
 
+    /** Saves the lyrics of a song. A copy the user picked is replaced only by another pick. */
     suspend fun insertLyrics(lyricsEntity: LyricsEntity)
+
+    /** Saves the copy the user picked, and drops the saved translation, which was made for other lyrics. */
+    suspend fun insertPickedLyrics(lyricsEntity: LyricsEntity)
+
+    /** Lets the sources answer for [videoId] again. Its saved copy stays as the offline one. */
+    suspend fun clearPickedLyrics(videoId: String)
 
     suspend fun insertTranslatedLyrics(translatedLyrics: TranslatedLyricsEntity)
 
@@ -78,6 +87,28 @@ interface LyricsCanvasRepository {
         track: String,
         duration: Int?,
     ): Flow<Resource<Lyrics>>
+
+    /** The song's own lyrics at lrc.red, KuGou or NetEase; the other sources have functions of their own. */
+    fun getLyricsFrom(
+        source: LyricsSource,
+        title: String,
+        artist: String,
+        duration: Int?,
+    ): Flow<Resource<Lyrics>>
+
+    /**
+     * Copies of a song's lyrics for the user to choose from. [sources] are asked all at once and each answer
+     * is emitted as it comes. Those that go by name are searched for [title] and [artist]; SimpMusic Lyrics and
+     * YouTube know the song by [videoId].
+     */
+    fun searchLyrics(
+        dataStoreManager: DataStoreManager,
+        sources: List<LyricsSource>,
+        videoId: String,
+        title: String,
+        artist: String,
+        duration: Int?,
+    ): Flow<LyricsSourceAnswer>
 
     /**
      * Fetch everything the hidden catalog holds for an artist: the name-logo image with its

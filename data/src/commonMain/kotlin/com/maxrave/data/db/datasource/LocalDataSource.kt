@@ -522,6 +522,8 @@ internal class LocalDataSource(
 
     suspend fun insertLyrics(lyrics: LyricsEntity) = databaseDao.insertLyrics(lyrics)
 
+    suspend fun clearPickedLyrics(videoId: String) = databaseDao.clearPickedLyrics(videoId)
+
     suspend fun deleteLyrics(videoId: String) = databaseDao.deleteLyrics(videoId)
 
     suspend fun deleteTranslatedLyrics(videoId: String) = databaseDao.deleteTranslatedLyrics(videoId)

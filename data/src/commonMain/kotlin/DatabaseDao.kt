@@ -749,6 +749,9 @@ interface DatabaseDao {
     @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
     suspend fun insertLyrics(lyrics: LyricsEntity)
 
+    @Query("UPDATE lyrics SET pickedFrom = NULL, pickedId = NULL WHERE videoId = :videoId")
+    suspend fun clearPickedLyrics(videoId: String)
+
     @Query("DELETE FROM lyrics WHERE videoId = :videoId")
     suspend fun deleteLyrics(videoId: String)
 

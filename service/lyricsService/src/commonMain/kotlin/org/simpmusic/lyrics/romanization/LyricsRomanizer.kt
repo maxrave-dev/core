@@ -41,6 +41,30 @@ object LyricsRomanizer {
                 LineScript.GURMUKHI ->
                     if (RomanizationLanguage.PUNJABI in enabled) IndicRomanizer.romanizeGurmukhi(line) else null
 
+                LineScript.BENGALI ->
+                    if (RomanizationLanguage.BENGALI in enabled) BrahmicRomanizer.bengali(line) else null
+
+                LineScript.GUJARATI ->
+                    if (RomanizationLanguage.GUJARATI in enabled) BrahmicRomanizer.gujarati(line) else null
+
+                LineScript.TAMIL ->
+                    if (RomanizationLanguage.TAMIL in enabled) BrahmicRomanizer.tamil(line) else null
+
+                LineScript.TELUGU ->
+                    if (RomanizationLanguage.TELUGU in enabled) BrahmicRomanizer.telugu(line) else null
+
+                LineScript.KANNADA ->
+                    if (RomanizationLanguage.KANNADA in enabled) BrahmicRomanizer.kannada(line) else null
+
+                LineScript.MALAYALAM ->
+                    if (RomanizationLanguage.MALAYALAM in enabled) BrahmicRomanizer.malayalam(line) else null
+
+                LineScript.GREEK ->
+                    if (RomanizationLanguage.GREEK in enabled) GreekRomanizer.romanize(line) else null
+
+                LineScript.GEORGIAN ->
+                    if (RomanizationLanguage.GEORGIAN in enabled) GeorgianRomanizer.romanize(line) else null
+
                 // The only branch that has to decide WHICH language it is looking at, because the
                 // seven Cyrillic languages are indistinguishable by Unicode block.
                 LineScript.CYRILLIC ->

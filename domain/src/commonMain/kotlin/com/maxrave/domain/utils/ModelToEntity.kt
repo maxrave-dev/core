@@ -333,6 +333,7 @@ fun LyricsEntity.toLyrics(): Lyrics =
         error = this.error,
         lines = this.lines,
         syncType = this.syncType,
+        id = this.pickedId,
     )
 
 fun Lyrics.toLyricsEntity(videoId: String): LyricsEntity =

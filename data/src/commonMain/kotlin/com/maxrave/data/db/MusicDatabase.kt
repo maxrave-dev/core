@@ -47,7 +47,7 @@ import com.maxrave.domain.data.entities.sync.SyncChangeEntity
         AutoEqEntryEntity::class, AutoEqIndexMetaEntity::class, AutoEqCurveEntity::class,
         ArtistMotionEntity::class, SyncChangeEntity::class, DeletedLyricsEntity::class,
     ],
-    version = 29,
+    version = 30,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3), AutoMigration(
@@ -112,6 +112,10 @@ import com.maxrave.domain.data.entities.sync.SyncChangeEntity
         AutoMigration(28, 29),
         AutoMigration(27, 29),
         AutoMigration(26, 29),
+        // 30 adds lyrics.pickedFrom and lyrics.pickedId, both nullable: the copy the user picked, and where from.
+        AutoMigration(29, 30),
+        AutoMigration(28, 30),
+        AutoMigration(27, 30),
     ],
 )
 @ConstructedBy(MusicDatabaseConstructor::class)

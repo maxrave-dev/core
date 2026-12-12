@@ -132,6 +132,8 @@ internal class SyncedSettings(
             setOf(
                 // Lyrics.
                 "lyrics_provider",
+                "lyrics_sources",
+                "lyrics_prefer_word_sync",
                 "translation_language",
                 "use_translation_language",
                 "use_ai_translation",
