@@ -449,7 +449,7 @@ private fun provideProxy(dataStoreManager: DataStoreManager): Proxy? =
                 DataStoreManager.ProxyType.PROXY_TYPE_HTTP -> Proxy.Type.HTTP
                 DataStoreManager.ProxyType.PROXY_TYPE_SOCKS -> Proxy.Type.SOCKS
             },
-            java.net.InetSocketAddress(it.host, it.port),
+            java.net.InetSocketAddress.createUnresolved(it.host, it.port),
         )
     }
 
