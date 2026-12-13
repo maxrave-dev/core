@@ -13,6 +13,8 @@ import com.maxrave.domain.data.entities.ArtistMotionEntity
 import com.maxrave.domain.data.entities.AutoEqCurveEntity
 import com.maxrave.domain.data.entities.AutoEqEntryEntity
 import com.maxrave.domain.data.entities.AutoEqIndexMetaEntity
+import com.maxrave.domain.data.entities.BlockedArtistEntity
+import com.maxrave.domain.data.entities.BlockedSongEntity
 import com.maxrave.domain.data.entities.DeletedLyricsEntity
 import com.maxrave.domain.data.entities.EpisodeEntity
 import com.maxrave.domain.data.entities.FollowedArtistSingleAndAlbum
@@ -22,10 +24,12 @@ import com.maxrave.domain.data.entities.LyricsEntity
 import com.maxrave.domain.data.entities.NewFormatEntity
 import com.maxrave.domain.data.entities.NotificationEntity
 import com.maxrave.domain.data.entities.PairSongLocalPlaylist
+import com.maxrave.domain.data.entities.PlaybackPositionEntity
 import com.maxrave.domain.data.entities.PlaylistEntity
 import com.maxrave.domain.data.entities.PodcastWithEpisodes
 import com.maxrave.domain.data.entities.PodcastsEntity
 import com.maxrave.domain.data.entities.QueueEntity
+import com.maxrave.domain.data.entities.RecognizedSongEntity
 import com.maxrave.domain.data.entities.SearchHistory
 import com.maxrave.domain.data.entities.SetVideoIdEntity
 import com.maxrave.domain.data.entities.SongEntity
@@ -42,6 +46,8 @@ import com.maxrave.domain.data.entities.analytics.query.TopPlayedAlbum
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtist
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtistTime
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedTracks
+import com.maxrave.domain.data.model.blocked.BlockedArtist
+import com.maxrave.domain.data.model.blocked.BlockedContent
 import com.maxrave.domain.data.type.PlaylistType
 import com.maxrave.domain.data.type.RecentlyType
 import com.maxrave.domain.extension.now
@@ -378,6 +384,13 @@ interface DatabaseDao {
     @Query("UPDATE song SET videoType = :videoType WHERE videoId = :videoId")
     suspend fun updateVideoTypeSongEntity(
         videoType: String,
+        videoId: String,
+    ): Int
+
+    // What YouTube last said about this song (LIKE, DISLIKE or INDIFFERENT); "Skip disliked songs" reads it.
+    @Query("UPDATE song SET likeStatus = :likeStatus WHERE videoId = :videoId AND likeStatus != :likeStatus")
+    suspend fun updateSongLikeStatus(
+        likeStatus: String,
         videoId: String,
     ): Int
 
@@ -749,7 +762,9 @@ interface DatabaseDao {
     @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
     suspend fun insertLyrics(lyrics: LyricsEntity)
 
-    @Query("UPDATE lyrics SET pickedFrom = NULL, pickedId = NULL WHERE videoId = :videoId")
+    // The copy itself goes, not only its mark: left as the saved copy, it would come back as the offline
+    // lyrics whenever no source has any.
+    @Query("DELETE FROM lyrics WHERE videoId = :videoId AND pickedFrom IS NOT NULL")
     suspend fun clearPickedLyrics(videoId: String)
 
     @Query("DELETE FROM lyrics WHERE videoId = :videoId")
@@ -770,6 +785,72 @@ interface DatabaseDao {
 
     @Query("SELECT * FROM lyrics WHERE videoId = :videoId")
     suspend fun getLyrics(videoId: String): LyricsEntity?
+
+    // Blocked songs and artists, newest first
+    @Query("SELECT * FROM blocked_song ORDER BY blockedAt DESC")
+    fun getBlockedSongs(): Flow<List<BlockedSongEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
+    suspend fun insertBlockedSong(song: BlockedSongEntity)
+
+    @Query("DELETE FROM blocked_song WHERE videoId = :videoId")
+    suspend fun deleteBlockedSong(videoId: String)
+
+    @Query("SELECT * FROM blocked_artist ORDER BY blockedAt DESC")
+    fun getBlockedArtists(): Flow<List<BlockedArtistEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
+    suspend fun insertBlockedArtist(artist: BlockedArtistEntity)
+
+    @Query("DELETE FROM blocked_artist WHERE `key` IN (:keys)")
+    suspend fun deleteBlockedArtists(keys: List<String>)
+
+    @Query("SELECT * FROM blocked_artist")
+    suspend fun getBlockedArtistRows(): List<BlockedArtistEntity>
+
+    // The same artist blocked from a credit with an id and from one without is one row, not two.
+    @Transaction
+    suspend fun setArtistBlocked(
+        artist: BlockedArtistEntity,
+        blocked: Boolean,
+    ) {
+        val same = BlockedContent(artists = listOf(BlockedArtist(artist.channelId, artist.name)))
+        val rows = getBlockedArtistRows().filter { it.key == artist.key || same.blocksArtist(it.channelId, it.name) }.map { it.key }
+        if (blocked) insertBlockedArtist(artist)
+        deleteBlockedArtists(if (blocked) rows - artist.key else rows)
+    }
+
+    // Where podcasts and long tracks stopped
+    @Query("SELECT * FROM playback_position")
+    fun getPlaybackPositions(): Flow<List<PlaybackPositionEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
+    suspend fun insertPlaybackPosition(position: PlaybackPositionEntity)
+
+    @Query("DELETE FROM playback_position WHERE videoId = :videoId")
+    suspend fun deletePlaybackPosition(videoId: String)
+
+    @Query("DELETE FROM playback_position WHERE videoId NOT IN (SELECT videoId FROM playback_position ORDER BY savedAt DESC LIMIT :limit)")
+    suspend fun keepNewestPlaybackPositions(limit: Int)
+
+    // Songs recognized through the microphone, newest first
+    @Query("SELECT * FROM recognized_song ORDER BY recognizedAt DESC")
+    fun getRecognizedSongs(): Flow<List<RecognizedSongEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
+    suspend fun insertRecognizedSong(song: RecognizedSongEntity)
+
+    @Query("DELETE FROM recognized_song WHERE title = :title AND artist = :artist")
+    suspend fun deleteRecognizedSong(
+        title: String,
+        artist: String,
+    )
+
+    @Query("DELETE FROM recognized_song WHERE rowid NOT IN (SELECT rowid FROM recognized_song ORDER BY recognizedAt DESC LIMIT :limit)")
+    suspend fun keepNewestRecognizedSongs(limit: Int)
+
+    @Query("DELETE FROM recognized_song")
+    suspend fun deleteRecognizedSongs()
 
     @RawQuery
     suspend fun raw(supportSQLiteQuery: RoomRawQuery): Int

@@ -9,6 +9,7 @@ import com.maxrave.data.mapping.toYouTubeCommentsPage
 import com.maxrave.data.mapping.toSongItemForDownload
 import com.maxrave.data.mapping.toWatchEndpoint
 import com.maxrave.data.radio.AiArtistFilter
+import com.maxrave.data.radio.withoutBlocked
 import com.maxrave.domain.data.entities.QueueEntity
 import com.maxrave.domain.data.entities.DownloadState
 import com.maxrave.domain.data.entities.SongEntity
@@ -24,6 +25,7 @@ import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.manager.DataStoreManager.Values.TRUE
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
+import com.maxrave.domain.repository.BlockedContentRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.domain.utils.Resource
@@ -65,6 +67,7 @@ internal class SongRepositoryImpl(
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
     private val aiArtistFilter: AiArtistFilter,
+    private val blockedContentRepository: BlockedContentRepository,
 ) : SongRepository {
     override fun getAllSongs(limit: Int): Flow<List<SongEntity>> =
         flow {
@@ -455,6 +458,10 @@ internal class SongRepositoryImpl(
     private suspend fun List<SongItem>.skipAiArtists(isRadio: Boolean): List<SongItem> =
         if (isRadio) aiArtistFilter.skipAiArtists(this) { song -> song.artists.map { it.name } } else this
 
+    /** Drops the songs and artists the user blocked, in the same queues [skipAiArtists] covers. */
+    private suspend fun List<SongItem>.skipBlocked(isRadio: Boolean): List<SongItem> =
+        if (isRadio) withoutBlocked(blockedContentRepository.blocked.first()) else this
+
     override fun getContinueTrack(
         playlistId: String,
         continuation: String,
@@ -486,7 +493,8 @@ internal class SongRepositoryImpl(
                             data.addAll(
                                 next.items
                                     .preferAudioWhenRadioAudioOnly(isRadio)
-                                    .skipAiArtists(playlistId.startsWith("RRDAMVM") || playlistId.isEndlessQueueId()),
+                                    .skipAiArtists(playlistId.startsWith("RRDAMVM") || playlistId.isEndlessQueueId())
+                                    .skipBlocked(playlistId.startsWith("RRDAMVM") || playlistId.isEndlessQueueId()),
                             )
                             newContinuation = next.continuation
                             emit(Pair(data.toListTrack(), newContinuation))
@@ -520,7 +528,10 @@ internal class SongRepositoryImpl(
                             emit(
                                 Pair<ArrayList<Track>?, String?>(
                                     // A radio opened as a page pages through here, not the branch above.
-                                    dataMore.skipAiArtists(playlistId.isEndlessQueueId()).toListTrack(),
+                                    dataMore
+                                        .skipAiArtists(playlistId.isEndlessQueueId())
+                                        .skipBlocked(playlistId.isEndlessQueueId())
+                                        .toListTrack(),
                                     newContinuation,
                                 ),
                             )
@@ -568,19 +579,32 @@ internal class SongRepositoryImpl(
             }
         }.flowOn(Dispatchers.IO)
 
+    /**
+     * Stores YouTube's rating on the song's row, where "Skip disliked songs" finds it the next time the
+     * song starts, before any request. The player follows the row, so a dislike also ends the song playing.
+     */
+    private suspend fun keepLikeStatus(
+        mediaId: String,
+        status: YouTubeLikeStatus,
+    ) {
+        localDataSource.updateSongLikeStatus(status.name, mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO))
+    }
+
     override suspend fun getLikeStatus(videoId: String): Flow<YouTubeLikeStatus> =
         flow {
             runCatching {
                 youTube
                     .getLikedInfo(videoId)
                     .onSuccess {
-                        emit(
+                        val status =
                             when (it) {
                                 LikeStatus.LIKE -> YouTubeLikeStatus.LIKE
                                 LikeStatus.DISLIKE -> YouTubeLikeStatus.DISLIKE
                                 LikeStatus.INDIFFERENT -> YouTubeLikeStatus.INDIFFERENT
-                            },
-                        )
+                            }
+                        // Signed out, YouTube rates nothing: that answer must not wipe a stored dislike.
+                        if (dataStoreManager.loggedIn.first() == TRUE) keepLikeStatus(videoId, status)
+                        emit(status)
                     }.onFailure {
                         it.printStackTrace()
                         emit(YouTubeLikeStatus.INDIFFERENT)
@@ -596,6 +620,7 @@ internal class SongRepositoryImpl(
                         .addToLiked(mediaId)
                         .onSuccess {
                             Logger.d(TAG, "Liked -> Success: $it")
+                            if (it == 200) keepLikeStatus(mediaId, YouTubeLikeStatus.LIKE)
                             emit(it)
                         }.onFailure {
                             it.printStackTrace()
@@ -613,6 +638,7 @@ internal class SongRepositoryImpl(
                         .addToDisliked(mediaId)
                         .onSuccess {
                             Logger.d(TAG, "Disliked -> Success: $it")
+                            if (it == 200) keepLikeStatus(mediaId, YouTubeLikeStatus.DISLIKE)
                             emit(it)
                         }.onFailure {
                             it.printStackTrace()
@@ -630,6 +656,7 @@ internal class SongRepositoryImpl(
                         .removeFromLiked(mediaId)
                         .onSuccess {
                             Logger.d(TAG, "Liked -> Success: $it")
+                            if (it == 200) keepLikeStatus(mediaId, YouTubeLikeStatus.INDIFFERENT)
                             emit(it)
                         }.onFailure {
                             it.printStackTrace()
@@ -681,7 +708,8 @@ internal class SongRepositoryImpl(
                                 .toSet()
                                 .toList()
                                 .preferAudioWhenRadioAudioOnly(isRadio = true)
-                                .skipAiArtists(isRadio = true),
+                                .skipAiArtists(isRadio = true)
+                                .skipBlocked(isRadio = true),
                         )
                         val nextContinuation = next.continuation
                         emit(Resource.Success<Pair<List<Track>, String?>>(Pair(data.toListTrack().toList(), nextContinuation)))
@@ -774,6 +802,7 @@ internal class SongRepositoryImpl(
                                 .preferAudioWhenRadioAudioOnly(
                                     isRadio = endpoint.playlistId?.isRadioQueueId() == true,
                                 ).skipAiArtists(isRadio = endpoint.playlistId?.isEndlessQueueId() == true)
+                                .skipBlocked(isRadio = endpoint.playlistId?.isEndlessQueueId() == true)
                         emit(Resource.Success(Pair(items.toListTrack(), next.continuation)))
                     }.onFailure {
                         it.printStackTrace()

@@ -29,6 +29,7 @@ internal actual fun inflateZlib(packed: ByteArray): ByteArray? =
         // windowBits 15: a zlib header and trailer, as InflaterInputStream reads on Android and Desktop.
         if (inflateInit2_(stream.ptr, 15, ZLIB_VERSION, sizeOf<z_stream>().toInt()) != Z_OK) return@memScoped null
         val chunks = ArrayList<ByteArray>()
+        var total = 0
         val chunk = ByteArray(64 * 1024)
         try {
             packed.usePinned { input ->
@@ -44,13 +45,15 @@ internal actual fun inflateZlib(packed: ByteArray): ByteArray? =
                         }
                     val produced = chunk.size - stream.avail_out.toInt()
                     if (produced > 0) chunks.add(chunk.copyOf(produced))
+                    total += produced
+                    if (total > MAX_INFLATED_BYTES) return@memScoped null
                 }
                 if (status != Z_STREAM_END) return@memScoped null
             }
         } finally {
             inflateEnd(stream.ptr)
         }
-        val plain = ByteArray(chunks.sumOf { it.size })
+        val plain = ByteArray(total)
         var offset = 0
         chunks.forEach { part ->
             part.copyInto(plain, offset)

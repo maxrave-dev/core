@@ -83,27 +83,36 @@ internal class LyricsCanvasRepositoryImpl(
 
     override fun getSavedLyrics(videoId: String): Flow<LyricsEntity?> = flow { emit(localDataSource.getSavedLyrics(videoId)) }.flowOn(Dispatchers.IO)
 
+    /** A pick and an automatic save of the same song can run at once; whole, one after the other, the pick always stays. */
+    private val lyricsWriteLock = Mutex()
+
     // A fetch that was already running can finish after the user picked a copy.
     override suspend fun insertLyrics(lyricsEntity: LyricsEntity) =
         withContext(Dispatchers.IO) {
-            if (localDataSource.getSavedLyrics(lyricsEntity.videoId)?.pickedFrom == null) localDataSource.insertLyrics(lyricsEntity)
+            lyricsWriteLock.withLock {
+                if (localDataSource.getSavedLyrics(lyricsEntity.videoId)?.pickedFrom == null) localDataSource.insertLyrics(lyricsEntity)
+            }
         }
 
     override suspend fun insertPickedLyrics(lyricsEntity: LyricsEntity) =
         withContext(Dispatchers.IO) {
-            localDataSource.insertLyrics(lyricsEntity)
-            localDataSource.deleteTranslatedLyrics(lyricsEntity.videoId)
+            lyricsWriteLock.withLock {
+                localDataSource.insertLyrics(lyricsEntity)
+                localDataSource.deleteTranslatedLyrics(lyricsEntity.videoId)
+            }
         }
 
     override suspend fun clearPickedLyrics(videoId: String) =
         withContext(Dispatchers.IO) {
-            localDataSource.clearPickedLyrics(videoId)
-            localDataSource.deleteTranslatedLyrics(videoId)
+            lyricsWriteLock.withLock {
+                localDataSource.clearPickedLyrics(videoId)
+                localDataSource.deleteTranslatedLyrics(videoId)
+            }
         }
 
     override suspend fun insertTranslatedLyrics(translatedLyrics: TranslatedLyricsEntity) =
         withContext(Dispatchers.IO) {
-            localDataSource.insertTranslatedLyrics(translatedLyrics)
+            lyricsWriteLock.withLock { localDataSource.insertTranslatedLyrics(translatedLyrics) }
         }
 
     override fun getSavedTranslatedLyrics(

@@ -29,6 +29,14 @@ class BrahmicRomanizerTest {
     }
 
     @Test
+    fun aVowelSignWrittenAsTwoHalvesReadsAsTheWhole() {
+        assertEquals("kodu", BrahmicRomanizer.tamil("\u0B95\u0BCA\u0B9F\u0BC1"))
+        assertEquals("kodu", BrahmicRomanizer.tamil("\u0B95\u0BC6\u0BBE\u0B9F\u0BC1"))
+        // Kannada's long o comes in three.
+        assertEquals(BrahmicRomanizer.kannada("\u0C95\u0CCB"), BrahmicRomanizer.kannada("\u0C95\u0CC6\u0CC2\u0CD5"))
+    }
+
+    @Test
     fun nasalDotIsAnMAtTheEndOfAWord() {
         assertEquals("santosham", BrahmicRomanizer.telugu("సంతోషం"))
         assertEquals("sangeeta", BrahmicRomanizer.kannada("ಸಂಗೀತ"))

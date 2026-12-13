@@ -597,6 +597,39 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val skipDislikedSongs: Flow<Boolean> =
+        settingsDataStore.data.map { preferences -> preferences[SKIP_DISLIKED_SONGS] == TRUE }.distinctUntilChanged()
+
+    override suspend fun setSkipDislikedSongs(skip: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[SKIP_DISLIKED_SONGS] = if (skip) TRUE else FALSE
+            }
+        }
+    }
+
+    override val pauseWhenMuted: Flow<Boolean> =
+        settingsDataStore.data.map { preferences -> preferences[PAUSE_WHEN_MUTED] == TRUE }.distinctUntilChanged()
+
+    override suspend fun setPauseWhenMuted(pause: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[PAUSE_WHEN_MUTED] = if (pause) TRUE else FALSE
+            }
+        }
+    }
+
+    override val resumeLongTracks: Flow<Boolean> =
+        settingsDataStore.data.map { preferences -> preferences[RESUME_LONG_TRACKS] != FALSE }.distinctUntilChanged()
+
+    override suspend fun setResumeLongTracks(resume: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[RESUME_LONG_TRACKS] = if (resume) TRUE else FALSE
+            }
+        }
+    }
+
     override val playerVolume: Flow<Float> =
         settingsDataStore.data.map { preferences ->
             preferences[PLAYER_VOLUME] ?: 1.0f
@@ -2004,6 +2037,9 @@ internal class DataStoreManagerImpl(
             stringPreferencesKey("watch_video_instead_of_playing_audio")
         val RADIO_AUDIO_ONLY = stringPreferencesKey("radio_audio_only")
         val SKIP_AI_ARTISTS = stringPreferencesKey("skip_ai_artists")
+        val SKIP_DISLIKED_SONGS = stringPreferencesKey("skip_disliked_songs")
+        val PAUSE_WHEN_MUTED = stringPreferencesKey("pause_when_muted")
+        val RESUME_LONG_TRACKS = stringPreferencesKey("resume_long_tracks")
         val VIDEO_QUALITY = stringPreferencesKey("video_quality")
         val PLAYER_VOLUME = floatPreferencesKey("player_volume")
         val SPDC = stringPreferencesKey("sp_dc")

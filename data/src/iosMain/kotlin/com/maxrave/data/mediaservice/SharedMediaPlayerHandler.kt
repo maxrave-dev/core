@@ -63,6 +63,7 @@ import com.maxrave.domain.mediaservice.player.MediaPlayerListener
 import com.maxrave.domain.repository.AnalyticsRepository
 import com.maxrave.domain.repository.DiscordRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
+import com.maxrave.domain.repository.PlaybackPositionRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.FilterState
@@ -111,8 +112,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import org.koin.mp.KoinPlatform.getKoin
-import kotlin.math.PI
-import kotlin.math.cos
+import platform.AVFAudio.AVAudioSession
+import platform.AVFAudio.outputVolume
 import kotlin.math.pow
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -133,6 +134,8 @@ private const val SMOOTH_SNAP_MS = 1_000L
 // a second late), the watch-time pings, the 5 s position save and the scrobbler.
 private const val OFF_SCREEN_TICK_MS = 1_000L
 
+private const val DEVICE_VOLUME_POLL_MS = 500L
+
 class SharedMediaPlayerHandler(
     private val dataStoreManager: DataStoreManager,
     private val songRepository: SongRepository,
@@ -140,6 +143,7 @@ class SharedMediaPlayerHandler(
     private val localPlaylistRepository: LocalPlaylistRepository,
     private val analyticsRepository: AnalyticsRepository,
     private val discordRepository: DiscordRepository,
+    playbackPositionRepository: PlaybackPositionRepository,
     private val coroutineScope: CoroutineScope,
 ) : MediaPlayerHandler,
     MediaPlayerListener {
@@ -270,8 +274,18 @@ class SharedMediaPlayerHandler(
     private val _nowPlayingState = MutableStateFlow<NowPlayingTrackState>(NowPlayingTrackState.initial())
     override val nowPlayingState: StateFlow<NowPlayingTrackState> = _nowPlayingState.asStateFlow()
 
-    private val _sleepTimerState = MutableStateFlow<SleepTimerState>(SleepTimerState(false, 0))
-    override val sleepTimerState: StateFlow<SleepTimerState> = _sleepTimerState.asStateFlow()
+    private val sleepTimer =
+        SleepTimer(player, coroutineScope) {
+            val data = queueData.value.data
+            val index = currentOrderIndex()
+            // A queue still waiting for its next page has tracks to come, whatever its list ends with now.
+            data.continuation.isNullOrEmpty() && index >= 0 && index == data.listTracks.lastIndex
+        }
+    override val sleepTimerState: StateFlow<SleepTimerState> = sleepTimer.state
+
+    private val dislikedSongs = DislikedSongs(player)
+    private val pauseWhenMuted = PauseWhenMuted(player)
+    private val longTrackResume = LongTrackResume(player, playbackPositionRepository)
 
     // SponsorBlock skip segments
     private val _skipSegments: MutableStateFlow<List<SponsorSkipSegments>?> = MutableStateFlow<List<SponsorSkipSegments>?>(null)
@@ -307,24 +321,6 @@ class SharedMediaPlayerHandler(
     private var watchTimeList: ArrayList<Float> = arrayListOf()
 
     private var volumeNormalizationJob: Job? = null
-
-    private var sleepTimerJob: Job? = null
-
-    /** How long the sleep timer spends ramping the volume down before it stops playback. */
-    private val sleepFadeDurationMs = 5_000L
-
-    /** Steps in that ramp — 50, matching the crossfade ramp, so 100ms per step at 5 seconds. */
-    private val sleepFadeSteps = 50
-
-    /**
-     * Silence held after the ramp before playback is actually stopped.
-     *
-     * On Android the gain sits ahead of the audio sink, which buffers 250–750 ms, so pausing the
-     * instant the ramp hits zero still cuts at roughly -12 dBFS. Desktop rides the device mixer and
-     * is immediate, but keeps the same tail: it costs nothing during silence and keeps both
-     * platforms on one timeline.
-     */
-    private val sleepFadeTailMs = 800L
 
     private var getSkipSegmentsJob: Job? = null
 
@@ -393,7 +389,6 @@ class SharedMediaPlayerHandler(
         player.addListener(this)
         progressJob = Job()
         bufferedJob = Job()
-        sleepTimerJob = Job()
         volumeNormalizationJob = Job()
         updateNotificationJob = Job()
         toggleLikeJob = Job()
@@ -472,6 +467,22 @@ class SharedMediaPlayerHandler(
                     null
                 }
             }.distinctUntilChanged().collect { player.setEightD(it) }
+        }
+        backgroundScope.launch { dataStoreManager.skipDislikedSongs.collect { dislikedSongs.enabled = it } }
+        backgroundScope.launch { dataStoreManager.resumeLongTracks.collect { longTrackResume.enabled = it } }
+        coroutineScope.launch {
+            // Looked at twice a second while the setting is on: iOS reports volume changes only through
+            // key-value observing, whose callback Kotlin cannot implement without an Objective-C stub.
+            dataStoreManager.pauseWhenMuted.collectLatest { enabled ->
+                pauseWhenMuted.enabled = enabled
+                while (enabled) {
+                    pauseWhenMuted.onVolume(
+                        muted = AVAudioSession.sharedInstance().outputVolume <= 0f,
+                        isRemote = castState.value.isRemote,
+                    )
+                    delay(DEVICE_VOLUME_POLL_MS)
+                }
+            }
         }
         startupJob = coroutineScope.launch {
             normalizeVolume =
@@ -743,7 +754,8 @@ class SharedMediaPlayerHandler(
                             songRepository.updateSongInLibrary(now(), songEntity.videoId).singleOrNull().let {
                                 Logger.d(TAG, "getDataOfNowPlayingState: $it")
                             }
-                            songRepository.updateListenCount(songEntity.videoId)
+                            // One about to be skipped is not a play, or it would climb into Most played.
+                            if (!dislikedSongs.isUnwanted(songEntity)) songRepository.updateListenCount(songEntity.videoId)
                             songEntity.copy(thumbnails = thumbUrl)
                         } else {
                             _controlState.update { it.copy(isLiked = false) }
@@ -790,6 +802,10 @@ class SharedMediaPlayerHandler(
                                 } else {
                                     player.stop()
                                 }
+                                return@collectLatest
+                            }
+                            if (dislikedSongs.shouldLeave(songEntity, queueData.value.data.listTracks.size)) {
+                                leaveDislikedSong(songEntity)
                                 return@collectLatest
                             }
                             _nowPlayingState.update {
@@ -1042,12 +1058,14 @@ class SharedMediaPlayerHandler(
                 while (true) {
                     val intervalMs = if (AppOnScreen.onScreen.value) tickIntervalMs else OFF_SCREEN_TICK_MS
                     delay(intervalMs.milliseconds)
+                    longTrackResume.onTick()
                     _simpleMediaState.value = SimpleMediaState.Progress(smoothedPosition(player.currentPosition))
                     updateMacOSElapsedTime()
                     sinceLastPositionSaveMs += intervalMs
                     if (sinceLastPositionSaveMs >= positionPersistIntervalMs) {
                         sinceLastPositionSaveMs = 0
                         mayBeSaveRecentPosition()
+                        if (player.isPlaying) saveLongTrackPosition()
                         // Riding the existing 5s tick instead of adding one: the scrobble point is
                         // half the track or four minutes, so five seconds of granularity is plenty
                         // and the 100ms loop stays as cheap as it was.
@@ -1281,100 +1299,61 @@ class SharedMediaPlayerHandler(
         _queueData.value = QueueData()
     }
 
-    override fun sleepStart(minutes: Int) {
-        sleepTimerJob?.cancel()
-        sleepTimerJob =
-            coroutineScope.launch(Dispatchers.Main) {
-                var stoppedPlayback = false
-                try {
-                    if (minutes == Int.MAX_VALUE) {
-                        // "End of current song" mode: use sentinel -1 to indicate this special state
-                        _sleepTimerState.update {
-                            it.copy(isDone = false, timeRemaining = -1)
-                        }
-                        // Poll until player duration is available (may be -1 initially)
-                        var duration = player.duration
-                        while (duration <= 0L) {
-                            delay(500)
-                            duration = player.duration
-                        }
-                        val remaining = (duration - player.currentPosition).coerceAtLeast(0L)
-                        // Fade over the tail of the track rather than after it, so the song is
-                        // already silent by the time it ends. A track with less time left than the
-                        // fade gets a shorter one instead of bleeding into whatever plays next.
-                        // Fade and tail together must fit inside what is left, or the timer would
-                        // run past the end of the track and pause somewhere inside the next one.
-                        val fadeMs = sleepFadeDurationMs.coerceAtMost(remaining)
-                        val tailMs = sleepFadeTailMs.coerceAtMost(remaining - fadeMs)
-                        delay(remaining - fadeMs - tailMs)
-                        fadeOutForSleep(fadeMs)
-                        delay(tailMs)
-                        player.pause()
-                        stoppedPlayback = true
-                        _sleepTimerState.update {
-                            it.copy(isDone = true, timeRemaining = 0)
-                        }
-                    } else {
-                        _sleepTimerState.update {
-                            it.copy(isDone = false, timeRemaining = minutes)
-                        }
-                        var count = minutes
-                        while (count > 0) {
-                            // The fade belongs inside the final minute, so shorten that wait by its length.
-                            val isFinalMinute = count == 1
-                            delay(
-                                if (isFinalMinute) 60 * 1000L - sleepFadeDurationMs - sleepFadeTailMs else 60 * 1000L,
-                            )
-                            if (isFinalMinute) {
-                                fadeOutForSleep(sleepFadeDurationMs)
-                                delay(sleepFadeTailMs)
-                            }
-                            count--
-                            _sleepTimerState.update {
-                                it.copy(isDone = false, timeRemaining = count)
-                            }
-                        }
-                        player.pause()
-                        stoppedPlayback = true
-                        _sleepTimerState.update {
-                            it.copy(isDone = true, timeRemaining = 0)
-                        }
-                    }
-                } finally {
-                    // Only the cancelled path clears the attenuation here — sleepStop(), or the
-                    // scope going away mid-fade. When the timer runs to completion the adapter
-                    // clears it instead, from inside the pause it queued, because pause() is
-                    // asynchronous and this coroutine cannot tell when playback actually stopped.
-                    // Restoring it from here would lift the volume back over the last of the audio.
-                    if (!stoppedPlayback) player.sleepFadeFactor = 1f
-                }
-            }
+    override fun sleepStart(minutes: Int) = sleepTimer.start(minutes)
+
+    override fun sleepAfterSongs(count: Int) = sleepTimer.startAfterSongs(count)
+
+    override fun sleepAtQueueEnd() = sleepTimer.startAtQueueEnd()
+
+    override fun sleepStop() {
+        sleepTimer.stop()
+        // "End of queue" holds back the radio Endless queue adds near the end: fetch it now.
+        loadMoreNearTheEnd()
     }
 
-    /**
-     * Ramps [player]'s sleep-fade attenuation down to silence over [durationMs].
-     *
-     * Uses the same equal-power (cosine) curve as the crossfade ramp: loudness is perceived
-     * logarithmically, so a linear ramp sounds like it drops away early and then lingers near the
-     * bottom. Leaves the factor at zero: the caller holds that silence for [sleepFadeTailMs] before
-     * pausing, and only restores the factor afterwards.
-     */
-    private suspend fun fadeOutForSleep(durationMs: Long) {
-        if (durationMs <= 0L) return
-        // Fewer steps than the nominal 50 for a very short fade, so the ramp cannot outlast the
-        // budget it was given: 50 steps at the 1ms floor would take 50ms regardless of duration.
-        val steps = sleepFadeSteps.toLong().coerceAtMost(durationMs).toInt()
-        val delayPerStep = (durationMs / steps).coerceAtLeast(1L)
-        for (step in 1..steps) {
-            val progress = step.toFloat() / steps
-            player.sleepFadeFactor = cos(progress * PI / 2).toFloat()
-            delay(delayPerStep)
+    override fun onSongChosen(videoId: String) = dislikedSongs.onChosen(videoId)
+
+    override fun onSongDisliked(videoId: String) = dislikedSongs.onDisliked(videoId)
+
+    /** A different track started, however it came. Called before [nowPlayingState] turns to it. */
+    private fun onAnotherTrack(mediaItem: GenericMediaItem) {
+        val videoId = mediaItem.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        val position = currentOrderIndex()
+        sleepTimer.onTrackChanged()
+        dislikedSongs.onTrackChanged(
+            previousVideoId =
+                nowPlayingState.value.mediaItem.mediaId
+                    .removePrefix(MERGING_DATA_TYPE.VIDEO),
+            videoId = videoId,
+            following =
+                queueData.value.data.listTracks
+                    .getOrNull(position + 1),
+            position = position,
+        )
+        // The queue saved at the last exit goes back to its own position.
+        if (!restoreQueueMutex.isLocked) longTrackResume.onTrackStarted(videoId, backgroundScope)
+    }
+
+    /** Moves on from a disliked song that came up by itself. It does not count as one of the sleep timer's songs. */
+    private fun leaveDislikedSong(song: SongEntity) {
+        Logger.i(TAG, "Disliked on YouTube, moving on: ${song.videoId}")
+        if (player.hasNextMediaItem()) {
+            sleepTimer.onTrackSkippedByApp()
+            resetCrossfade()
+            player.seekToNext()
+        } else {
+            player.pause()
         }
     }
 
-    override fun sleepStop() {
-        sleepTimerJob?.cancel()
-        _sleepTimerState.value = SleepTimerState(false, 0)
+    /** Where the playing podcast or long track is, for "Resume podcasts and long tracks". */
+    private fun saveLongTrackPosition() {
+        val state = nowPlayingState.value
+        val song = state.songEntity ?: return
+        // For a moment after a track change the row is still the previous track's.
+        if (state.mediaItem.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO) != song.videoId) return
+        val position = (simpleMediaState.value as? SimpleMediaState.Progress)?.progress ?: return
+        longTrackResume.save(song, position, backgroundScope)
     }
 
     override fun removeMediaItem(position: Int) {
@@ -1420,6 +1399,11 @@ class SharedMediaPlayerHandler(
     }
 
     override fun playMediaItemInMediaSource(index: Int) {
+        dislikedSongs.onChosen(
+            queueData.value.data.listTracks
+                .getOrNull(index)
+                ?.videoId,
+        )
         val i = if (player.shuffleModeEnabled) player.getUnshuffledIndex(index) else index
         player.seekTo(i, 0)
         player.prepare()
@@ -1717,7 +1701,12 @@ class SharedMediaPlayerHandler(
                                             ),
                                     )
                                 }
-                                if (runBlocking { dataStoreManager.endlessQueue.first() } == TRUE) {
+                                if (sleepTimerState.value.atQueueEnd) {
+                                    // The sleep timer stops at the end of the list, so no radio after it.
+                                    _queueData.update {
+                                        it.copy(queueState = QueueData.StateSource.STATE_INITIALIZED)
+                                    }
+                                } else if (runBlocking { dataStoreManager.endlessQueue.first() } == TRUE) {
                                     Logger.w(TAG, "loadMore: Endless Queue")
                                     val lastTrack =
                                         queueData.value.data.listTracks
@@ -1747,7 +1736,11 @@ class SharedMediaPlayerHandler(
                         }
                 }
             }
-        } else if (playlistId == REPLAY_MIX_PLAYLIST_ID || runBlocking { dataStoreManager.endlessQueue.first() } == TRUE) {
+        } else if (
+            // The sleep timer stops at the end of the list, so no radio after it.
+            !sleepTimerState.value.atQueueEnd &&
+            (playlistId == REPLAY_MIX_PLAYLIST_ID || runBlocking { dataStoreManager.endlessQueue.first() } == TRUE)
+        ) {
             // Replay Mix is a radio: once its list runs out it goes on with the radio of its last
             // track, whether or not Endless queue is on.
             Logger.w(TAG, "loadMore: Endless Queue")
@@ -2411,6 +2404,7 @@ class SharedMediaPlayerHandler(
             Logger.d(TAG, "Inserted song: ${track.title}")
         }
         clearMediaItems()
+        dislikedSongs.onChosen(track.videoId)
         track.durationSeconds?.let {
             songRepository.updateDurationSeconds(it, track.videoId)
         }
@@ -2655,6 +2649,8 @@ class SharedMediaPlayerHandler(
                     continuation = null,
                 ),
             )
+            // The listener was on this track when the app closed, so a dislike does not move it on now.
+            dislikedSongs.onChosen(currentPlayingTrack.videoId)
             // playWhenReady is the whole difference: the track starts loading (and so reaches
             // BUFFERING) right here, before the queue behind it, and the seek below then lands
             // it on the saved index and position.
@@ -2711,8 +2707,7 @@ class SharedMediaPlayerHandler(
             progressJob = null
             bufferedJob?.cancel()
             bufferedJob = null
-            sleepTimerJob?.cancel()
-            sleepTimerJob = null
+            sleepTimer.stop()
             volumeNormalizationJob?.cancel()
             volumeNormalizationJob = null
             toggleLikeJob?.cancel()
@@ -2801,11 +2796,13 @@ class SharedMediaPlayerHandler(
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         _controlState.value = _controlState.value.copy(isPlaying = isPlaying)
         if (isPlaying) {
+            pauseWhenMuted.onPlaying()
             startProgressUpdate()
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
         } else {
             stopProgressUpdate()
             mayBeSaveRecentSong()
+            saveLongTrackPosition()
             mayBeSavePlaybackState()
             if (discordRPC?.isRpcRunning() == true) {
                 discordRPC?.closeRPC()
@@ -2835,7 +2832,11 @@ class SharedMediaPlayerHandler(
         Logger.w(TAG, "Checking current state before transition ${simpleMediaState.value}")
         val lastPlayed = nowPlayingState.value.songEntity
         val currentState = simpleMediaState.value
-        if (currentState is SimpleMediaState.Progress && lastPlayed != null && lastPlayed.durationSeconds > 0) {
+        if (currentState is SimpleMediaState.Progress &&
+            lastPlayed != null &&
+            lastPlayed.durationSeconds > 0 &&
+            lastPlayed.videoId != dislikedSongs.unheardVideoId
+        ) {
             mayBeTrackingListeningLocal(lastPlayed, currentState.progress)
         }
         Logger.w(TAG, "Smooth Switching Transition Current Position: ${player.currentPosition}")
@@ -2848,6 +2849,7 @@ class SharedMediaPlayerHandler(
         if (mediaItem?.mediaId != nowPlayingState.value.mediaItem.mediaId) {
             Logger.w(TAG, "onMediaItemTransition: ${mediaItem?.mediaId}")
             if (mediaItem != null) {
+                onAnotherTrack(mediaItem)
                 getDataOfNowPlayingState(mediaItem)
             } else {
                 _nowPlayingState.update {
@@ -2860,7 +2862,19 @@ class SharedMediaPlayerHandler(
             // timestamps would otherwise keep the previous play's start/end. Refresh them so Discord's
             // progress bar restarts with the track.
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
+            if (player.repeatMode == PlayerConstants.REPEAT_MODE_ONE) sleepTimer.onTrackChanged()
         }
+        loadMoreNearTheEnd()
+        updateNextPreviousTrackAvailability()
+        updateNotification()
+        if (player.currentMediaItemIndex == 0) {
+            resetCrossfade()
+        }
+        mayBeSaveRecentSong()
+    }
+
+    /** Asks for the queue's next tracks once fewer than three are left. */
+    private fun loadMoreNearTheEnd() {
         queueData.value.data.listTracks.let { list ->
             if ((list.size > 3 || runBlocking { dataStoreManager.endlessQueue.first() == TRUE }) &&
                 list.size - player.currentMediaItemIndex < 3 &&
@@ -2871,12 +2885,6 @@ class SharedMediaPlayerHandler(
                 loadMore()
             }
         }
-        updateNextPreviousTrackAvailability()
-        updateNotification()
-        if (player.currentMediaItemIndex == 0) {
-            resetCrossfade()
-        }
-        mayBeSaveRecentSong()
     }
 
     private fun mayBeTrackingListeningLocal(

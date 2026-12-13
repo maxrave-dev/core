@@ -19,7 +19,7 @@ internal fun parseNetEaseWords(text: String): List<SungLine> =
     }
 
 /**
- * Plain LRC. NetEase writes two or three digits after the dot, sometimes adds "-1" to a time
+ * Plain LRC. NetEase writes two or three digits after the dot, or whole seconds, sometimes adds "-1" to a time
  * (`[00:00.00-1]`), and may put several times before one line when it repeats.
  */
 internal fun parseNetEaseLines(text: String): List<SungLine> =
@@ -41,4 +41,4 @@ internal fun parseNetEaseLines(text: String): List<SungLine> =
 
 private val YRC_LINE = Regex("^\\[(\\d+),(\\d+)\\]")
 private val YRC_STAMP = Regex("\\((\\d+),\\d+,-?\\d+\\)")
-private val LRC_STAMP = Regex("\\[(\\d{1,3}):(\\d{2})[.:](\\d{1,3})(?:-\\d+)?\\]")
+private val LRC_STAMP = Regex("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?(?:-\\d+)?\\]")

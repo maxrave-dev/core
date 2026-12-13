@@ -58,10 +58,24 @@ internal object BrahmicRomanizer {
         val byPlace: (offset: Int, place: Place) -> String? = { _, _ -> null },
     )
 
+    /** [text] with each vowel sign as one character. Unicode also lets one be written as its two halves. */
+    private fun joinSigns(
+        text: String,
+        start: Int,
+    ): String {
+        val out = StringBuilder(text.length)
+        text.forEach { char ->
+            val whole = out.lastOrNull()?.let { SPLIT_SIGNS[(it.code - start) to (char.code - start)] }
+            if (whole == null) out.append(char) else out[out.lastIndex] = (start + whole).toChar()
+        }
+        return out.toString()
+    }
+
     private fun romanize(
-        line: String,
+        text: String,
         script: Script,
     ): String {
+        val line = joinSigns(text, script.start)
         val out = StringBuilder()
         var index = 0
         while (index < line.length) {
@@ -150,6 +164,14 @@ internal object BrahmicRomanizer {
         mapOf(
             0x3E to "aa", 0x3F to "i", 0x40 to "ee", 0x41 to "u", 0x42 to "oo", 0x43 to "ri",
             0x45 to "e", 0x46 to "e", 0x47 to "e", 0x48 to "ai", 0x49 to "o", 0x4A to "o", 0x4B to "o", 0x4C to "au",
+        )
+
+    /** The halves of a vowel sign (and of the Tamil letter au), and the whole: Unicode's own decompositions. */
+    private val SPLIT_SIGNS =
+        mapOf(
+            (0x47 to 0x3E) to 0x4B, (0x47 to 0x57) to 0x4C, (0x46 to 0x3E) to 0x4A, (0x46 to 0x57) to 0x4C,
+            (0x12 to 0x57) to 0x14, (0x46 to 0x56) to 0x48, (0x46 to 0x55) to 0x47, (0x46 to 0x42) to 0x4A,
+            (0x4A to 0x55) to 0x4B, (0x3F to 0x55) to 0x40,
         )
 
     // As Bengali is usually written in Latin ("ami tomake bhalobashi"): long vowels are not doubled and

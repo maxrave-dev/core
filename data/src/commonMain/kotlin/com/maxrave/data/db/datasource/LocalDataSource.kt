@@ -11,6 +11,8 @@ import com.maxrave.domain.data.entities.ArtistMotionEntity
 import com.maxrave.domain.data.entities.AutoEqCurveEntity
 import com.maxrave.domain.data.entities.AutoEqEntryEntity
 import com.maxrave.domain.data.entities.AutoEqIndexMetaEntity
+import com.maxrave.domain.data.entities.BlockedArtistEntity
+import com.maxrave.domain.data.entities.BlockedSongEntity
 import com.maxrave.domain.data.entities.DeletedLyricsEntity
 import com.maxrave.domain.data.entities.EpisodeEntity
 import com.maxrave.domain.data.entities.FollowedArtistSingleAndAlbum
@@ -20,9 +22,11 @@ import com.maxrave.domain.data.entities.LyricsEntity
 import com.maxrave.domain.data.entities.NewFormatEntity
 import com.maxrave.domain.data.entities.NotificationEntity
 import com.maxrave.domain.data.entities.PairSongLocalPlaylist
+import com.maxrave.domain.data.entities.PlaybackPositionEntity
 import com.maxrave.domain.data.entities.PlaylistEntity
 import com.maxrave.domain.data.entities.PodcastsEntity
 import com.maxrave.domain.data.entities.QueueEntity
+import com.maxrave.domain.data.entities.RecognizedSongEntity
 import com.maxrave.domain.data.entities.SearchHistory
 import com.maxrave.domain.data.entities.SetVideoIdEntity
 import com.maxrave.domain.data.entities.SongEntity
@@ -252,6 +256,11 @@ internal class LocalDataSource(
         videoType: String,
         videoId: String,
     ) = databaseDao.updateVideoTypeSongEntity(videoType, videoId)
+
+    suspend fun updateSongLikeStatus(
+        likeStatus: String,
+        videoId: String,
+    ) = databaseDao.updateSongLikeStatus(likeStatus, videoId)
 
     suspend fun updateListenCount(videoId: String) = databaseDao.updateTotalPlayTime(videoId)
 
@@ -535,6 +544,50 @@ internal class LocalDataSource(
         provider: String,
         lyricsId: String,
     ) = databaseDao.isLyricsDeleted(videoId, provider, lyricsId)
+
+    fun getBlockedSongs() = databaseDao.getBlockedSongs()
+
+    suspend fun insertBlockedSong(song: BlockedSongEntity) = databaseDao.insertBlockedSong(song)
+
+    suspend fun deleteBlockedSong(videoId: String) = databaseDao.deleteBlockedSong(videoId)
+
+    fun getBlockedArtists() = databaseDao.getBlockedArtists()
+
+    suspend fun setArtistBlocked(
+        artist: BlockedArtistEntity,
+        blocked: Boolean,
+    ) = databaseDao.setArtistBlocked(artist, blocked)
+
+    fun getPlaybackPositions() = databaseDao.getPlaybackPositions()
+
+    /** Saves [position] and drops all but the [limit] saved last. */
+    suspend fun savePlaybackPosition(
+        position: PlaybackPositionEntity,
+        limit: Int,
+    ) {
+        databaseDao.insertPlaybackPosition(position)
+        databaseDao.keepNewestPlaybackPositions(limit)
+    }
+
+    suspend fun deletePlaybackPosition(videoId: String) = databaseDao.deletePlaybackPosition(videoId)
+
+    fun getRecognizedSongs() = databaseDao.getRecognizedSongs()
+
+    /** Saves [song] and drops all but the [limit] recognized last. */
+    suspend fun saveRecognizedSong(
+        song: RecognizedSongEntity,
+        limit: Int,
+    ) {
+        databaseDao.insertRecognizedSong(song)
+        databaseDao.keepNewestRecognizedSongs(limit)
+    }
+
+    suspend fun deleteRecognizedSong(
+        title: String,
+        artist: String,
+    ) = databaseDao.deleteRecognizedSong(title, artist)
+
+    suspend fun deleteRecognizedSongs() = databaseDao.deleteRecognizedSongs()
 
     suspend fun getPreparingSongs(
         limit: Int,

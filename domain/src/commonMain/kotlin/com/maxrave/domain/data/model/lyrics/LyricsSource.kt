@@ -12,7 +12,7 @@ enum class LyricsSource(
     BETTER_LYRICS("better_lyrics", true),
     LRC_RED("lrc_red", true),
     KUGOU("kugou", true),
-    NETEASE("netease", false),
+    NETEASE("netease", true),
     YOUTUBE("youtube", false),
 }
 

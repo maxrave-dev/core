@@ -702,7 +702,7 @@ class AvPlayerAdapter internal constructor(
 
     private fun checkCrossfade() {
         if (crossfadeJob?.isActive == true || fadingDeck != null || crossfadeGaveUpGeneration == generation) return
-        if (!crossfadeEnabled || crossfadeSuppressed || repeatMode == PlayerConstants.REPEAT_MODE_ONE) return
+        if (!crossfadeEnabled || crossfadeSuppressed || crossfadeHeldBySleepTimer || repeatMode == PlayerConstants.REPEAT_MODE_ONE) return
         // Both tracks must be on the engine: video and HLS play through AVPlayer.
         if (backend != Backend.ENGINE) return
         if (state != PlayerConstants.STATE_READY) return
@@ -753,7 +753,8 @@ class AvPlayerAdapter internal constructor(
         val outgoing = currentDeck
         val incoming = otherDeck
 
-        fun stillWanted() = requestGeneration == generation && playWhenReady && !released
+        // The sleep timer can be set while the next track is getting ready.
+        fun stillWanted() = requestGeneration == generation && playWhenReady && !released && !crossfadeHeldBySleepTimer
 
         fun dropIncoming(giveUp: Boolean) {
             incoming.stop()
@@ -1031,11 +1032,20 @@ class AvPlayerAdapter internal constructor(
             it.onMediaItemTransition(currentMediaItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
         }
     }
-    override fun removeMediaItem(index: Int) = removeMediaItems(index, index + 1) {}
+    override fun removeMediaItem(index: Int) = mutate {
+        if (index !in items.indices) return@mutate
+        // A next track still being prepared for a fade is found by its position, which this moves: it is
+        // dropped, and the next look at the fade prepares it again. A running fade holds no position.
+        if (fadingDeck == null) abortCrossfade()
+        removeRange(index, index + 1)
+    }
     override fun removeMediaItems(fromIndex: Int, toIndex: Int, onRemoved: (List<String>) -> Unit) = mutate {
         if (fromIndex !in 0..items.size || toIndex !in fromIndex..items.size) { onRemoved(emptyList()); return@mutate }
         // A fade remembers nothing by position here, but its incoming track must not vanish under it.
         if (fadingDeck != null || crossfadeJob?.isActive == true) { onRemoved(emptyList()); return@mutate }
+        removeRange(fromIndex, toIndex, onRemoved)
+    }
+    private fun removeRange(fromIndex: Int, toIndex: Int, onRemoved: (List<String>) -> Unit = {}) {
         val oldIndex = index
         val removedCurrent = oldIndex in fromIndex until toIndex
         val removedItems = items.subList(fromIndex, toIndex).toList()
@@ -1216,6 +1226,7 @@ class AvPlayerAdapter internal constructor(
     }
 
     override var crossfadeSuppressed = false
+    override var crossfadeHeldBySleepTimer = false
     override var albumTrackIds: Set<String> = emptySet()
     override var skipSilenceEnabled = false
     override fun addListener(listener: MediaPlayerListener) { listeners.add(listener) }

@@ -176,6 +176,21 @@ interface DataStoreManager {
 
     suspend fun setSkipAiArtists(skip: Boolean)
 
+    /** Move on when a song disliked on YouTube comes up by itself. Off by default. */
+    val skipDislikedSongs: Flow<Boolean>
+
+    suspend fun setSkipDislikedSongs(skip: Boolean)
+
+    /** Pause at volume zero, and play again when the volume comes back. Off by default. */
+    val pauseWhenMuted: Flow<Boolean>
+
+    suspend fun setPauseWhenMuted(pause: Boolean)
+
+    /** Start podcasts and long tracks where they stopped. On by default. */
+    val resumeLongTracks: Flow<Boolean>
+
+    suspend fun setResumeLongTracks(resume: Boolean)
+
     val playerVolume: Flow<Float>
 
     suspend fun setPlayerVolume(volume: Float)

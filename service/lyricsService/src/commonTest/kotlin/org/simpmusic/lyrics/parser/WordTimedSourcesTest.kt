@@ -59,8 +59,11 @@ class WordTimedSourcesTest {
 
     @Test
     fun netEaseLinesReadEveryTimeForm() {
-        val lines = parseNetEaseLines("[00:01.50]one\n[00:02.250][00:09.00]again\n[00:00.00-1]zero")
-        assertEquals(listOf(0L to "zero", 1_500L to "one", 2_250L to "again", 9_000L to "again"), lines.map { it.startMs to it.text })
+        val lines = parseNetEaseLines("[00:01.50]one\n[00:02.250][00:09.00]again\n[00:00.00-1]zero\n[00:12]whole")
+        assertEquals(
+            listOf(0L to "zero", 1_500L to "one", 2_250L to "again", 9_000L to "again", 12_000L to "whole"),
+            lines.map { it.startMs to it.text },
+        )
     }
 
     @Test

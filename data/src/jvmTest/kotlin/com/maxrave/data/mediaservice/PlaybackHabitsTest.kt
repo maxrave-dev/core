@@ -1,0 +1,187 @@
+package com.maxrave.data.mediaservice
+
+import com.maxrave.domain.data.entities.SongEntity
+import com.maxrave.domain.data.model.browse.album.Track
+import com.maxrave.domain.data.player.GenericMediaItem
+import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
+import java.lang.reflect.Proxy
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class PlaybackHabitsTest {
+    private val calls = mutableListOf<String>()
+    private var playing = true
+    private var inRoom = false
+    private var currentId = ""
+
+    /** Answers only what the two classes under test ask for. */
+    private val player =
+        Proxy.newProxyInstance(
+            MediaPlayerInterface::class.java.classLoader,
+            arrayOf(MediaPlayerInterface::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "getPlayWhenReady" -> playing
+                "getCrossfadeSuppressed" -> inRoom
+                "getCurrentMediaItem" -> GenericMediaItem.EMPTY.copy(mediaId = currentId)
+                "play", "pause" -> {
+                    calls += method.name
+                    playing = method.name == "play"
+                    null
+                }
+                else -> error("Unexpected call: ${method.name}")
+            }
+        } as MediaPlayerInterface
+
+    @Test
+    fun muteFromVolumePausesAndUnmuteResumes() {
+        val mute = PauseWhenMuted(player).apply { enabled = true }
+        mute.onVolume(muted = false)
+        mute.onVolume(muted = true)
+        mute.onVolume(muted = true)
+        mute.onVolume(muted = false)
+        assertEquals(listOf("pause", "play"), calls)
+    }
+
+    @Test
+    fun onlyItsOwnPauseIsResumed() {
+        val mute = PauseWhenMuted(player).apply { enabled = true }
+        playing = false
+        mute.onVolume(muted = false)
+        mute.onVolume(muted = true)
+        mute.onVolume(muted = false)
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun alreadyMutedIsNotAChange() {
+        val mute = PauseWhenMuted(player).apply { enabled = true }
+        mute.onVolume(muted = true)
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun playedAgainWhileMutedKeepsPlaying() {
+        val mute = PauseWhenMuted(player).apply { enabled = true }
+        mute.onVolume(muted = false)
+        mute.onVolume(muted = true)
+        playing = true
+        mute.onPlaying()
+        mute.onVolume(muted = false)
+        assertEquals(listOf("pause"), calls)
+    }
+
+    @Test
+    fun dislikedSongIsLeftOnce() {
+        val disliked = DislikedSongs(player).apply { enabled = true }
+        disliked.started("b", from = "a", following = "c", position = 1)
+        assertTrue(disliked.shouldLeave(song("b", "DISLIKE"), 10))
+        assertEquals("b", disliked.unheardVideoId)
+        assertFalse(disliked.shouldLeave(song("b", "DISLIKE"), 10))
+        disliked.started("c", from = "b", position = 2)
+        assertNull(disliked.unheardVideoId)
+        assertFalse(disliked.shouldLeave(song("c", "INDIFFERENT"), 10))
+    }
+
+    @Test
+    fun pickedOrGoneBackToPlays() {
+        val disliked = DislikedSongs(player).apply { enabled = true }
+        disliked.onChosen("b")
+        disliked.started("b", from = "a", following = "c", position = 1)
+        assertFalse(disliked.shouldLeave(song("b", "DISLIKE"), 10))
+        assertFalse(disliked.isUnwanted(song("b", "DISLIKE")))
+        // Disliked by hand while it plays: now it goes.
+        disliked.onDisliked("b")
+        assertTrue(disliked.isUnwanted(song("b", "DISLIKE")))
+        assertTrue(disliked.shouldLeave(song("b", "DISLIKE"), 10))
+        // Back from c to b.
+        disliked.started("c", from = "b", position = 2)
+        disliked.started("b", from = "c", following = "c", position = 1)
+        assertFalse(disliked.shouldLeave(song("b", "DISLIKE"), 10))
+    }
+
+    @Test
+    fun theSameSongOnBothSidesIsNotGoingBack() {
+        val disliked = DislikedSongs(player).apply { enabled = true }
+        disliked.started("a", from = "", following = "b", position = 0)
+        disliked.started("b", from = "a", following = "a", position = 1)
+        assertTrue(disliked.shouldLeave(song("b", "DISLIKE"), 10))
+    }
+
+    @Test
+    fun aLateAnswerForTheTrackBeforeLeavesNothing() {
+        val disliked = DislikedSongs(player).apply { enabled = true }
+        disliked.started("b", from = "a", following = "c", position = 1)
+        assertFalse(disliked.shouldLeave(song("a", "DISLIKE"), 10))
+    }
+
+    @Test
+    fun aQueueOfNothingElseStopsTurning() {
+        val disliked = DislikedSongs(player).apply { enabled = true }
+        val left =
+            listOf("a", "b", "a", "b").withIndex().count { (index, id) ->
+                disliked.started(id, from = "x", position = index % 2)
+                disliked.shouldLeave(song(id, "DISLIKE"), 2)
+            }
+        assertEquals(2, left)
+    }
+
+    @Test
+    fun aRoomIsNeverLeftBehind() {
+        inRoom = true
+        val disliked = DislikedSongs(player).apply { enabled = true }
+        disliked.started("b", from = "a", position = 1)
+        assertFalse(disliked.shouldLeave(song("b", "DISLIKE"), 10))
+        val mute = PauseWhenMuted(player).apply { enabled = true }
+        mute.onVolume(muted = false)
+        mute.onVolume(muted = true)
+        assertTrue(calls.isEmpty())
+    }
+
+    private fun DislikedSongs.started(
+        id: String,
+        from: String,
+        following: String? = null,
+        position: Int,
+    ) {
+        currentId = id
+        onTrackChanged(previousVideoId = from, videoId = id, following = following?.let(::track), position = position)
+    }
+
+    private fun song(
+        id: String,
+        likeStatus: String,
+    ) = SongEntity(
+        videoId = id,
+        duration = "3:00",
+        durationSeconds = 180,
+        isAvailable = true,
+        isExplicit = false,
+        likeStatus = likeStatus,
+        title = id,
+        videoType = "",
+        category = null,
+        resultType = null,
+    )
+
+    private fun track(id: String) =
+        Track(
+            album = null,
+            artists = null,
+            duration = null,
+            durationSeconds = null,
+            isAvailable = true,
+            isExplicit = false,
+            likeStatus = null,
+            thumbnails = null,
+            title = id,
+            videoId = id,
+            videoType = null,
+            category = null,
+            feedbackTokens = null,
+            resultType = null,
+        )
+}

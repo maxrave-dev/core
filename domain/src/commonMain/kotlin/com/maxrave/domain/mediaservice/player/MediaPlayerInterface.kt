@@ -163,6 +163,15 @@ interface MediaPlayerInterface {
     var crossfadeSuppressed: Boolean
 
     /**
+     * Holds crossfade off while the sleep timer waits for the end of the track playing: a fade would
+     * bring the next one in, for up to 45 seconds with AutoMix, ahead of the stop. A flag of its own,
+     * because Listen Together writes [crossfadeSuppressed] whenever a room opens or closes.
+     */
+    var crossfadeHeldBySleepTimer: Boolean
+        get() = false
+        set(value) {}
+
+    /**
      * `mediaId`s of the tracks that came from the album currently loaded in the queue, or empty
      * when the queue is not an album.
      *

@@ -20,6 +20,7 @@ import org.simpmusic.lyrics.parser.parseNetEaseWords
 import org.simpmusic.lyrics.parser.parseTtmlLyrics
 import org.simpmusic.lyrics.parser.toLyrics
 import org.simpmusic.lyrics.parser.withoutCredits
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.math.abs
@@ -196,10 +197,20 @@ internal class LyricsSourceSearch(
         fetch: suspend (T) -> FoundLyrics?,
     ): List<FoundLyrics> {
         val found = ArrayList<FoundLyrics>()
+        var failure: Exception? = null
         for (result in ranked.take(MAX_LOOKUPS)) {
-            fetch(result)?.let { found.add(it) }
+            try {
+                fetch(result)?.let { found.add(it) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                // One copy that cannot be read does not hide the others.
+                failure = error
+            }
             if (exact && found.isNotEmpty()) break
         }
+        // With nothing but failures the source failed, which is not the same as having no lyrics.
+        if (found.isEmpty()) failure?.let { throw it }
         return found
     }
 

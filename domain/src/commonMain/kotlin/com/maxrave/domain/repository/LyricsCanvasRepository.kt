@@ -21,7 +21,7 @@ interface LyricsCanvasRepository {
     /** Saves the copy the user picked, and drops the saved translation, which was made for other lyrics. */
     suspend fun insertPickedLyrics(lyricsEntity: LyricsEntity)
 
-    /** Lets the sources answer for [videoId] again. Its saved copy stays as the offline one. */
+    /** Drops the copy the user picked for [videoId], with its translation, so the sources answer for it again. */
     suspend fun clearPickedLyrics(videoId: String)
 
     suspend fun insertTranslatedLyrics(translatedLyrics: TranslatedLyricsEntity)

@@ -6,6 +6,8 @@ import com.maxrave.data.mapping.toListTrack
 import com.maxrave.data.mapping.toTrack
 import com.maxrave.data.mapping.toYouTubeWatchEndpoint
 import com.maxrave.data.radio.AiArtistFilter
+import com.maxrave.data.radio.withoutBlocked
+import com.maxrave.data.radio.withoutBlockedTracks
 import com.maxrave.data.parser.parseLibraryPlaylist
 import com.maxrave.data.parser.parseNextLibraryPlaylist
 import com.maxrave.data.parser.parsePlaylistData
@@ -23,6 +25,7 @@ import com.maxrave.domain.data.type.ChartItem
 import com.maxrave.domain.data.type.PlaylistType
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.repository.BlockedContentRepository
 import com.maxrave.domain.repository.PlaylistRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.isRadioMix
@@ -52,6 +55,7 @@ internal class PlaylistRepositoryImpl(
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
     private val aiArtistFilter: AiArtistFilter,
+    private val blockedContentRepository: BlockedContentRepository,
 ) : PlaylistRepository {
     override fun getAllPlaylists(limit: Int): Flow<List<PlaylistEntity>> =
         flow {
@@ -146,7 +150,10 @@ internal class PlaylistRepositoryImpl(
                 val browsed = getRDATRadioData(radioId, viewString).firstOrNull()
                 val page = browsed?.data
                 if (browsed is Resource.Success && page != null && page.first.tracks.isNotEmpty()) {
-                    val tracks = aiArtistFilter.skipAiArtists(page.first.tracks) { track -> track.artists.orEmpty().map { it.name } }
+                    val tracks =
+                        aiArtistFilter
+                            .skipAiArtists(page.first.tracks) { track -> track.artists.orEmpty().map { it.name } }
+                            .withoutBlockedTracks(blockedContentRepository.blocked.first())
                     emit(Resource.Success(page.copy(first = page.first.copy(tracks = tracks))))
                     return@flow
                 }
@@ -178,10 +185,11 @@ internal class PlaylistRepositoryImpl(
                                     count = 3
                                 }
                         }
-                        // The seed track is added after this, so a radio started from an AI song keeps it.
+                        // The seed track is added after this, so a radio started from an AI or blocked song keeps it.
                         val listTrackResult =
                             aiArtistFilter
                                 .skipAiArtists(data.toList()) { song -> song.artists.map { it.name } }
+                                .withoutBlocked(blockedContentRepository.blocked.first())
                                 .toListTrack()
                         if (originalTrack != null) {
                             listTrackResult.add(0, originalTrack.toTrack())
