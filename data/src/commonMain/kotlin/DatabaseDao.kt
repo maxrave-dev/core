@@ -17,6 +17,8 @@ import com.maxrave.domain.data.entities.BlockedArtistEntity
 import com.maxrave.domain.data.entities.BlockedSongEntity
 import com.maxrave.domain.data.entities.DeletedLyricsEntity
 import com.maxrave.domain.data.entities.EpisodeEntity
+import com.maxrave.domain.data.entities.EqualizerOutputEntity
+import com.maxrave.domain.data.entities.EqualizerPresetEntity
 import com.maxrave.domain.data.entities.FollowedArtistSingleAndAlbum
 import com.maxrave.domain.data.entities.GoogleAccountEntity
 import com.maxrave.domain.data.entities.LocalPlaylistEntity
@@ -851,6 +853,22 @@ interface DatabaseDao {
 
     @Query("DELETE FROM recognized_song")
     suspend fun deleteRecognizedSongs()
+
+    // Equalizer curves the user saved, newest first, and the curve of each output
+    @Query("SELECT * FROM equalizer_preset ORDER BY savedAt DESC")
+    fun getEqualizerPresets(): Flow<List<EqualizerPresetEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
+    suspend fun insertEqualizerPreset(preset: EqualizerPresetEntity)
+
+    @Query("DELETE FROM equalizer_preset WHERE name = :name")
+    suspend fun deleteEqualizerPreset(name: String)
+
+    @Query("SELECT * FROM equalizer_output WHERE outputKey = :outputKey")
+    fun getEqualizerOutput(outputKey: String): Flow<EqualizerOutputEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
+    suspend fun insertEqualizerOutput(output: EqualizerOutputEntity)
 
     @RawQuery
     suspend fun raw(supportSQLiteQuery: RoomRawQuery): Int

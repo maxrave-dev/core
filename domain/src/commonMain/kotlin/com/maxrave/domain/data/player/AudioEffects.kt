@@ -193,18 +193,24 @@ data class ReverbEffect(
 )
 
 /**
- * Both audio effects as one value, which is what [com.maxrave.domain.mediaservice.player.MediaPlayerInterface.setAudioEffects]
+ * Every audio effect as one value, which is what [com.maxrave.domain.mediaservice.player.MediaPlayerInterface.setAudioEffects]
  * takes.
  *
  * A `null` member means that effect is off — not "on at zero" — so a backend can drop the filter
  * out of its chain entirely rather than paying for a no-op convolution on every buffer. Carrying
- * both in one object also means enabling one and disabling the other is a single write, which
+ * them in one object also means enabling one and disabling the other is a single write, which
  * matters because Android reads this field per buffer and would otherwise be able to observe a
  * half-applied change.
  */
 data class AudioEffects(
     val delay: DelayEffect?,
     val reverb: ReverbEffect?,
+    val modulation: ModulationEffect? = null,
+    /** How hard the overdrive pushes, `0..1`; null below [Distortion.MIN_AMOUNT]. */
+    val distortion: Float? = null,
+    val crossfeed: CrossfeedLevel? = null,
+    val night: NightLevel? = null,
+    val output: OutputMix? = null,
 ) {
     companion object {
         /** Nothing applied; hands every backend back to its plain path. */

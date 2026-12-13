@@ -25,6 +25,7 @@ import androidx.media3.exoplayer.audio.SilenceSkippingAudioProcessor
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.AudioOutput
+import com.maxrave.domain.data.player.EffectStage
 import com.maxrave.domain.data.player.EightDEffect
 import com.maxrave.domain.data.player.EightDOrbit
 import com.maxrave.domain.data.player.GenericCastState
@@ -51,6 +52,7 @@ import com.maxrave.media3.audio.EightDAudioProcessor
 import com.maxrave.media3.audio.EqualizerAudioProcessor
 import com.maxrave.media3.audio.EqualizerCurve
 import com.maxrave.media3.audio.SleepFadeAudioProcessor
+import com.maxrave.media3.audio.StereoEffectsAudioProcessor
 import com.maxrave.media3.service.mediasourcefactory.isLiveStreamDetected
 import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter.Companion.SPEED_PITCH_STEP
 import com.maxrave.media3.service.mediasourcefactory.MergingMediaSourceFactory
@@ -187,8 +189,8 @@ internal class CrossfadeExoPlayerAdapter(
     private var internalEqualizerCurve: EqualizerCurve = EqualizerCurve.FLAT
 
     /**
-     * The delay and reverb settings in force. Read exactly like [internalEqualizerCurve]: every
-     * player's [EchoAudioProcessor] and [ConvolutionReverbAudioProcessor] sample it on every
+     * The effects in force. Read exactly like [internalEqualizerCurve]: every player's
+     * [EchoAudioProcessor], [ConvolutionReverbAudioProcessor] and [StereoEffectsAudioProcessor]s sample it on every
      * buffer, so one write covers both players of a crossfade and every precached one without any
      * of them having to be found first.
      */
@@ -405,10 +407,18 @@ internal class CrossfadeExoPlayerAdapter(
      * next track, a crossfade partner or a precached handle cannot slip back to the old output.
      * Declared ahead of the first player built below, which reads it.
      */
-    private val outputRouter = AudioOutputRouter(context) { device -> applyPreferredAudioDevice(device) }
+    private val outputRouter =
+        AudioOutputRouter(
+            context = context,
+            isPlaying = { internalState == InternalState.PLAYING },
+            onPreferredChanged = { device -> applyPreferredAudioDevice(device) },
+        )
 
     override val audioOutputs: StateFlow<List<AudioOutput>>
         get() = outputRouter.outputs
+
+    override val activeOutput: StateFlow<AudioOutput?>
+        get() = outputRouter.activeOutput
 
     override fun selectAudioOutput(id: String?) = outputRouter.select(id)
 
@@ -678,6 +688,9 @@ internal class CrossfadeExoPlayerAdapter(
         val echo = EchoAudioProcessor { internalAudioEffects }
         val reverb = ConvolutionReverbAudioProcessor { internalAudioEffects }
         val eightD = EightDAudioProcessor(eightDOrbit)
+        val colour = StereoEffectsAudioProcessor(EffectStage.COLOUR) { internalAudioEffects }
+        val headphone = StereoEffectsAudioProcessor(EffectStage.HEADPHONE) { internalAudioEffects }
+        val outputMix = StereoEffectsAudioProcessor(EffectStage.OUTPUT) { internalAudioEffects }
 
         val perPlayerRenderers =
             object : DefaultRenderersFactory(context) {
@@ -690,19 +703,22 @@ internal class CrossfadeExoPlayerAdapter(
                         .Builder(context)
                         .setEnableFloatOutput(enableFloatOutput)
                         .setEnableAudioOutputPlaybackParameters(enableAudioTrackPlaybackParams)
+                        .setAudioOutputProvider(TrackFollowingOutputProvider(context, outputRouter::follow))
                         .setAudioProcessorChain(
                             object : DefaultAudioSink.DefaultAudioProcessorChain(
                                 // Equalizer first, matching the desktop graph, where the ten
                                 // `equalizer` entries sit ahead of everything else in mpv's `af`
                                 // list — it decides which stage a boost can clip in, and the
                                 // preamp that makes room for the boost belongs with it. Then the
-                                // two effects, and only then the crossfade filter: an echo tail
+                                // effects — chorus and distortion shape the sound the echo and
+                                // the reverb repeat; crossfeed and night mode work on all of it —
+                                // and only then the crossfade filter: an echo tail
                                 // and a reverb tail belong to the track that caused them, so the
                                 // crossfade has to be able to sweep them out along with it rather
                                 // than the other way round. The sleep fade is the master
-                                // attenuation; only the 8D pan, a gain matrix it commutes with,
-                                // comes after it (see below).
-                                arrayOf(equalizer, echo, reverb, crossfadeFilter, sleepFade),
+                                // attenuation; only 8D and mono/balance, gain matrices it
+                                // commutes with, come after it (see below).
+                                arrayOf(equalizer, colour, echo, reverb, headphone, crossfadeFilter, sleepFade),
                                 SilenceSkippingAudioProcessor(
                                     2_000_000,
                                     (20_000 / 2_000_000).toFloat(),
@@ -715,11 +731,13 @@ internal class CrossfadeExoPlayerAdapter(
                                 // Keep the existing chain/timing methods, but rotate the final
                                 // PCM after Sonic. One turn then lasts the selected wall-clock
                                 // duration even when playback speed or DJ tempo changes.
+                                // Mono and balance come last of all: what each ear gets, 8D
+                                // included.
                                 // DefaultAudioSink builds its pipeline from getAudioProcessors()
                                 // (media3 1.11.1 DefaultAudioSink.java:759).
-                                private val processorsWithEightD = super.getAudioProcessors() + eightD
+                                private val processorsAfterSonic = super.getAudioProcessors() + eightD + outputMix
 
-                                override fun getAudioProcessors(): Array<AudioProcessor> = processorsWithEightD
+                                override fun getAudioProcessors(): Array<AudioProcessor> = processorsAfterSonic
                             },
                         ).build().let { waveformReader.playbackSink(it, mediaId) }
             }
@@ -1624,7 +1642,7 @@ internal class CrossfadeExoPlayerAdapter(
     }
 
     /**
-     * Hand the delay and the reverb a new setting.
+     * Hand the effects a new setting.
      *
      * Nothing is pushed anywhere, for the reason [setEqualizer] pushes nothing: the value is
      * sampled per buffer. A fresh [AudioEffects] is allocated on every call precisely so each
@@ -1723,6 +1741,7 @@ internal class CrossfadeExoPlayerAdapter(
         val oldState = internalState
         internalState = newState
         eightDOrbit.setPlaying(newState == InternalState.PLAYING)
+        if ((oldState == InternalState.PLAYING) != (newState == InternalState.PLAYING)) outputRouter.onPlayingChanged()
 
         Logger.d(TAG, "State: $oldState -> $newState (playWhenReady=$internalPlayWhenReady)")
 

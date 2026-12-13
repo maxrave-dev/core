@@ -18,6 +18,7 @@ val mediaHandlerModule =
                 analyticsRepository = get(),
                 discordRepository = get(),
                 playbackPositionRepository = get(),
+                equalizerRepository = get(),
                 coroutineScope = get<CoroutineScope>(named(Config.SERVICE_SCOPE)),
             )
         }

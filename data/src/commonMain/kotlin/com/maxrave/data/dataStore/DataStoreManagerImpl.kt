@@ -15,9 +15,13 @@ import com.maxrave.domain.data.model.lyrics.LyricsSource
 import com.maxrave.domain.data.model.lyrics.LyricsSourceOrder
 import com.maxrave.domain.data.model.lyrics.LyricsSourceSetting
 import com.maxrave.domain.data.model.network.ProxyConfiguration
-import com.maxrave.domain.data.player.ReverbPreset
+import com.maxrave.domain.data.player.CrossfeedLevel
 import com.maxrave.domain.data.player.EightDDirection
 import com.maxrave.domain.data.player.EightDEffect
+import com.maxrave.domain.data.player.EqualizerSettings
+import com.maxrave.domain.data.player.ModulationType
+import com.maxrave.domain.data.player.NightLevel
+import com.maxrave.domain.data.player.ReverbPreset
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.manager.DataStoreManager.Values.AI_PROVIDER_GEMINI
 import com.maxrave.domain.manager.DataStoreManager.Values.FALSE
@@ -684,31 +688,22 @@ internal class DataStoreManagerImpl(
         }
     }
 
-    override val equalizerBands: Flow<String> =
-        settingsDataStore.data.map { preferences ->
-            preferences[EQUALIZER_BANDS] ?: ""
-        }
+    override val equalizerCurve: Flow<EqualizerSettings> =
+        settingsDataStore.data
+            .map { preferences ->
+                EqualizerSettings(
+                    bandsDb = EqualizerSettings.parseBands(preferences[EQUALIZER_BANDS].orEmpty()),
+                    preampDb = preferences[EQUALIZER_PREAMP]?.toFloatOrNull() ?: 0f,
+                    autoEqProfile = preferences[EQUALIZER_AUTOEQ_PROFILE].orEmpty(),
+                )
+            }.distinctUntilChanged()
 
-    override suspend fun setEqualizerBands(bandsDb: List<Float>) {
+    override suspend fun setEqualizerCurve(curve: EqualizerSettings) {
         withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
-                // Blank when flat, so "no equalizer" and "an equalizer set to zero" are the same
-                // stored state and neither installs a filter chain.
-                settings[EQUALIZER_BANDS] =
-                    if (bandsDb.all { it == 0f }) "" else bandsDb.joinToString(",")
-            }
-        }
-    }
-
-    override val equalizerPreamp: Flow<Float> =
-        settingsDataStore.data.map { preferences ->
-            preferences[EQUALIZER_PREAMP]?.toFloatOrNull() ?: 0f
-        }
-
-    override suspend fun setEqualizerPreamp(preampDb: Float) {
-        withContext(Dispatchers.IO) {
-            settingsDataStore.edit { settings ->
-                settings[EQUALIZER_PREAMP] = preampDb.toString()
+                settings[EQUALIZER_BANDS] = EqualizerSettings.formatBands(curve.bandsDb)
+                settings[EQUALIZER_PREAMP] = curve.preampDb.toString()
+                settings[EQUALIZER_AUTOEQ_PROFILE] = curve.autoEqProfile
             }
         }
     }
@@ -731,17 +726,9 @@ internal class DataStoreManagerImpl(
             preferences[EQUALIZER_AUTOEQ_PROFILE] ?: ""
         }
 
-    override suspend fun setEqualizerAutoEqProfile(
-        label: String,
-        bandsDb: List<Float>,
-    ) {
-        withContext(Dispatchers.IO) {
-            settingsDataStore.edit { settings ->
-                settings[EQUALIZER_AUTOEQ_PROFILE] =
-                    if (label.isBlank()) "" else label + "\n" + bandsDb.joinToString(",")
-            }
-        }
-    }
+    override val equalizerPerOutput: Flow<Boolean> = switch(EQUALIZER_PER_OUTPUT)
+
+    override suspend fun setEqualizerPerOutput(enabled: Boolean) = store(EQUALIZER_PER_OUTPUT, if (enabled) TRUE else FALSE)
 
     override val delayEnabled: Flow<String> =
         settingsDataStore.data.map { preferences ->
@@ -860,6 +847,82 @@ internal class DataStoreManagerImpl(
 
     override suspend fun setEightDPeriodSeconds(seconds: Float) {
         settingsDataStore.edit { it[EIGHT_D_PERIOD_SECONDS] = EightDEffect.normalizePeriod(seconds).toString() }
+    }
+
+    override val modulationEnabled: Flow<Boolean> = switch(MODULATION_ENABLED)
+
+    override suspend fun setModulationEnabled(enabled: Boolean) = store(MODULATION_ENABLED, if (enabled) TRUE else FALSE)
+
+    override val modulationType: Flow<ModulationType> =
+        settingsDataStore.data.map { ModulationType.fromStored(it[MODULATION_TYPE].orEmpty()) }.distinctUntilChanged()
+
+    override suspend fun setModulationType(type: ModulationType) = store(MODULATION_TYPE, type.name)
+
+    override val modulationSpeedHz: Flow<Float> = number(MODULATION_SPEED_HZ, 0.8f)
+
+    override suspend fun setModulationSpeedHz(speedHz: Float) = store(MODULATION_SPEED_HZ, speedHz.toString())
+
+    override val modulationDepth: Flow<Float> = number(MODULATION_DEPTH, 0.4f)
+
+    override suspend fun setModulationDepth(depth: Float) = store(MODULATION_DEPTH, depth.toString())
+
+    override val modulationMix: Flow<Float> = number(MODULATION_MIX, 0.5f)
+
+    override suspend fun setModulationMix(mix: Float) = store(MODULATION_MIX, mix.toString())
+
+    override val distortionEnabled: Flow<Boolean> = switch(DISTORTION_ENABLED)
+
+    override suspend fun setDistortionEnabled(enabled: Boolean) = store(DISTORTION_ENABLED, if (enabled) TRUE else FALSE)
+
+    override val distortionAmount: Flow<Float> = number(DISTORTION_AMOUNT, 0.3f)
+
+    override suspend fun setDistortionAmount(amount: Float) = store(DISTORTION_AMOUNT, amount.toString())
+
+    override val crossfeedEnabled: Flow<Boolean> = switch(CROSSFEED_ENABLED)
+
+    override suspend fun setCrossfeedEnabled(enabled: Boolean) = store(CROSSFEED_ENABLED, if (enabled) TRUE else FALSE)
+
+    override val crossfeedLevel: Flow<CrossfeedLevel> =
+        settingsDataStore.data.map { CrossfeedLevel.fromStored(it[CROSSFEED_LEVEL].orEmpty()) }.distinctUntilChanged()
+
+    override suspend fun setCrossfeedLevel(level: CrossfeedLevel) = store(CROSSFEED_LEVEL, level.name)
+
+    override val nightModeEnabled: Flow<Boolean> = switch(NIGHT_MODE_ENABLED)
+
+    override suspend fun setNightModeEnabled(enabled: Boolean) = store(NIGHT_MODE_ENABLED, if (enabled) TRUE else FALSE)
+
+    override val nightModeLevel: Flow<NightLevel> =
+        settingsDataStore.data.map { NightLevel.fromStored(it[NIGHT_MODE_LEVEL].orEmpty()) }.distinctUntilChanged()
+
+    override suspend fun setNightModeLevel(level: NightLevel) = store(NIGHT_MODE_LEVEL, level.name)
+
+    override val outputMixEnabled: Flow<Boolean> = switch(OUTPUT_MIX_ENABLED)
+
+    override suspend fun setOutputMixEnabled(enabled: Boolean) = store(OUTPUT_MIX_ENABLED, if (enabled) TRUE else FALSE)
+
+    // On until changed: the switch above says "mono and balance", so the first flick has to do something.
+    override val outputMono: Flow<Boolean> =
+        settingsDataStore.data.map { it[OUTPUT_MONO] != FALSE }.distinctUntilChanged()
+
+    override suspend fun setOutputMono(mono: Boolean) = store(OUTPUT_MONO, if (mono) TRUE else FALSE)
+
+    override val outputBalance: Flow<Float> = number(OUTPUT_BALANCE, 0f)
+
+    override suspend fun setOutputBalance(balance: Float) = store(OUTPUT_BALANCE, balance.toString())
+
+    private fun switch(key: Preferences.Key<String>): Flow<Boolean> =
+        settingsDataStore.data.map { it[key] == TRUE }.distinctUntilChanged()
+
+    private fun number(
+        key: Preferences.Key<String>,
+        default: Float,
+    ): Flow<Float> = settingsDataStore.data.map { it[key]?.toFloatOrNull() ?: default }.distinctUntilChanged()
+
+    private suspend fun store(
+        key: Preferences.Key<String>,
+        value: String,
+    ) {
+        withContext(Dispatchers.IO) { settingsDataStore.edit { it[key] = value } }
     }
 
     override val syncFollowToYouTube: Flow<String> =
@@ -2050,6 +2113,7 @@ internal class DataStoreManagerImpl(
         val EQUALIZER_ENABLED = stringPreferencesKey("equalizer_enabled")
         val EQUALIZER_TYPE = stringPreferencesKey("equalizer_type")
         val EQUALIZER_PREAMP = stringPreferencesKey("equalizer_preamp")
+        val EQUALIZER_PER_OUTPUT = stringPreferencesKey("equalizer_per_output")
         val DELAY_ENABLED = stringPreferencesKey("delay_enabled")
         val DELAY_TIME_MS = stringPreferencesKey("delay_time_ms")
         val DELAY_FEEDBACK = stringPreferencesKey("delay_feedback")
@@ -2060,6 +2124,20 @@ internal class DataStoreManagerImpl(
         val EIGHT_D_PERIOD_SECONDS = stringPreferencesKey("eight_d_period_seconds")
         val REVERB_PRESET = stringPreferencesKey("reverb_preset")
         val REVERB_MIX = stringPreferencesKey("reverb_mix")
+        val MODULATION_ENABLED = stringPreferencesKey("modulation_enabled")
+        val MODULATION_TYPE = stringPreferencesKey("modulation_type")
+        val MODULATION_SPEED_HZ = stringPreferencesKey("modulation_speed_hz")
+        val MODULATION_DEPTH = stringPreferencesKey("modulation_depth")
+        val MODULATION_MIX = stringPreferencesKey("modulation_mix")
+        val DISTORTION_ENABLED = stringPreferencesKey("distortion_enabled")
+        val DISTORTION_AMOUNT = stringPreferencesKey("distortion_amount")
+        val CROSSFEED_ENABLED = stringPreferencesKey("crossfeed_enabled")
+        val CROSSFEED_LEVEL = stringPreferencesKey("crossfeed_level")
+        val NIGHT_MODE_ENABLED = stringPreferencesKey("night_mode_enabled")
+        val NIGHT_MODE_LEVEL = stringPreferencesKey("night_mode_level")
+        val OUTPUT_MIX_ENABLED = stringPreferencesKey("output_mix_enabled")
+        val OUTPUT_MONO = stringPreferencesKey("output_mono")
+        val OUTPUT_BALANCE = stringPreferencesKey("output_balance")
         val SPOTIFY_CANVAS = stringPreferencesKey("spotify_canvas")
         val AM_ANIMATED_ARTWORK = stringPreferencesKey("am_animated_artwork")
         val SPOTIFY_CLIENT_TOKEN = stringPreferencesKey("spotify_client_token")

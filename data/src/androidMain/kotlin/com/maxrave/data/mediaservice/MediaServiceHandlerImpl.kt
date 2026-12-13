@@ -37,7 +37,6 @@ import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.mediaService.SponsorSkipSegments
 import com.maxrave.domain.data.model.searchResult.songs.Artist
 import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint
-import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.DelayEffect
 import com.maxrave.domain.data.player.EightDDirection
 import com.maxrave.domain.data.player.EightDEffect
@@ -73,6 +72,7 @@ import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
 import com.maxrave.domain.repository.AnalyticsRepository
 import com.maxrave.domain.repository.DiscordRepository
+import com.maxrave.domain.repository.EqualizerRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
 import com.maxrave.domain.repository.PlaybackPositionRepository
 import com.maxrave.domain.repository.SongRepository
@@ -133,6 +133,7 @@ internal class MediaServiceHandlerImpl(
     private val analyticsRepository: AnalyticsRepository,
     private val discordRepository: DiscordRepository,
     playbackPositionRepository: PlaybackPositionRepository,
+    private val equalizerRepository: EqualizerRepository,
     private val coroutineScope: CoroutineScope,
 ) : MediaPlayerHandler,
     MediaPlayerListener {
@@ -356,20 +357,13 @@ internal class MediaServiceHandlerImpl(
             combine(
                 dataStoreManager.equalizerType,
                 dataStoreManager.equalizerEnabled,
-                dataStoreManager.equalizerBands,
-                dataStoreManager.equalizerPreamp,
-            ) { type, enabled, bands, preamp -> Triple(enabled == TRUE && type != DataStoreManager.EQUALIZER_TYPE_SYSTEM, bands, preamp) }
-                .distinctUntilChanged()
-                .collect { (enabled, bands, preamp) ->
-                    // Switched off sends a flat curve rather than skipping the call: the filter
-                    // has to actually come out of the audio chain, and the stored bands are left
-                    // alone so switching back on returns to the user's own shape.
-                    player.setEqualizer(
-                        bandsDb =
-                            if (enabled) bands.split(",").mapNotNull { it.trim().toFloatOrNull() } else emptyList(),
-                        preampDb = if (enabled) preamp else 0f,
-                    )
-                }
+                equalizerRepository.settings,
+            ) { type, enabled, equalizer ->
+                // Switched off sends a flat curve rather than skipping the call: the filter
+                // has to actually come out of the audio chain, and the stored bands are left
+                // alone so switching back on returns to the user's own shape.
+                if (enabled == TRUE && type != DataStoreManager.EQUALIZER_TYPE_SYSTEM) equalizer.bandsDb to equalizer.preampDb else emptyList<Float>() to 0f
+            }.distinctUntilChanged().collect { (bands, preamp) -> player.setEqualizer(bandsDb = bands, preampDb = preamp) }
         }
         // Switching while music plays must hand over at once, or both equalizers run together: the
         // adapter only asks to open or close when the player's own state changes, not the setting.
@@ -422,7 +416,7 @@ internal class MediaServiceHandlerImpl(
                         null
                     }
                 }
-            combine(delayEffects, reverbEffects) { echo, room -> AudioEffects(delay = echo, reverb = room) }
+            combine(delayEffects, reverbEffects, dataStoreManager.toneEffects()) { echo, room, tone -> tone.copy(delay = echo, reverb = room) }
                 .distinctUntilChanged()
                 .collect { effects -> player.setAudioEffects(effects) }
         }

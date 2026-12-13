@@ -12,6 +12,7 @@ import com.maxrave.data.repository.BlockedContentRepositoryImpl
 import com.maxrave.data.lyrics.LyricsRomanizerRepositoryImpl
 import com.maxrave.data.repository.CommonRepositoryImpl
 import com.maxrave.data.repository.DiscordRepositoryImpl
+import com.maxrave.data.repository.EqualizerRepositoryImpl
 import com.maxrave.data.repository.HomeRepositoryImpl
 import com.maxrave.data.repository.ImportRepositoryImpl
 import com.maxrave.data.repository.LocalPlaylistRepositoryImpl
@@ -36,6 +37,7 @@ import com.maxrave.domain.repository.BlockedContentRepository
 import com.maxrave.domain.repository.LyricsRomanizerRepository
 import com.maxrave.domain.repository.CommonRepository
 import com.maxrave.domain.repository.DiscordRepository
+import com.maxrave.domain.repository.EqualizerRepository
 import com.maxrave.domain.repository.HomeRepository
 import com.maxrave.domain.repository.ImportRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
@@ -152,6 +154,10 @@ val repositoryModule =
 
         single<PlaybackPositionRepository> {
             PlaybackPositionRepositoryImpl(get())
+        }
+
+        single<EqualizerRepository> {
+            EqualizerRepositoryImpl(get(), get(), get())
         }
 
         single<RecognitionHistoryRepository> {

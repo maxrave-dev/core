@@ -45,7 +45,7 @@ class EchoKernel {
     private var sampleRate = 0
     private var channelCount = 0
 
-    /** The effects the taps below were derived from; compared by identity, never by value. */
+    /** The effects the taps below were derived from. */
     private var appliedEffects: AudioEffects? = null
 
     /**
@@ -156,11 +156,15 @@ class EchoKernel {
         isBypassed = true
     }
 
-    /** Re-derive the taps if — and only if — the supplied effects are a different object. */
+    /**
+     * Re-derive the taps when the delay has changed. The object is compared first, as everywhere; the
+     * delay inside it second, or every step of another effect's slider would rebuild the tap arrays here.
+     */
     fun sync(effects: AudioEffects) {
-        if (effects === appliedEffects) return
+        val previous = appliedEffects
+        if (effects === previous) return
         appliedEffects = effects
-        rebuild(effects.delay)
+        if (previous == null || previous.delay != effects.delay) rebuild(effects.delay)
     }
 
     private fun rebuild(delay: DelayEffect?) {

@@ -5,6 +5,8 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.AudioRouting
+import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -14,6 +16,7 @@ import com.maxrave.domain.data.player.AudioOutputKind
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.lang.ref.WeakReference
 
 /**
  * The outputs music can leave this phone by, and the one the user picked for this app.
@@ -24,14 +27,27 @@ import kotlinx.coroutines.flow.asStateFlow
  *
  * [onPreferredChanged] hands the chosen device (null = back to the system's choice) to the owner,
  * which applies it to every player it runs. Callbacks arrive on the main thread.
+ *
+ * [activeOutput] is where the sound really leaves by, confirmed by the AudioTrack playing it: a pick is
+ * marked active before the player has moved, and a move between two devices that both stay connected
+ * changes nothing in the list. [isPlaying] is the player's own state, whose pause reaches the track later.
  */
 internal class AudioOutputRouter(
     private val context: Context,
+    private val isPlaying: () -> Boolean,
     private val onPreferredChanged: (AudioDeviceInfo?) -> Unit,
 ) {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val _outputs = MutableStateFlow<List<AudioOutput>>(emptyList())
     val outputs: StateFlow<List<AudioOutput>> = _outputs.asStateFlow()
+
+    private val _activeOutput = MutableStateFlow<AudioOutput?>(null)
+    val activeOutput: StateFlow<AudioOutput?> = _activeOutput.asStateFlow()
+
+    /** The players' AudioTracks, newest last. Main thread only. */
+    private val tracks = mutableListOf<WeakReference<AudioTrack>>()
+    private val routingListener = AudioRouting.OnRoutingChangedListener { publishActiveOutput() }
 
     /** The device the user picked, or null while the system decides. Read when a player is built. */
     @Volatile
@@ -47,7 +63,7 @@ internal class AudioOutputRouter(
 
     init {
         // The callback fires once straight away with every current device, which fills the list.
-        audioManager?.registerAudioDeviceCallback(deviceCallback, Handler(Looper.getMainLooper()))
+        audioManager?.registerAudioDeviceCallback(deviceCallback, mainHandler)
     }
 
     /** Route to the output with [id], or back to the system when null or no longer present. */
@@ -63,6 +79,49 @@ internal class AudioOutputRouter(
 
     fun release() {
         audioManager?.unregisterAudioDeviceCallback(deviceCallback)
+        mainHandler.removeCallbacksAndMessages(null)
+    }
+
+    /** Hears from [track] when its route changes. Called on a player's playback thread, as it builds the track. */
+    fun follow(track: AudioTrack) {
+        mainHandler.post {
+            tracks.removeAll { it.get() == null }
+            tracks += WeakReference(track)
+            // The track may be gone by now, which some versions answer with an exception.
+            runCatching { track.addOnRoutingChangedListener(routingListener, mainHandler) }
+        }
+    }
+
+    /** The player started or stopped. Asks again once a started track has surely become active. */
+    fun onPlayingChanged() {
+        publishActiveOutput()
+        if (isPlaying()) mainHandler.postDelayed(::publishActiveOutput, TRACK_ACTIVE_MS)
+    }
+
+    /** Nothing about the route is remembered: whatever the reason to ask, the answer is worked out afresh. */
+    private fun publishActiveOutput() {
+        _activeOutput.value = confirmedDevice(usableDevices())?.let { outputOf(it, isActive = true) }
+    }
+
+    /**
+     * Only a PLAYING track is asked: the system refreshes a track's route while it is active and gives the
+     * old one otherwise (AudioTrack.cpp `updateRoutedDeviceIds_l`), which a precached or paused track would
+     * hand back. Two playing at once, in a crossfade, share attributes and preferred device, so they agree.
+     */
+    private fun confirmedDevice(devices: List<AudioDeviceInfo>): AudioDeviceInfo? {
+        val playing = if (isPlaying()) tracks.mapNotNull { it.get() }.lastOrNull { it.playState == AudioTrack.PLAYSTATE_PLAYING } else null
+        playing?.routedDevice?.let { return it }
+        // Paused: the pick this app routes to, or else the system's own answer. Never the guess
+        // [systemDeviceId] falls back to, which is good enough for the output sheet only.
+        preferredDevice?.let { picked -> devices.firstOrNull { it.id == picked.id } }?.let { return it }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return audioManager?.getAudioDevicesForAttributes(MEDIA_ATTRIBUTES).orEmpty().firstOrNull { kindOf(it.type) != null }
+        }
+        // Below Android 13 nothing says where media goes while nothing plays. With one outside output, or
+        // only the speaker, there is nothing to guess.
+        if (devices.count { kindOf(it.type) != AudioOutputKind.DEVICE_SPEAKER } > 1) return null
+        val systemId = systemDeviceId(devices)
+        return devices.firstOrNull { it.id == systemId }
     }
 
     fun refresh() {
@@ -77,14 +136,30 @@ internal class AudioOutputRouter(
         val activeId = activeDeviceId(devices)
         _outputs.value =
             devices
-                .map { device ->
-                    AudioOutput(
-                        id = device.id.toString(),
-                        name = nameOf(device),
-                        kind = kindOf(device.type) ?: AudioOutputKind.OTHER,
-                        isActive = device.id == activeId,
-                    )
-                }.sortedBy { if (it.kind == AudioOutputKind.DEVICE_SPEAKER) 0 else 1 }
+                .map { device -> outputOf(device, isActive = device.id == activeId) }
+                .sortedBy { if (it.kind == AudioOutputKind.DEVICE_SPEAKER) 0 else 1 }
+        publishActiveOutput()
+    }
+
+    private fun outputOf(
+        device: AudioDeviceInfo,
+        isActive: Boolean,
+    ): AudioOutput {
+        val kind = kindOf(device.type) ?: AudioOutputKind.OTHER
+        val name = nameOf(device)
+        return AudioOutput(
+            id = device.id.toString(),
+            name = name,
+            kind = kind,
+            isActive = isActive,
+            // The id above is a counter that moves on with every reconnect.
+            key =
+                when (kind) {
+                    AudioOutputKind.DEVICE_SPEAKER -> "speaker"
+                    AudioOutputKind.WIRED -> "wired"
+                    else -> listOf(kind.name.lowercase(), name).filter { it.isNotEmpty() }.joinToString(":")
+                },
+        )
     }
 
     // Outputs music can be sent to, one entry per physical device: a Bluetooth headset is listed
@@ -138,6 +213,8 @@ internal class AudioOutputRouter(
         }
 
     private companion object {
+        const val TRACK_ACTIVE_MS = 500L
+
         val MEDIA_ATTRIBUTES: AudioAttributes =
             AudioAttributes
                 .Builder()

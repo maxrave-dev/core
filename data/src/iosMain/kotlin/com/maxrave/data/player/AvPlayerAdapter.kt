@@ -98,6 +98,7 @@ class AvPlayerAdapter internal constructor(
     private val notifications = NSNotificationCenter.defaultCenter
     private val observers = mutableListOf<NSObjectProtocol>()
     private val outputs = MutableStateFlow<List<AudioOutput>>(emptyList())
+    private val activeOutputFlow = MutableStateFlow<AudioOutput?>(null)
     private val eightDAvailableFlow = MutableStateFlow(true)
 
     // Crossfade
@@ -1199,6 +1200,9 @@ class AvPlayerAdapter internal constructor(
      */
     override val audioOutputs: StateFlow<List<AudioOutput>> get() = outputs
 
+    /** The route is the system's own answer here, so its first port is never a guess. */
+    override val activeOutput: StateFlow<AudioOutput?> get() = activeOutputFlow
+
     override fun refreshAudioOutputs() = mutate { publishOutputs() }
 
     private fun publishOutputs() {
@@ -1221,8 +1225,15 @@ class AvPlayerAdapter internal constructor(
                         name = if (kind == AudioOutputKind.DEVICE_SPEAKER) UIDevice.currentDevice.name else port.portName,
                         kind = kind,
                         isActive = true,
+                        key =
+                            when (kind) {
+                                AudioOutputKind.DEVICE_SPEAKER -> "speaker"
+                                AudioOutputKind.WIRED -> "wired"
+                                else -> "${kind.name.lowercase()}:${port.portName}"
+                            },
                     )
                 }
+        activeOutputFlow.value = outputs.value.firstOrNull()
     }
 
     override var crossfadeSuppressed = false

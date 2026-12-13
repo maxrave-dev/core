@@ -1,0 +1,168 @@
+package com.simpmusic.media_jvm.mpv
+
+import com.maxrave.logger.Logger
+import com.sun.jna.Function
+import com.sun.jna.Memory
+import com.sun.jna.Native
+import com.sun.jna.NativeLibrary
+import com.sun.jna.Platform
+import com.sun.jna.Pointer
+import com.sun.jna.ptr.IntByReference
+import com.sun.jna.ptr.PointerByReference
+import java.util.concurrent.TimeUnit
+
+/**
+ * The output device the computer is set to, by the id the system gives it. mpv itself only says `auto`.
+ *
+ * The ids are the ones mpv lists its devices under, without the driver in front: CoreAudio's device UID,
+ * the WASAPI endpoint, the PulseAudio or PipeWire sink. Asked for, never listened to: a CoreAudio
+ * property listener left behind by mpv already crashed this app once.
+ */
+internal object SystemDefaultOutput {
+    private const val TAG = "SystemDefaultOutput"
+    private const val PACTL_TIMEOUT_MS = 1_000L
+
+    @Volatile
+    private var failureLogged = false
+
+    /** @return null when the system cannot say. Blocks for a moment, on Linux for up to a second. */
+    fun read(): String? =
+        runCatching {
+            when {
+                Platform.isMac() -> readMac()
+                Platform.isWindows() -> readWindows()
+                else -> readPulse()
+            }
+        }.onFailure {
+            // Asked every few seconds: once is enough to say that this system has no answer.
+            if (!failureLogged) Logger.w(TAG, "Could not read the default output: $it")
+            failureLogged = true
+        }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+
+    // ---- macOS: CoreAudio's C API ----
+
+    private val coreAudio by lazy { NativeLibrary.getInstance("CoreAudio") }
+    private val coreFoundation by lazy { NativeLibrary.getInstance("CoreFoundation") }
+
+    private fun readMac(): String? {
+        val device = IntByReference()
+        if (!audioProperty(SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE, Int.SIZE_BYTES, device.pointer)) return null
+        val uid = PointerByReference()
+        if (!audioProperty(device.value, DEVICE_UID, Native.POINTER_SIZE, uid.pointer)) return null
+        val string = uid.value ?: return null
+        try {
+            val buffer = Memory(UID_BYTES)
+            val copied = coreFoundation.getFunction("CFStringGetCString").invokeInt(arrayOf(string, buffer, UID_BYTES, CF_UTF8))
+            // A Boolean comes back in the low byte only.
+            return if (copied and 0xFF != 0) buffer.getString(0, "UTF-8") else null
+        } finally {
+            coreFoundation.getFunction("CFRelease").invokeVoid(arrayOf(string))
+        }
+    }
+
+    private fun audioProperty(
+        objectId: Int,
+        selector: Int,
+        size: Int,
+        into: Pointer,
+    ): Boolean {
+        val address = Memory(3L * Int.SIZE_BYTES)
+        address.setInt(0, selector)
+        address.setInt(4, SCOPE_GLOBAL)
+        address.setInt(8, 0)
+        val status =
+            coreAudio
+                .getFunction("AudioObjectGetPropertyData")
+                .invokeInt(arrayOf(objectId, address, 0, Pointer.NULL, IntByReference(size), into))
+        return status == 0
+    }
+
+    private const val SYSTEM_OBJECT = 1
+    private const val DEFAULT_OUTPUT_DEVICE = 0x644F7574 // 'dOut'
+    private const val DEVICE_UID = 0x75696420 // 'uid '
+    private const val SCOPE_GLOBAL = 0x676C6F62 // 'glob'
+    private const val CF_UTF8 = 0x08000100
+    private const val UID_BYTES = 1_024L
+
+    // ---- Windows: the MMDevice COM API, the one mpv's wasapi driver asks ----
+
+    private fun readWindows(): String? {
+        val ole32 = NativeLibrary.getInstance("ole32")
+        val init = ole32.getFunction("CoInitializeEx").invokeInt(arrayOf(Pointer.NULL, 0))
+        try {
+            val enumerator = PointerByReference()
+            val created =
+                ole32
+                    .getFunction("CoCreateInstance")
+                    .invokeInt(arrayOf(guid(DEVICE_ENUMERATOR_CLASS), Pointer.NULL, CLSCTX_ALL, guid(DEVICE_ENUMERATOR), enumerator))
+            if (created < 0) return null
+            try {
+                val device = PointerByReference()
+                if (comCall(enumerator.value, GET_DEFAULT_AUDIO_ENDPOINT, E_RENDER, E_MULTIMEDIA, device) < 0) return null
+                try {
+                    val id = PointerByReference()
+                    if (comCall(device.value, GET_ID, id) < 0) return null
+                    val string = id.value ?: return null
+                    try {
+                        return string.getWideString(0).removePrefix(ENDPOINT_PREFIX)
+                    } finally {
+                        ole32.getFunction("CoTaskMemFree").invokeVoid(arrayOf(string))
+                    }
+                } finally {
+                    comCall(device.value, RELEASE)
+                }
+            } finally {
+                comCall(enumerator.value, RELEASE)
+            }
+        } finally {
+            // Negative: this thread already runs COM in the other mode, and whoever set that up owns it.
+            if (init >= 0) ole32.getFunction("CoUninitialize").invokeVoid(emptyArray<Any>())
+        }
+    }
+
+    /** Calls method number [index] of a COM object: its first field points at the table of methods. */
+    private fun comCall(
+        target: Pointer,
+        index: Int,
+        vararg args: Any?,
+    ): Int {
+        val method = target.getPointer(0).getPointer(index * Native.POINTER_SIZE.toLong())
+        return Function.getFunction(method, Function.ALT_CONVENTION).invokeInt(arrayOf(target, *args))
+    }
+
+    /** "BCDE0395-E52F-…" as the 16 bytes of a GUID: the first three groups are little-endian numbers. */
+    private fun guid(text: String): Memory {
+        val hex = text.replace("-", "")
+        return Memory(16).apply {
+            setInt(0, hex.substring(0, 8).toLong(16).toInt())
+            setShort(4, hex.substring(8, 12).toInt(16).toShort())
+            setShort(6, hex.substring(12, 16).toInt(16).toShort())
+            repeat(8) { i -> setByte(8L + i, hex.substring(16 + i * 2, 18 + i * 2).toInt(16).toByte()) }
+        }
+    }
+
+    private const val DEVICE_ENUMERATOR_CLASS = "BCDE0395-E52F-467C-8E3D-C4579291692E"
+    private const val DEVICE_ENUMERATOR = "A95664D2-9614-4F35-A746-DE8DB63617E6"
+    private const val CLSCTX_ALL = 23
+    private const val E_RENDER = 0
+    private const val E_MULTIMEDIA = 1
+    private const val RELEASE = 2
+    private const val GET_DEFAULT_AUDIO_ENDPOINT = 4 // IMMDeviceEnumerator
+    private const val GET_ID = 5 // IMMDevice
+
+    /** mpv leaves this off the names it lists. */
+    private const val ENDPOINT_PREFIX = "{0.0.0.00000000}."
+
+    // ---- Linux: PulseAudio, or PipeWire answering for it ----
+
+    private fun readPulse(): String? {
+        val process = ProcessBuilder("pactl", "get-default-sink").redirectErrorStream(false).start()
+        return try {
+            if (!process.waitFor(PACTL_TIMEOUT_MS, TimeUnit.MILLISECONDS) || process.exitValue() != 0) return null
+            process.inputStream.bufferedReader().use { it.readLine()?.trim() }
+        } finally {
+            process.destroyForcibly()
+        }
+    }
+}

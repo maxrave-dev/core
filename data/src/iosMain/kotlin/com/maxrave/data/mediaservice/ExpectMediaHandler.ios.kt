@@ -2,6 +2,7 @@ package com.maxrave.data.mediaservice
 
 import com.maxrave.domain.repository.AnalyticsRepository
 import com.maxrave.domain.repository.DiscordRepository
+import com.maxrave.domain.repository.EqualizerRepository
 import com.maxrave.domain.repository.PlaybackPositionRepository
 
 actual fun createMediaServiceHandler(
@@ -12,6 +13,7 @@ actual fun createMediaServiceHandler(
     analyticsRepository: AnalyticsRepository,
     discordRepository: DiscordRepository,
     playbackPositionRepository: PlaybackPositionRepository,
+    equalizerRepository: EqualizerRepository,
     coroutineScope: kotlinx.coroutines.CoroutineScope,
 ): com.maxrave.domain.mediaservice.handler.MediaPlayerHandler =
     SharedMediaPlayerHandler(
@@ -22,5 +24,6 @@ actual fun createMediaServiceHandler(
         analyticsRepository = analyticsRepository,
         discordRepository = discordRepository,
         playbackPositionRepository = playbackPositionRepository,
+        equalizerRepository = equalizerRepository,
         coroutineScope = coroutineScope,
     )

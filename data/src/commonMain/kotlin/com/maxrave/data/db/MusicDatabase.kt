@@ -19,6 +19,8 @@ import com.maxrave.domain.data.entities.BlockedArtistEntity
 import com.maxrave.domain.data.entities.BlockedSongEntity
 import com.maxrave.domain.data.entities.DeletedLyricsEntity
 import com.maxrave.domain.data.entities.EpisodeEntity
+import com.maxrave.domain.data.entities.EqualizerOutputEntity
+import com.maxrave.domain.data.entities.EqualizerPresetEntity
 import com.maxrave.domain.data.entities.FollowedArtistSingleAndAlbum
 import com.maxrave.domain.data.entities.GoogleAccountEntity
 import com.maxrave.domain.data.entities.LocalPlaylistEntity
@@ -51,8 +53,9 @@ import com.maxrave.domain.data.entities.sync.SyncChangeEntity
         AutoEqEntryEntity::class, AutoEqIndexMetaEntity::class, AutoEqCurveEntity::class,
         ArtistMotionEntity::class, SyncChangeEntity::class, DeletedLyricsEntity::class,
         BlockedSongEntity::class, BlockedArtistEntity::class, PlaybackPositionEntity::class, RecognizedSongEntity::class,
+        EqualizerPresetEntity::class, EqualizerOutputEntity::class,
     ],
-    version = 31,
+    version = 32,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3), AutoMigration(
@@ -125,6 +128,10 @@ import com.maxrave.domain.data.entities.sync.SyncChangeEntity
         AutoMigration(30, 31),
         AutoMigration(29, 31),
         AutoMigration(28, 31),
+        // 32 adds equalizer_preset and equalizer_output. Two new tables and nothing else.
+        AutoMigration(31, 32),
+        AutoMigration(30, 32),
+        AutoMigration(29, 32),
     ],
 )
 @ConstructedBy(MusicDatabaseConstructor::class)

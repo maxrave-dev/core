@@ -15,6 +15,8 @@ import com.maxrave.domain.data.entities.BlockedArtistEntity
 import com.maxrave.domain.data.entities.BlockedSongEntity
 import com.maxrave.domain.data.entities.DeletedLyricsEntity
 import com.maxrave.domain.data.entities.EpisodeEntity
+import com.maxrave.domain.data.entities.EqualizerOutputEntity
+import com.maxrave.domain.data.entities.EqualizerPresetEntity
 import com.maxrave.domain.data.entities.FollowedArtistSingleAndAlbum
 import com.maxrave.domain.data.entities.GoogleAccountEntity
 import com.maxrave.domain.data.entities.LocalPlaylistEntity
@@ -588,6 +590,17 @@ internal class LocalDataSource(
     ) = databaseDao.deleteRecognizedSong(title, artist)
 
     suspend fun deleteRecognizedSongs() = databaseDao.deleteRecognizedSongs()
+
+    fun getEqualizerPresets() = databaseDao.getEqualizerPresets()
+
+    suspend fun saveEqualizerPreset(preset: EqualizerPresetEntity) = databaseDao.insertEqualizerPreset(preset)
+
+    suspend fun deleteEqualizerPreset(name: String) = databaseDao.deleteEqualizerPreset(name)
+
+    /** Null while [outputKey] has no curve of its own. */
+    fun getEqualizerOutput(outputKey: String) = databaseDao.getEqualizerOutput(outputKey)
+
+    suspend fun saveEqualizerOutput(output: EqualizerOutputEntity) = databaseDao.insertEqualizerOutput(output)
 
     suspend fun getPreparingSongs(
         limit: Int,

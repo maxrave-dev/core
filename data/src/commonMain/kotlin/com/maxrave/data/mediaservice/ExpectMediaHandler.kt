@@ -4,6 +4,7 @@ import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.maxrave.domain.repository.AnalyticsRepository
 import com.maxrave.domain.repository.DiscordRepository
+import com.maxrave.domain.repository.EqualizerRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
 import com.maxrave.domain.repository.PlaybackPositionRepository
 import com.maxrave.domain.repository.SongRepository
@@ -18,5 +19,6 @@ expect fun createMediaServiceHandler(
     analyticsRepository: AnalyticsRepository,
     discordRepository: DiscordRepository,
     playbackPositionRepository: PlaybackPositionRepository,
+    equalizerRepository: EqualizerRepository,
     coroutineScope: CoroutineScope,
 ): MediaPlayerHandler

@@ -9,9 +9,11 @@ import com.maxrave.data.player.dsp.EightDKernel
 import com.maxrave.data.player.dsp.PartitionedConvolver
 import com.maxrave.data.player.dsp.Sonic
 import com.maxrave.domain.data.player.AudioEffects
+import com.maxrave.domain.data.player.EffectStage
 import com.maxrave.domain.data.player.EightDOrbit
 import com.maxrave.domain.data.player.ReverbImpulseResponse
 import com.maxrave.domain.data.player.ReverbPreset
+import com.maxrave.domain.data.player.StereoEffectKernel
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.FloatVar
 import kotlinx.cinterop.StableRef
@@ -92,10 +94,11 @@ internal class IosAudioSettings {
 }
 
 /**
- * One track's audio chain, in Android's order: equalizer, delay, reverb, the crossfade's DJ filter,
- * pitch (video only: songs shift theirs in AVAudioUnitTimePitch), 8D, then the crossfade's volume and the
- * normalisation gain. It runs on the audio render thread, for an engine deck ([process] on [left] and
- * [right]) or in AVPlayer's audio tap ([processBufferList]), so nothing in it allocates once configured.
+ * One track's audio chain, in Android's order: equalizer, chorus/flanger and distortion, delay, reverb,
+ * crossfeed and night mode, the crossfade's DJ filter, pitch (video only: songs shift theirs in
+ * AVAudioUnitTimePitch), 8D, mono/balance, then the crossfade's volume and the normalisation gain. It
+ * runs on the audio render thread, for an engine deck ([process] on [left] and [right]) or in AVPlayer's
+ * audio tap ([processBufferList]), so nothing in it allocates once configured.
  */
 internal class TrackAudioProcessor(
     private val settings: IosAudioSettings,
@@ -139,6 +142,11 @@ internal class TrackAudioProcessor(
     private val wetRight = FloatFifo()
     private var scratchLeft = FloatArray(0)
     private var scratchRight = FloatArray(0)
+
+    // The other effects, at their three places in the chain.
+    private val colour = StereoEffectKernel(EffectStage.COLOUR)
+    private val headphone = StereoEffectKernel(EffectStage.HEADPHONE)
+    private val outputMix = StereoEffectKernel(EffectStage.OUTPUT)
 
     // Crossfade filter, one filter per channel so the stereo path allocates nothing per sample.
     private val djLeft = BiquadFilter()
@@ -195,6 +203,11 @@ internal class TrackAudioProcessor(
         scratchLeft = FloatArray(frames + PartitionedConvolver.PARTITION_SIZE)
         scratchRight = FloatArray(frames + PartitionedConvolver.PARTITION_SIZE)
         echo.configure(sampleRate, 2)
+        // Only the video tap can be one channel wide; a song is two from its decoder on.
+        val channels = if (channelCount == 1) 1 else 2
+        colour.configure(sampleRate, channels)
+        headphone.configure(sampleRate, channels)
+        outputMix.configure(sampleRate, channels)
         appliedEq = null
         appliedEffects = null
         reverbPreset = null
@@ -203,6 +216,9 @@ internal class TrackAudioProcessor(
         if (shiftsPitch) pitchShifter.configure(sampleRate, frames)
         // Building the reverb (an impulse response and its FFTs) here keeps that work off the render thread.
         syncEffects()
+        colour.sync(settings.effects)
+        headphone.sync(settings.effects)
+        outputMix.sync(settings.effects)
         flush()
         supported = sampleRate > 0
     }
@@ -219,6 +235,8 @@ internal class TrackAudioProcessor(
     fun flush() {
         eqState.fill(0.0)
         echo.flush()
+        colour.flush()
+        headphone.flush()
         convolvers.forEach { it.flush() }
         primeWet()
         djLeft.reset()
@@ -296,10 +314,17 @@ internal class TrackAudioProcessor(
         }
 
         applyEqualizer(frames)
+        applyStage(colour, frames)
+        // One channel has one sweep, the left one, as on Android. The reverb after it is stereo again, and
+        // both of its sides go into the one channel on the way out.
+        if (channelCount == 1 && !colour.isBypassed) left.copyInto(right, 0, 0, frames)
         applyDelayAndReverb(frames)
+        applyStage(headphone, frames)
         applyDjFilter(frames)
         if (shiftsPitch) pitchShifter.process(left, right, frames, settings.pitch)
         applyEightD(frames)
+        // One channel out has no sides to balance.
+        if (channelCount != 1) applyStage(outputMix, frames)
         val gain = normalizeGain
         for (i in 0 until frames) {
             left[i] = limit(left[i] * gain * fadeGain)
@@ -451,6 +476,19 @@ internal class TrackAudioProcessor(
         for (i in 0 until frames) {
             left[i] = djLeft.processSampleMono(left[i].toDouble()).toFloat()
             right[i] = djRight.processSampleMono(right[i].toDouble()).toFloat()
+        }
+    }
+
+    private fun applyStage(
+        stage: StereoEffectKernel,
+        frames: Int,
+    ) {
+        stage.sync(settings.effects)
+        if (stage.isBypassed) return
+        for (i in 0 until frames) {
+            stage.process(left[i].toDouble(), right[i].toDouble())
+            left[i] = stage.left.toFloat()
+            right[i] = stage.right.toFloat()
         }
     }
 

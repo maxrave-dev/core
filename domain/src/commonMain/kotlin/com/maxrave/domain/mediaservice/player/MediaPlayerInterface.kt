@@ -201,9 +201,9 @@ interface MediaPlayerInterface {
     ) = Unit
 
     /**
-     * Apply the delay/echo and reverb effects, or remove them.
+     * Apply the audio effects, or remove them.
      *
-     * A `null` member of [effects] means that effect is off, and [AudioEffects.NONE] removes both —
+     * A `null` member of [effects] means that effect is off, and [AudioEffects.NONE] removes them all —
      * the distinction matters because a backend can then drop the filter out of its chain entirely
      * rather than run a no-op convolution over every buffer.
      *
@@ -233,6 +233,14 @@ interface MediaPlayerInterface {
      */
     val audioOutputs: StateFlow<List<AudioOutput>>
         get() = NO_AUDIO_OUTPUTS
+
+    /**
+     * The output the sound is really leaving by, as the backend confirmed it: what an equalizer curve of
+     * its own hangs on. Null until one is known, which can take until playback starts. Unlike the active
+     * entry of [audioOutputs] it is never a guess.
+     */
+    val activeOutput: StateFlow<AudioOutput?>
+        get() = NO_ACTIVE_OUTPUT
 
     /**
      * Route playback to the output with [id], or back to the system's own choice when [id] is null.
@@ -290,4 +298,5 @@ interface MediaPlayerInterface {
 
 // What a backend that cannot list its outputs reports: nothing, and never anything else.
 private val NO_AUDIO_OUTPUTS: StateFlow<List<AudioOutput>> = MutableStateFlow(emptyList())
+private val NO_ACTIVE_OUTPUT: StateFlow<AudioOutput?> = MutableStateFlow(null)
 private val NO_EIGHT_D: StateFlow<Boolean> = MutableStateFlow(false)
