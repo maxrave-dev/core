@@ -73,6 +73,7 @@ kotlin {
             dependencies {
                 implementation(projects.common)
                 implementation(projects.domain)
+                implementation(projects.ktorExt)
                 implementation(projects.aiService)
                 implementation(projects.autoEqService)
                 implementation(projects.lyricsService)
@@ -136,6 +137,9 @@ kotlin {
                 implementation(libs.atomicfu)
                 // Login sync and library sync: the iPhone pairs with the Desktop as an Android phone does
                 implementation(projects.loginSync)
+                // IosStreamRelay: a 127.0.0.1-only relay so AVPlayer's streams follow the proxy and Secure DNS
+                implementation(libs.ktor.server.core)
+                implementation(libs.ktor.server.cio)
                 // Add iOS-specific dependencies here. This a source set created by Kotlin Gradle
                 // Plugin (KGP) that each specific iOS target (e.g., iosX64) depends on as
                 // part of KMP’s default source set hierarchy. Note that this source set depends

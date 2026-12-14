@@ -1,11 +1,13 @@
 package com.maxrave.data.mediaservice
 
+import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 
 /**
  * "Pause when muted": pauses as the volume reaches zero, and plays again when it comes back, but only
  * if it was the mute that paused. Each handler feeds it the volume its platform has: the device's on
- * Android and iOS, the app's own on Desktop.
+ * Android and iOS; on Desktop the app's own, and the computer's default output unless a device was
+ * picked in the app.
  */
 internal class PauseWhenMuted(
     private val player: MediaPlayerInterface,
@@ -32,7 +34,7 @@ internal class PauseWhenMuted(
         wasMuted = muted
         // A Listen Together room plays and pauses together, so a mute here must not stop it.
         if (!enabled || isRemote || player.crossfadeSuppressed || before == null || before == muted) return
-        if (muted && player.playWhenReady) {
+        if (muted && player.playWhenReady && hasSomethingToPause()) {
             pausedByMute = true
             player.pause()
         } else if (!muted && pausedByMute) {
@@ -40,6 +42,13 @@ internal class PauseWhenMuted(
             player.play()
         }
     }
+
+    /**
+     * Nothing loaded, or the queue already over: nothing plays, so nothing is paused, and the unmute must not
+     * start anything. Both players replay the last track when told to play at the end of the queue.
+     */
+    private fun hasSomethingToPause(): Boolean =
+        player.playbackState.let { it == PlayerConstants.STATE_READY || it == PlayerConstants.STATE_BUFFERING }
 
     /** Started by anything else, muted or not: the mute no longer owns this pause. */
     fun onPlaying() {

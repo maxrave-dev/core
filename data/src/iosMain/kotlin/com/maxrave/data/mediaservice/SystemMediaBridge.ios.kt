@@ -2,6 +2,9 @@
 
 package com.maxrave.data.mediaservice
 
+import com.maxrave.data.player.AppUrlSession
+import com.maxrave.ktorext.network.AppNetwork
+import com.maxrave.ktorext.network.isLocalHost
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -83,8 +86,16 @@ private class IosSystemMediaBridge : SystemMediaBridge {
 
     override suspend fun loadAndSetArtwork(url: String) {
         val nsUrl = NSURL.URLWithString(url) ?: return
+        // With "Downloaded music only" on, the artwork comes from the URL cache or not at all.
+        val offline = AppNetwork.current.offlineOnly && !isLocalHost(nsUrl.host.orEmpty())
+        val request =
+            NSURLRequest.requestWithURL(
+                nsUrl,
+                if (offline) NSURLRequestReturnCacheDataDontLoad else NSURLRequestUseProtocolCachePolicy,
+                30.0,
+            )
         val data = suspendCancellableCoroutine<NSData?> { continuation ->
-            val task = NSURLSession.sharedSession.dataTaskWithURL(nsUrl) { bytes, _, _ ->
+            val task = AppUrlSession.current().dataTaskWithRequest(request) { bytes, _, _ ->
                 if (continuation.isActive) continuation.resume(bytes)
             }
             continuation.invokeOnCancellation { task.cancel() }

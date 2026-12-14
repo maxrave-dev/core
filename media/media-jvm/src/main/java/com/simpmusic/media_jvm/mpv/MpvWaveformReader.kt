@@ -227,7 +227,7 @@ internal object MpvWaveformReader {
                     "ametadata=mode=print:key=lavfi.astats.1.RMS_level:direct=1:file=${lavfiEscapePath(levels.absolutePath)}]"
             if (!option("af", graph)) return false
             if (lib.mpv_initialize(ctx) < 0) return false
-            if (lib.mpv_command(ctx, arrayOf("loadfile", url, null)) < 0) return false
+            if (lib.mpv_command(ctx, arrayOf("loadfile", StreamRelay.wrap(url), null)) < 0) return false
             val deadline = System.currentTimeMillis() + TIMEOUT_MS
             var nextProgressAt = 0L
             var levelsLength = 0L

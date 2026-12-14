@@ -23,7 +23,21 @@ interface StreamRepository {
         isVideo: Boolean,
         muxed: Boolean = false, // m3u8 or mp4 (both contain audio and video)
         audioMimeType: String? = null, // Optional decoder capability, e.g. audio/mp4 on AVFoundation
+        // The itag a partly cached song was stored in: asked for again instead of the quality the settings
+        // and the network pick now, since a cache file must not hold two qualities.
+        keepItag: Int? = null,
     ): Flow<String?>
+
+    /**
+     * False when this video's stored link was resolved on the other kind of network (Wi-Fi or mobile
+     * data) and the two are set to different qualities: the caller then resolves a new link instead of
+     * reusing it. True when nothing is known, which keeps a link stored by an earlier run in use.
+     */
+    suspend fun storedFormatFitsNetwork(
+        dataStoreManager: DataStoreManager,
+        videoId: String,
+        isVideo: Boolean,
+    ): Boolean
 
     fun initPlayback(
         playback: String,

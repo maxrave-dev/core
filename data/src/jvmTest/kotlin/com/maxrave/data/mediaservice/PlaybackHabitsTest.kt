@@ -3,6 +3,7 @@ package com.maxrave.data.mediaservice
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.player.GenericMediaItem
+import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import java.lang.reflect.Proxy
 import kotlin.test.Test
@@ -14,6 +15,7 @@ import kotlin.test.assertTrue
 class PlaybackHabitsTest {
     private val calls = mutableListOf<String>()
     private var playing = true
+    private var state = PlayerConstants.STATE_READY
     private var inRoom = false
     private var currentId = ""
 
@@ -25,6 +27,7 @@ class PlaybackHabitsTest {
         ) { _, method, _ ->
             when (method.name) {
                 "getPlayWhenReady" -> playing
+                "getPlaybackState" -> state
                 "getCrossfadeSuppressed" -> inRoom
                 "getCurrentMediaItem" -> GenericMediaItem.EMPTY.copy(mediaId = currentId)
                 "play", "pause" -> {
@@ -50,6 +53,16 @@ class PlaybackHabitsTest {
     fun onlyItsOwnPauseIsResumed() {
         val mute = PauseWhenMuted(player).apply { enabled = true }
         playing = false
+        mute.onVolume(muted = false)
+        mute.onVolume(muted = true)
+        mute.onVolume(muted = false)
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun nothingIsStartedAfterTheQueueEnded() {
+        val mute = PauseWhenMuted(player).apply { enabled = true }
+        state = PlayerConstants.STATE_ENDED
         mute.onVolume(muted = false)
         mute.onVolume(muted = true)
         mute.onVolume(muted = false)

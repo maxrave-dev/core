@@ -1,0 +1,169 @@
+@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlinx.cinterop.UnsafeNumber::class)
+
+package com.maxrave.ktorext.network
+
+import io.ktor.client.engine.HttpClientEngineConfig
+import io.ktor.client.engine.HttpClientEngineFactory
+import io.ktor.client.engine.darwin.Darwin
+import kotlinx.cinterop.useContents
+import platform.CoreFoundation.CFRetain
+import platform.CoreFoundation.CFStringRef
+import platform.CoreFoundation.kCFStreamPropertySOCKSPassword
+import platform.CoreFoundation.kCFStreamPropertySOCKSUser
+import platform.Foundation.CFBridgingRelease
+import platform.Foundation.NSProcessInfo
+import platform.Foundation.NSURLSessionConfiguration
+import platform.Foundation.NSURLAuthenticationChallenge
+import platform.Foundation.NSURLCredential
+import platform.Foundation.NSURLCredentialPersistence
+import platform.Foundation.NSURLSessionAuthChallengeDisposition
+import platform.Foundation.NSURLSessionAuthChallengeUseCredential
+import platform.Foundation.create
+import platform.Network.NW_DEFAULT_PRIVACY_CONTEXT
+import platform.Network.nw_endpoint_create_host
+import platform.Network.nw_endpoint_create_url
+import platform.Network.nw_privacy_context_flush_cache
+import platform.Network.nw_privacy_context_require_encrypted_name_resolution
+import platform.Network.nw_proxy_config_add_excluded_domain
+import platform.Network.nw_proxy_config_create_http_connect
+import platform.Network.nw_proxy_config_create_socksv5
+import platform.Network.nw_proxy_config_set_username_and_password
+import platform.Network.nw_proxy_config_t
+import platform.Network.nw_resolver_config_add_server_address
+import platform.Network.nw_resolver_config_create_https
+import platform.Network.proxyConfigurations
+import platform.WebKit.WKWebsiteDataStore
+
+/**
+ * Secure DNS on iOS is Apple's own per-app setting: every connection made through the default privacy
+ * context (URLSession, and with it Ktor's Darwin engine, the audio cache and downloads) must resolve
+ * names over the chosen HTTPS resolver. No capability or entitlement is involved.
+ */
+internal actual fun onNetworkSettingsChanged(settings: NetworkSettings) {
+    val url = settings.dohUrl
+    if (url == null) {
+        nw_privacy_context_require_encrypted_name_resolution(NW_DEFAULT_PRIVACY_CONTEXT, false, null)
+    } else {
+        val resolver = nw_resolver_config_create_https(nw_endpoint_create_url(url))
+        DohProvider.forUrl(url)?.bootstrap?.forEach { address ->
+            nw_resolver_config_add_server_address(resolver, nw_endpoint_create_host(address, "443"))
+        }
+        nw_privacy_context_require_encrypted_name_resolution(NW_DEFAULT_PRIVACY_CONTEXT, true, resolver)
+    }
+    nw_privacy_context_flush_cache(NW_DEFAULT_PRIVACY_CONTEXT)
+}
+
+internal actual fun plainEngine(): HttpClientEngineFactory<HttpClientEngineConfig> = Darwin
+
+/** `URLSessionConfiguration.proxyConfigurations` exists from iOS 17. */
+fun supportsAppProxy(): Boolean = NSProcessInfo.processInfo.operatingSystemVersion.useContents { majorVersion >= 17 }
+
+/**
+ * Puts a proxy (by default the one saved in Settings) on a session configuration. Local names stay
+ * direct, like on Android and Desktop.
+ *
+ * iOS 17 and later take Apple's proxy configuration, which carries the account too. iOS 16 only has
+ * the older proxy dictionary: its SDK names the HTTP keys alone, but CFNetwork also reads
+ * "HTTPSEnable"/"HTTPSProxy"/"HTTPSPort", without which every https request would bypass an HTTP
+ * proxy. An HTTP proxy's account is then answered from [answerProxyChallenge].
+ */
+fun NSURLSessionConfiguration.applyAppProxy(proxy: AppProxy? = AppNetwork.current.proxy) {
+    if (supportsAppProxy()) {
+        proxyConfigurations = if (proxy == null) emptyList<Any>() else listOfNotNull(nwProxyConfig(proxy))
+        return
+    }
+    connectionProxyDictionary =
+        when (proxy?.kind) {
+            null -> null
+            ProxyKind.HTTP ->
+                mapOf<Any?, Any?>(
+                    "HTTPEnable" to 1,
+                    "HTTPProxy" to proxy.host,
+                    "HTTPPort" to proxy.port,
+                    "HTTPSEnable" to 1,
+                    "HTTPSProxy" to proxy.host,
+                    "HTTPSPort" to proxy.port,
+                    "ExceptionsList" to LEGACY_EXCEPTIONS,
+                )
+            ProxyKind.SOCKS ->
+                buildMap<Any?, Any?> {
+                    put("SOCKSEnable", 1)
+                    put("SOCKSProxy", proxy.host)
+                    put("SOCKSPort", proxy.port)
+                    put("ExceptionsList", LEGACY_EXCEPTIONS)
+                    // A SOCKS proxy never answers with a challenge: iOS 16 takes its account in the
+                    // dictionary, under CFStream's own keys (iOS 17 has it in the proxy configuration).
+                    if (proxy.hasCredentials) {
+                        put(cfKey(kCFStreamPropertySOCKSUser), proxy.username)
+                        put(cfKey(kCFStreamPropertySOCKSPassword), proxy.password)
+                    }
+                }
+        }
+}
+
+/**
+ * The proxy saved in Settings for WebKit, whose web views (the sign-in pages) do their networking in a
+ * process of their own and never see the app's URL sessions. iOS 17 and later; iOS 16 WebKit has no
+ * proxy setting, so there they connect as the system does.
+ */
+fun applyAppProxyToWebKit(
+    store: WKWebsiteDataStore,
+    proxy: AppProxy? = AppNetwork.current.proxy,
+) {
+    if (!supportsAppProxy()) return
+    store.proxyConfigurations = if (proxy == null) emptyList<Any>() else listOfNotNull(nwProxyConfig(proxy))
+}
+
+/** The string a CFString key constant holds, as a key of a dictionary handed to Foundation. */
+private fun cfKey(key: CFStringRef?): Any? = CFBridgingRelease(CFRetain(key))
+
+private val EXCLUDED_DOMAINS = listOf("local", "lan", "home", "internal", "localdomain", "home.arpa", "ts.net", "localhost")
+
+// The iOS 16 dictionary takes host patterns rather than domains.
+private val LEGACY_EXCEPTIONS = listOf("localhost", "127.0.0.1", "::1") + EXCLUDED_DOMAINS.filter { it != "localhost" }.map { "*.$it" }
+
+private fun nwProxyConfig(proxy: AppProxy): nw_proxy_config_t? {
+    val endpoint = nw_endpoint_create_host(proxy.host, proxy.port.toString()) ?: return null
+    val config =
+        when (proxy.kind) {
+            ProxyKind.HTTP -> nw_proxy_config_create_http_connect(endpoint, null)
+            ProxyKind.SOCKS -> nw_proxy_config_create_socksv5(endpoint)
+        } ?: return null
+    if (proxy.hasCredentials) nw_proxy_config_set_username_and_password(config, proxy.username, proxy.password)
+    EXCLUDED_DOMAINS.forEach { nw_proxy_config_add_excluded_domain(config, it) }
+    return config
+}
+
+/**
+ * Gives an HTTP proxy the account saved in Settings when it asks for one. Only sessions whose proxy
+ * came from the iOS 16 dictionary are asked: the iOS 17 configuration carries the account itself.
+ * Returns false for any other challenge, and for a second ask after the account was refused, so the
+ * caller handles those as it did before.
+ */
+fun answerProxyChallenge(
+    challenge: NSURLAuthenticationChallenge,
+    completionHandler: (NSURLSessionAuthChallengeDisposition, NSURLCredential?) -> Unit,
+): Boolean {
+    val space = challenge.protectionSpace
+    if (!space.isProxy()) return false
+    val proxy = AppNetwork.current.proxy ?: return false
+    if (!proxy.hasCredentials || challenge.previousFailureCount > 0) return false
+    // Only to the proxy the account belongs to: a session made before the proxy was changed still
+    // asks the old one.
+    if (!space.host.equals(proxy.host, ignoreCase = true) || space.port != proxy.port.toLong()) return false
+    completionHandler(
+        NSURLSessionAuthChallengeUseCredential,
+        NSURLCredential.create(
+            user = proxy.username,
+            password = proxy.password,
+            persistence = NSURLCredentialPersistence.NSURLCredentialPersistenceForSession,
+        ),
+    )
+    return true
+}
+
+/**
+ * A key for the proxy part of the settings, for code that keeps one session per proxy. In memory only:
+ * it holds the proxy's account, so it must never be logged.
+ */
+fun appProxySignature(): String = AppNetwork.current.proxy?.toString().orEmpty()

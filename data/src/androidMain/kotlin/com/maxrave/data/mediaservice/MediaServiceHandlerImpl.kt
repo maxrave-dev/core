@@ -3,15 +3,14 @@ package com.maxrave.data.mediaservice
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.ActivityManager.RunningAppProcessInfo
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.database.ContentObserver
+import android.content.IntentFilter
 import android.media.AudioManager
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.LoudnessEnhancer
-import android.os.Handler
-import android.os.Looper
-import android.provider.Settings
+import android.os.Build
 import com.maxrave.common.ASC
 import com.maxrave.common.CUSTOM_ORDER
 import com.maxrave.common.Config.ALBUM_CLICK
@@ -122,6 +121,8 @@ import org.koin.mp.KoinPlatform.getKoin
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.pow
+import com.maxrave.ktorext.network.AppNetwork
+import com.maxrave.domain.data.entities.DownloadState
 
 private val TAG = "Media3ServiceHandlerImpl"
 
@@ -217,11 +218,18 @@ internal class MediaServiceHandlerImpl(
     private val pauseWhenMuted = PauseWhenMuted(player)
     private val longTrackResume = LongTrackResume(player, playbackPositionRepository)
 
-    /** Reads the device's media volume on every change of a system setting, the one place Android reports it. */
-    private val deviceVolumeObserver =
-        object : ContentObserver(Handler(Looper.getMainLooper())) {
-            override fun onChange(selfChange: Boolean) = readDeviceVolume()
+    /**
+     * Reads the device's media volume on every volume or mute broadcast. Not Settings.System: AudioService
+     * writes a stream's level there half a second late and never writes its mute, which it only broadcasts.
+     */
+    private val deviceVolumeReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(
+                context: Context,
+                intent: Intent,
+            ) = readDeviceVolume()
         }
+    private var deviceVolumeReceiverRegistered = false
 
     // SponsorBlock skip segments
     private val _skipSegments: MutableStateFlow<List<SponsorSkipSegments>?> = MutableStateFlow<List<SponsorSkipSegments>?>(null)
@@ -338,6 +346,7 @@ internal class MediaServiceHandlerImpl(
     //
     init {
         player.addListener(this)
+        observeOfflineOnly()
         progressJob = Job()
         bufferedJob = Job()
         volumeNormalizationJob = Job()
@@ -745,6 +754,12 @@ internal class MediaServiceHandlerImpl(
                                 }
                                 return@collectLatest
                             }
+                            if (AppNetwork.current.offlineOnly && songEntity.downloadState != DownloadState.STATE_DOWNLOADED) {
+                                passOverNotDownloaded(songEntity.videoId)
+                                return@collectLatest
+                            }
+                            passedOver = null
+                            passOverStreak = 0
                             if (dislikedSongs.shouldLeave(songEntity, queueData.value.data.listTracks.size)) {
                                 leaveDislikedSong(songEntity)
                                 return@collectLatest
@@ -1244,12 +1259,31 @@ internal class MediaServiceHandlerImpl(
     override fun onSongDisliked(videoId: String) = dislikedSongs.onDisliked(videoId)
 
     private fun watchDeviceVolume(watch: Boolean) {
-        context.contentResolver.unregisterContentObserver(deviceVolumeObserver)
+        stopWatchingDeviceVolume()
         pauseWhenMuted.enabled = watch
         if (watch) {
-            context.contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, deviceVolumeObserver)
+            // Both are hidden in AudioManager and protected: only AudioService, in the system process, sends them.
+            // Exported is what the docs ask for system broadcasts, and no other app can send these.
+            val filter =
+                IntentFilter().apply {
+                    addAction("android.media.VOLUME_CHANGED_ACTION")
+                    addAction("android.media.STREAM_MUTE_CHANGED_ACTION")
+                }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(deviceVolumeReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                context.registerReceiver(deviceVolumeReceiver, filter)
+            }
+            deviceVolumeReceiverRegistered = true
             readDeviceVolume()
         }
+    }
+
+    private fun stopWatchingDeviceVolume() {
+        if (!deviceVolumeReceiverRegistered) return
+        deviceVolumeReceiverRegistered = false
+        context.unregisterReceiver(deviceVolumeReceiver)
     }
 
     private fun readDeviceVolume() {
@@ -1431,6 +1465,8 @@ internal class MediaServiceHandlerImpl(
         val playlistId = _queueData.value.data.playlistId ?: return
         Logger.w("Check loadMore", playlistId.toString())
         val continuation = _queueData.value.data.continuation
+        // Downloaded music only: nothing more can come from YouTube. A local playlist still pages from the database.
+        if (AppNetwork.current.offlineOnly && !(continuation != null && playlistId.startsWith(LOCAL_PLAYLIST_ID))) return
         Logger.w("Check loadMore", continuation.toString())
         if (continuation != null) {
             if (playlistId.startsWith(LOCAL_PLAYLIST_ID)) {
@@ -1710,6 +1746,8 @@ internal class MediaServiceHandlerImpl(
 
     override fun getRelated(videoId: String) {
         if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) return
+        // Downloaded music only: a radio comes from YouTube, so a song picked on its own plays alone.
+        if (AppNetwork.current.offlineOnly) return
         coroutineScope.launch {
             songRepository.getRelatedData(videoId).collect { response ->
                 when (response) {
@@ -2345,6 +2383,15 @@ internal class MediaServiceHandlerImpl(
             showToast(ToastType.ExplicitContent)
             return
         }
+        // Downloaded music only: a song picked on its own plays only if it is downloaded. A playlist or
+        // album still loads, and its tracks that are not downloaded are passed over as they come up.
+        if (AppNetwork.current.offlineOnly &&
+            type in setOf(SONG_CLICK, VIDEO_CLICK, SHARE) &&
+            songRepository.getSongById(track.videoId).first()?.downloadState != DownloadState.STATE_DOWNLOADED
+        ) {
+            showToast(ToastType.NotDownloaded)
+            return
+        }
         songRepository.insertSong(track.toSongEntity()).singleOrNull()?.let {
             Logger.d(TAG, "Inserted song: ${track.title}")
         }
@@ -2703,7 +2750,7 @@ internal class MediaServiceHandlerImpl(
 
             // Stop and release player
             player.removeListener(this)
-            context.contentResolver.unregisterContentObserver(deviceVolumeObserver)
+            stopWatchingDeviceVolume()
 
             // Release audio effects
             try {
@@ -2951,7 +2998,88 @@ internal class MediaServiceHandlerImpl(
         Logger.d(TAG, "onTracksChanged: ${tracks.groups.size}")
     }
 
+    /**
+     * The queue entry [passOverNotDownloaded] last left (id and position), so a late player error for it
+     * does not skip twice, while the same song further down the queue is still passed over.
+     */
+    private var passedOver: Pair<String, Int>? = null
+
+    /** Entries passed over in a row; once it covers the queue (Repeat all), playback stops as at its end. */
+    private var passOverStreak = 0
+
+    /**
+     * "Downloaded music only" switched on while a song that is not downloaded plays: it is passed over
+     * at once. Otherwise it would go on streaming (mpv and AVPlayer keep their open connection) or stop
+     * only when its buffer runs out (Android).
+     */
+    private fun observeOfflineOnly() {
+        coroutineScope.launch {
+            AppNetwork.settings.map { it.offlineOnly }.distinctUntilChanged().collect { offline ->
+                if (!offline) {
+                    // Switched off: the next switch-on passes the playing song over again, even the
+                    // entry it left last time (which the user may have resumed meanwhile).
+                    passedOver = null
+                    passOverStreak = 0
+                    return@collect
+                }
+                val current = player.currentMediaItem ?: return@collect
+                val currentId = current.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
+                if (songRepository.getSongById(currentId).first()?.downloadState != DownloadState.STATE_DOWNLOADED) {
+                    passOverNotDownloaded(currentId)
+                } else if (current.isVideo() &&
+                    dataStoreManager.watchVideoInsteadOfPlayingAudio.first() == TRUE &&
+                    player.currentMediaItem?.mediaId == current.mediaId
+                ) {
+                    // Downloaded while video playback was off, its video half still streams, and fails at
+                    // its next chunk. Loaded again where it is, the source factory leaves that half out
+                    // and the downloaded audio plays on (both halves downloaded: it is merged again).
+                    player.seekTo(player.currentMediaItemIndex, player.currentPosition)
+                }
+            }
+        }
+    }
+
+    /**
+     * Downloaded music only: a track that is not downloaded is passed over, the way an explicit one is,
+     * instead of failing to stream. At the end of the queue playback stops with a toast.
+     */
+    private fun passOverNotDownloaded(videoId: String) {
+        // The lookup that led here may finish after the track changed: its answer is about that
+        // track, never the one playing now.
+        if (player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO) != videoId) return
+        val entry = videoId to player.currentMediaItemIndex
+        if (passedOver == entry) return
+        passedOver = entry
+        passOverStreak++
+        Logger.i(TAG, "Downloaded music only: passing over $videoId")
+        if (player.hasNextMediaItem() && passOverStreak < player.mediaItemCount) {
+            player.seekToNext()
+        } else {
+            passOverStreak = 0
+            player.pause()
+            showToast(ToastType.NotDownloaded)
+        }
+    }
+
     override fun onPlayerError(error: PlayerError) {
+        // Downloaded music only: a track that is not downloaded fails because the app is offline on
+        // purpose. It is passed over, not paused on or reported.
+        val currentId = player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
+        if (AppNetwork.current.offlineOnly && currentId != null) {
+            coroutineScope.launch {
+                val stored = songRepository.getSongById(currentId).first()
+                if (stored?.downloadState != DownloadState.STATE_DOWNLOADED) {
+                    passOverNotDownloaded(currentId)
+                } else {
+                    reportPlayerError(error)
+                }
+            }
+            return
+        }
+        reportPlayerError(error)
+    }
+
+    private fun reportPlayerError(error: PlayerError) {
         when (error.errorCode) {
             PlayerConstants.ERROR_CODE_TIMEOUT -> {
                 Logger.e("Player Error", "onPlayerError (${error.errorCode}): ${error.message}")

@@ -1,5 +1,6 @@
 package com.maxrave.media3.service.mediasourcefactory
 
+import com.maxrave.ktorext.network.AppNetwork
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -83,7 +84,8 @@ internal class MergingMediaSourceFactory(
     private fun isVideoUnreachable(mediaId: String): Boolean =
         downloadCache.isFullyCached(mediaId, 0L) &&
             !downloadCache.isFullyCached("${MERGING_DATA_TYPE.VIDEO}$mediaId", 0L) &&
-            !isOnline()
+            // "Downloaded music only" refuses the video half on any network.
+            (AppNetwork.current.offlineOnly || !isOnline())
 
     private fun isOnline(): Boolean {
         val connectivityManager = context.getSystemService(ConnectivityManager::class.java) ?: return true

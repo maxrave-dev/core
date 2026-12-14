@@ -16,9 +16,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.launch
 import java.io.File
+import com.maxrave.domain.data.entities.PendingDownloadEntity
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "DownloadUtils"
 
@@ -69,10 +75,21 @@ internal class DownloadUtils(
 
     val downloadingVideoIds = MutableStateFlow<MutableSet<String>>(mutableSetOf())
 
+    /** The download running for each song, so Pause all can stop it. */
+    private val running = ConcurrentHashMap<String, Job>()
+
     override suspend fun downloadTrack(
         videoId: String,
         title: String,
         thumbnail: String,
+    ) = startDownload(videoId, title, thumbnail, honourPause = true)
+
+    /** [honourPause] is false for Retry: a song the user retries starts even while Pause all holds others. */
+    private suspend fun startDownload(
+        videoId: String,
+        title: String,
+        thumbnail: String,
+        honourPause: Boolean,
     ) {
         val song = songRepository.getSongById(videoId).lastOrNull()
         // Every download path ends here, so this is where a broadcast already known to be live is
@@ -84,37 +101,149 @@ internal class DownloadUtils(
             return
         }
         if (song != null) {
-            songRepository.updateDownloadState(
-                videoId,
-                DownloadState.STATE_DOWNLOADING,
-            )
-            publishDownloadTask(videoId, DownloadState.STATE_DOWNLOADING)
-            onDownloadStarted(videoId, title)
+            // While Pause all holds, a new download waits with the rest until Resume.
+            if (honourPause && songRepository.getPendingDownloads(PendingDownloadEntity.PAUSED).isNotEmpty()) {
+                songRepository.setPendingDownload(videoId, PendingDownloadEntity.PAUSED, title, thumbnail)
+                songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
+                publishDownloadTask(videoId, null)
+                return
+            }
             if (!File(getDownloadPath()).exists()) {
                 File(getDownloadPath()).mkdirs()
             }
-            songRepository
-                .downloadToFile(
-                    song.toTrack(),
-                    path = getDownloadPath() + File.separator + videoId,
-                    videoId = videoId,
-                    isVideo = false,
-                ).collect { state ->
-                    if (state.isError) {
-                        songRepository.updateDownloadState(
-                            videoId,
-                            DownloadState.STATE_NOT_DOWNLOADED,
-                        )
-                        publishDownloadTask(videoId, DownloadState.STATE_NOT_DOWNLOADED)
-                        onDownloadFinished(videoId, title, succeeded = false)
-                    } else if (state.isDone) {
-                        songRepository.updateDownloadState(
-                            videoId,
-                            DownloadState.STATE_DOWNLOADED,
-                        )
-                        publishDownloadTask(videoId, DownloadState.STATE_DOWNLOADED)
-                        onDownloadFinished(videoId, title, succeeded = true)
+            // Its own job, so Pause all can stop this download without cancelling the caller, which
+            // still waits for it: a caller queuing a playlist one song at a time keeps doing so. Started
+            // only once registered, and everything it changes happens inside it, so a Pause all that
+            // cancels it before it starts leaves nothing behind.
+            val job =
+                coroutineScope.launch(start = CoroutineStart.LAZY) {
+                    // Asked for again: no longer waiting for Retry.
+                    songRepository.clearPendingDownload(videoId)
+                    songRepository.updateDownloadState(
+                        videoId,
+                        DownloadState.STATE_DOWNLOADING,
+                    )
+                    publishDownloadTask(videoId, DownloadState.STATE_DOWNLOADING)
+                    onDownloadStarted(videoId, title)
+                    songRepository
+                        .downloadToFile(
+                            song.toTrack(),
+                            path = getDownloadPath() + File.separator + videoId,
+                            videoId = videoId,
+                            isVideo = false,
+                        ).collect { state ->
+                            if (state.isError) {
+                                songRepository.updateDownloadState(
+                                    videoId,
+                                    DownloadState.STATE_NOT_DOWNLOADED,
+                                )
+                                publishDownloadTask(videoId, DownloadState.STATE_NOT_DOWNLOADED)
+                                songRepository.setPendingDownload(videoId, PendingDownloadEntity.FAILED, title, thumbnail)
+                                onDownloadFinished(videoId, title, succeeded = false)
+                            } else if (state.isDone) {
+                                songRepository.updateDownloadState(
+                                    videoId,
+                                    DownloadState.STATE_DOWNLOADED,
+                                )
+                                publishDownloadTask(videoId, DownloadState.STATE_DOWNLOADED)
+                                onDownloadFinished(videoId, title, succeeded = true)
+                            }
+                        }
+                }
+            // One download per song: a second request for it (a playlist update and a tap) waits for the
+            // first instead of writing the same file beside it, where Pause all could not reach it.
+            val existing = running.putIfAbsent(videoId, job)
+            if (existing != null) {
+                job.cancel()
+                existing.join()
+                return
+            }
+            // Off the list when the job itself ends, not when this caller stops waiting: a caller cancelled
+            // meanwhile (its screen closed) leaves the download running, and Pause all must still see it.
+            job.invokeOnCompletion { running.remove(videoId, job) }
+            job.start()
+            job.join()
+        }
+    }
+
+    /** Pause all presses so far: a Resume or Retry still going through its rows when one comes in pauses the rest. */
+    @Volatile
+    private var pauseCount = 0
+
+    override suspend fun pauseAll() {
+        pauseCount++
+        running.entries.toList().forEach { (videoId, job) ->
+            songRepository.setPendingDownload(videoId, PendingDownloadEntity.PAUSED)
+            job.cancelAndJoin()
+            // The download may have finished while the row above was written: then it stays, whole.
+            if (songRepository.getSongById(videoId).first()?.downloadState == DownloadState.STATE_DOWNLOADED) {
+                songRepository.clearPendingDownload(videoId)
+                return@forEach
+            }
+            // The part written so far is dropped: Resume starts the song over.
+            File(getDownloadPath()).listFiles()?.filter { it.name.contains(videoId) }?.forEach { it.delete() }
+            songRepository.updateDownloadState(videoId, DownloadState.STATE_NOT_DOWNLOADED)
+            publishDownloadTask(videoId, null)
+            onDownloadStopped(videoId)
+        }
+        // Still waiting in a Resume or Retry: paused with the rest (that loop then pauses each in turn).
+        songRepository.getPendingDownloads(PendingDownloadEntity.QUEUED).forEach {
+            songRepository.setPendingDownload(it.videoId, PendingDownloadEntity.PAUSED, it.title, it.thumbnail)
+        }
+    }
+
+    override suspend fun resumeAll() = requeue(PendingDownloadEntity.PAUSED)
+
+    override suspend fun retryFailed() = requeue(PendingDownloadEntity.FAILED)
+
+    /**
+     * Resume and Retry, one song at a time as a playlist is downloaded. The rows become QUEUED and
+     * each leaves as its song starts (downloadTrack clears it), so quitting midway leaves the rest on
+     * the list: the next start pauses them again.
+     */
+    private suspend fun requeue(reason: Int) {
+        val pausesBefore = pauseCount
+        // All of it in the downloads' own scope: a screen closed while the rows are written (its scope
+        // cancelled) must not leave rows marked QUEUED that nothing hands over any more.
+        coroutineScope.launch {
+            val rows = songRepository.getPendingDownloads(reason)
+            rows.forEach { songRepository.setPendingDownload(it.videoId, PendingDownloadEntity.QUEUED, it.title, it.thumbnail) }
+            rows.forEach { row ->
+                // Pause all came in while this ran (maybe before every row above was written): what it
+                // has not started waits with the rest.
+                if (pauseCount != pausesBefore) {
+                    if (songRepository.getPendingDownloads(PendingDownloadEntity.QUEUED).any { it.videoId == row.videoId }) {
+                        songRepository.setPendingDownload(row.videoId, PendingDownloadEntity.PAUSED, row.title, row.thumbnail)
                     }
+                    return@forEach
+                }
+                // Only while still waiting: a song removed meanwhile (its row gone) or paused again by
+                // Pause all (its row back to PAUSED) is not started from this old list.
+                if (songRepository.getPendingDownloads(PendingDownloadEntity.QUEUED).none { it.videoId == row.videoId }) {
+                    return@forEach
+                }
+                startDownload(row.videoId, row.title, row.thumbnail.orEmpty(), honourPause = reason != PendingDownloadEntity.FAILED)
+                // A song downloadTrack turned away (gone, live) never started: its row goes too.
+                if (songRepository.getPendingDownloads(PendingDownloadEntity.QUEUED).any { it.videoId == row.videoId }) {
+                    songRepository.clearPendingDownload(row.videoId)
+                }
+            }
+        }
+    }
+
+    init {
+        coroutineScope.launch {
+            songRepository.getPendingDownloads(PendingDownloadEntity.QUEUED).forEach {
+                songRepository.setPendingDownload(it.videoId, PendingDownloadEntity.PAUSED, it.title, it.thumbnail)
+            }
+            // Downloading when the app last quit: nothing runs it any more. Its part is dropped, as Pause
+            // all drops it, and it waits for Resume (the playlist update skips a song still marked downloading).
+            songRepository.getDownloadingSongs().first().orEmpty()
+                .filterNot { running.containsKey(it.videoId) }
+                .forEach { song ->
+                    File(getDownloadPath()).listFiles()?.filter { it.name.contains(song.videoId) }?.forEach { it.delete() }
+                    songRepository.updateDownloadState(song.videoId, DownloadState.STATE_NOT_DOWNLOADED)
+                    songRepository.setPendingDownload(song.videoId, PendingDownloadEntity.PAUSED, song.title, song.thumbnails)
                 }
         }
     }
@@ -159,6 +288,14 @@ internal class DownloadUtils(
         batchTotal++
     }
 
+    /** A download stopped by Pause all: off the batch, counted neither as done nor as failed. */
+    private fun onDownloadStopped(videoId: String) =
+        synchronized(batchLock) {
+            activeDownloads -= videoId
+            batchTotal--
+            if (activeDownloads.isEmpty()) desktopNotificationManager.dismiss(ACTIVE_DOWNLOAD_NOTIFICATION_ID)
+        }
+
     private fun onDownloadFinished(
         videoId: String,
         songTitle: String,
@@ -188,6 +325,7 @@ internal class DownloadUtils(
     }
 
     override fun removeDownload(videoId: String) {
+        coroutineScope.launch { songRepository.clearPendingDownload(videoId) }
         File(getDownloadPath())
             .listFiles()
             .filter {
@@ -205,6 +343,7 @@ internal class DownloadUtils(
     }
 
     override fun removeAllDownloads() {
+        coroutineScope.launch { songRepository.clearPendingDownloads() }
         _downloadTask.value = emptyMap()
         File(getDownloadPath()).listFiles().forEach {
             it.delete()

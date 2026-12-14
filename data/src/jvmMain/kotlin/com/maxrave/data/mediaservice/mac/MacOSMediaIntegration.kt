@@ -11,7 +11,11 @@ import com.sun.jna.Pointer
 import com.sun.jna.Structure
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.net.URL
+import com.maxrave.ktorext.getEngine
+import io.ktor.client.HttpClient
+import io.ktor.client.request.get
+import io.ktor.client.statement.readRawBytes
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -775,13 +779,17 @@ class MacOSMediaIntegration private constructor() {
         }
     }
 
+    // Through the app's network settings (proxy, Secure DNS, "Downloaded music only"), as every request is.
+    private val artworkClient by lazy { HttpClient(getEngine()) { expectSuccess = true } }
+
     /**
      * Download image data from URL
      */
-    private fun downloadImageData(urlString: String): ByteArray? =
+    private suspend fun downloadImageData(urlString: String): ByteArray? =
         try {
-            val url = URL(urlString)
-            url.openStream().use { it.readBytes() }
+            artworkClient.get(urlString).readRawBytes()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Logger.e(TAG, "Failed to download image: ${e.message}")
             null

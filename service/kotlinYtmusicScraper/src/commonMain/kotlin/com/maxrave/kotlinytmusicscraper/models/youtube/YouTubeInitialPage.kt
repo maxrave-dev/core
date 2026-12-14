@@ -30,6 +30,9 @@ data class YouTubeInitialPage(
                 val name: Name?,
                 @SerialName("vssId")
                 val vssId: String?,
+                /** "asr" on captions YouTube generated itself; absent on captions people wrote. */
+                @SerialName("kind")
+                val kind: String? = null,
             ) {
                 @Serializable
                 data class Name(

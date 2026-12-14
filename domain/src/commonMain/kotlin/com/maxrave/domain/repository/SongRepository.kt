@@ -12,6 +12,7 @@ import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.YouTubeLikeStatus
 import kotlinx.coroutines.flow.Flow
 import kotlinx.datetime.LocalDateTime
+import com.maxrave.domain.data.entities.PendingDownloadEntity
 
 interface SongRepository {
     fun getAllSongs(limit: Int): Flow<List<SongEntity>>
@@ -54,6 +55,24 @@ interface SongRepository {
      * @return how many songs were newly queued for download.
      */
     suspend fun runSmartDownloads(count: Int): Int
+
+    /** Downloads paused by Pause all or failed, waiting for Resume or Retry, oldest first. */
+    fun getPendingDownloads(): Flow<List<PendingDownloadEntity>>
+
+    suspend fun getPendingDownloads(reason: Int): List<PendingDownloadEntity>
+
+    /** Records [videoId] as paused or failed ([PendingDownloadEntity.PAUSED], [PendingDownloadEntity.FAILED]). */
+    suspend fun setPendingDownload(
+        videoId: String,
+        reason: Int,
+        title: String? = null,
+        thumbnail: String? = null,
+    )
+
+    suspend fun clearPendingDownload(videoId: String)
+
+    /** Clears the rows of [reason], or every row when it is null. */
+    suspend fun clearPendingDownloads(reason: Int? = null)
 
     /** Smart downloads switched off: removes every marked song, except the ones the user now keeps. */
     suspend fun clearSmartDownloads()

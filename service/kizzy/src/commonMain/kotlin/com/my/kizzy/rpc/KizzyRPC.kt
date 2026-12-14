@@ -12,6 +12,7 @@
 
 package com.my.kizzy.rpc
 
+import com.maxrave.ktorext.getEngine
 import com.my.kizzy.gateway.DiscordWebSocket
 import com.my.kizzy.gateway.entities.MeResponse
 import com.my.kizzy.gateway.entities.presence.Activity
@@ -42,7 +43,7 @@ open class KizzyRPC(
     // Bound the external-asset fetch: without a timeout a stalled googleusercontent request would pin
     // the RPC sender coroutine open indefinitely and block later presence updates.
     private val discordApiClient =
-        HttpClient {
+        HttpClient(getEngine()) {
             install(HttpTimeout) {
                 requestTimeoutMillis = 10_000
             }
@@ -158,7 +159,7 @@ open class KizzyRPC(
     companion object {
         suspend fun getUserInfo(token: String): Result<UserInfo> =
             runCatching {
-                val client = HttpClient()
+                val client = HttpClient(getEngine())
                 val rawRes =
                     client
                         .get("https://discord.com/api/v9/users/@me") {

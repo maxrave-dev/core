@@ -637,7 +637,9 @@ class MpvPlayer private constructor(
         // `start` is read by the next loadfile, so it rides on the handle like the options in [create]:
         // `time-pos` cannot be set yet, since nothing is loaded. AutoMix starts a track past its intro.
         if (startMs > 0) setPropertyString("start", (startMs / 1000.0).toString())
-        command("loadfile", url, "replace")
+        // Every file mpv opens follows the app's network settings, the canvas included. A URL the
+        // adapter already wrapped points at 127.0.0.1, which wrap leaves alone.
+        command("loadfile", StreamRelay.wrap(url), "replace")
     }
 
     fun play() {

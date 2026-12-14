@@ -421,6 +421,9 @@ sealed class ToastType(
 ) {
     data object ExplicitContent : ToastType()
 
+    /** Downloaded music only is on and the track asked for is not downloaded. */
+    data object NotDownloaded : ToastType()
+
     data class PlayerError(
         val error: String,
     ) : ToastType(error)

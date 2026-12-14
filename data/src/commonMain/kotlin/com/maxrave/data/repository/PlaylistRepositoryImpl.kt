@@ -49,6 +49,17 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDateTime
+import com.maxrave.domain.mediaservice.handler.DownloadHandler
+import org.koin.mp.KoinPlatform.getKoin
+import com.maxrave.domain.utils.isEndlessQueueId
+import com.maxrave.domain.utils.toSongEntity
+import com.maxrave.common.Config
+import com.maxrave.domain.data.entities.DownloadState
+import kotlinx.coroutines.CancellationException
+import com.maxrave.domain.utils.isLive
+import com.maxrave.ktorext.network.AppNetwork
+import com.maxrave.data.network.isOnMeteredNetwork
+import com.maxrave.domain.data.entities.PendingDownloadEntity
 
 internal class PlaylistRepositoryImpl(
     private val dataStoreManager: DataStoreManager,
@@ -129,6 +140,104 @@ internal class PlaylistRepositoryImpl(
 
     override fun getAllDownloadedPlaylist(): Flow<List<PlaylistType>> =
         flow { emit(localDataSource.getAllDownloadedPlaylist()) }.flowOn(Dispatchers.IO)
+
+    private val downloadHandler: DownloadHandler by lazy { getKoin().get() }
+
+    override suspend fun updateDownloadedPlaylists(): Int =
+        withContext(Dispatchers.IO) {
+            var queued = 0
+            try {
+                // Paged here rather than through getAllDownloadedPlaylist, whose playlist loop pages by the
+                // album loop's offset and never ends once 100 playlists are downloaded.
+                // Downloading counts too: the playlist screen marks it so while one of its songs downloads,
+                // and leaving the screen before that ends leaves the mark behind.
+                (
+                    getFullDataFromDB { limit, offset -> localDataSource.getDownloadedPlaylists(limit, offset) } +
+                        getFullDataFromDB { limit, offset -> localDataSource.getDownloadingPlaylists(limit, offset) }
+                ).distinctBy { it.id }.forEach { playlist ->
+                    if (automaticDownloadsHeld()) return@forEach
+                    // A radio never ends, so it is never fetched whole.
+                    if (playlist.id.isEndlessQueueId()) return@forEach
+                    val browse = getFullPlaylistData(playlist.id, "").lastOrNull()?.data ?: return@forEach
+                    val tracks = browse.tracks
+                    if (tracks.isEmpty()) return@forEach
+                    tracks.forEach { track ->
+                        localDataSource.insertSong(track.toSongEntity().copy(inLibrary = Config.REMOVED_SONG_DATE_TIME))
+                    }
+                    // Only adds: getFullPlaylistData keeps the pages it got when a later page fails, so a
+                    // song missing from this fetch may still be on YouTube. The ones it did not return stay
+                    // at the end, as they were. A song listed twice stays listed twice.
+                    val fetched = tracks.map { it.videoId }
+                    // The stored list as it is now, read after the fetch.
+                    val fresh = localDataSource.getPlaylist(playlist.id) ?: return@forEach
+                    // Counted per entry: each fetched entry accounts for one stored entry of the same song,
+                    // so a song listed twice keeps its second entry when only the first came back.
+                    val unmatched = fetched.groupingBy { it }.eachCount().toMutableMap()
+                    val merged =
+                        fetched +
+                            fresh.tracks.orEmpty().filter { id ->
+                                val left = unmatched[id] ?: 0
+                                if (left > 0) unmatched[id] = left - 1
+                                left == 0
+                            }
+                    // Only the song list, and only while the playlist is still downloaded: a download removed
+                    // while the pages were coming in leaves nothing to update or fetch.
+                    if (!localDataSource.updateDownloadedPlaylistTracks(playlist.id, merged)) return@forEach
+                    queued +=
+                        downloadMissing(tracks.map { it.videoId }) {
+                            localDataSource.getPlaylist(playlist.id)?.downloadState.let { it != null && it != DownloadState.STATE_NOT_DOWNLOADED }
+                        }
+                }
+                // Songs a downloaded local playlist got by library sync wait for this pass, on Wi-Fi;
+                // ones added on this device download at once (LocalPlaylistRepositoryImpl).
+                getFullDataFromDB { limit, offset -> localDataSource.getAllLocalPlaylists(limit, offset) }
+                    .filter { it.downloadState == DownloadState.STATE_DOWNLOADED || it.downloadState == DownloadState.STATE_DOWNLOADING }
+                    .forEach { local ->
+                        queued +=
+                            downloadMissing(local.tracks.orEmpty()) {
+                                localDataSource.getLocalPlaylist(local.id)?.downloadState.let {
+                                    it == DownloadState.STATE_DOWNLOADED || it == DownloadState.STATE_DOWNLOADING
+                                }
+                            }
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Logger.e("PlaylistUpdates", "Downloaded playlist update failed: ${e.message}")
+            }
+            Logger.i("PlaylistUpdates", "Downloaded playlists checked, $queued downloads queued")
+            queued
+        }
+
+    /**
+     * Checked again before every playlist and every song: a pass that starts on Wi-Fi may go on over
+     * mobile data, and "Downloaded music only" may be switched on while it runs. Desktop has no mobile data.
+     */
+    private fun automaticDownloadsHeld(): Boolean = AppNetwork.current.offlineOnly || isOnMeteredNetwork()
+
+    /**
+     * Queues every song of [videoIds] that is stored but not downloaded; returns how many. Stops once
+     * [stillDownloaded] says the playlist's download was removed meanwhile (Desktop waits for each song).
+     */
+    private suspend fun downloadMissing(
+        videoIds: List<String>,
+        stillDownloaded: suspend () -> Boolean,
+    ): Int {
+        var queued = 0
+        // A song paused, failed or queued waits for the user's Resume or Retry, not for this pass.
+        val waiting = localDataSource.getPendingDownloadsByReason(PendingDownloadEntity.FAILED).map { it.videoId }.toSet() +
+            localDataSource.getPendingDownloadsByReason(PendingDownloadEntity.PAUSED).map { it.videoId } +
+            localDataSource.getPendingDownloadsByReason(PendingDownloadEntity.QUEUED).map { it.videoId }
+        videoIds.distinct().forEach { id ->
+            if (automaticDownloadsHeld() || !stillDownloaded()) return queued
+            if (id in waiting) return@forEach
+            val song = localDataSource.getSong(id) ?: return@forEach
+            if (song.downloadState != DownloadState.STATE_NOT_DOWNLOADED || song.isLive) return@forEach
+            downloadHandler.downloadTrack(id, song.title, song.thumbnails.orEmpty())
+            queued++
+        }
+        return queued
+    }
 
     override fun getAllDownloadingPlaylist(): Flow<List<PlaylistType>> =
         flow { emit(localDataSource.getAllDownloadingPlaylist()) }.flowOn(Dispatchers.IO)

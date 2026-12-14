@@ -42,6 +42,13 @@ interface PlaylistRepository {
 
     fun getAllDownloadedPlaylist(): Flow<List<PlaylistType>>
 
+    /**
+     * Downloads what downloaded playlists gained without being opened: new tracks of a downloaded
+     * YouTube playlist (fetched afresh) and songs a downloaded local playlist got from another device.
+     * Returns how many downloads it queued. The caller decides when it may run (Wi-Fi, how often).
+     */
+    suspend fun updateDownloadedPlaylists(): Int
+
     fun getAllDownloadingPlaylist(): Flow<List<PlaylistType>>
 
     fun getRadio(

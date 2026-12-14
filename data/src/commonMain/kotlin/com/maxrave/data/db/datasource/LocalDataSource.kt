@@ -1,5 +1,6 @@
 package com.maxrave.data.db.datasource
 
+import com.maxrave.data.db.Converters
 import DatabaseDao
 import com.maxrave.data.db.MusicDatabase
 import com.maxrave.data.librarysync.SyncChangeRecorder
@@ -40,6 +41,7 @@ import com.maxrave.domain.extension.now
 import com.maxrave.domain.utils.FilterState
 import com.maxrave.domain.utils.isLive
 import kotlinx.datetime.LocalDateTime
+import com.maxrave.domain.data.entities.PendingDownloadEntity
 
 /** SQLite caps bind parameters per statement; stay well under it when deleting in bulk. */
 private const val DELETE_BATCH_SIZE = 400
@@ -427,6 +429,22 @@ internal class LocalDataSource(
         playlistId: String,
     ) = databaseDao.updatePlaylistDownloadState(downloadState, playlistId)
 
+    suspend fun getDownloadedPlaylists(
+        limit: Int,
+        offset: Int,
+    ) = databaseDao.getDownloadedPlaylists(limit, offset)
+
+    suspend fun getDownloadingPlaylists(
+        limit: Int,
+        offset: Int,
+    ) = databaseDao.getDownloadingPlaylists(limit, offset)
+
+    /** True when the playlist was still downloaded and its song list was written. */
+    suspend fun updateDownloadedPlaylistTracks(
+        playlistId: String,
+        tracks: List<String>,
+    ): Boolean = databaseDao.updateDownloadedPlaylistTracks(playlistId, Converters().fromArrayList(tracks).orEmpty(), tracks.size) > 0
+
     suspend fun getAllLocalPlaylists(
         limit: Int,
         offset: Int,
@@ -546,6 +564,18 @@ internal class LocalDataSource(
         provider: String,
         lyricsId: String,
     ) = databaseDao.isLyricsDeleted(videoId, provider, lyricsId)
+
+    fun getPendingDownloads() = databaseDao.getPendingDownloads()
+
+    suspend fun getPendingDownloadsByReason(reason: Int) = databaseDao.getPendingDownloadsByReason(reason)
+
+    suspend fun insertPendingDownload(download: PendingDownloadEntity) = databaseDao.insertPendingDownload(download)
+
+    suspend fun deletePendingDownload(videoId: String) = databaseDao.deletePendingDownload(videoId)
+
+    suspend fun deletePendingDownloadsByReason(reason: Int) = databaseDao.deletePendingDownloadsByReason(reason)
+
+    suspend fun deleteAllPendingDownloads() = databaseDao.deleteAllPendingDownloads()
 
     fun getBlockedSongs() = databaseDao.getBlockedSongs()
 

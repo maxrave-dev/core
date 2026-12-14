@@ -33,6 +33,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import com.maxrave.ktorext.network.AppNetwork
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -101,6 +102,21 @@ class MpvPlayerAdapter(
     init {
         if (MpvLibrary.INSTANCE == null) {
             Logger.e(TAG, "libmpv not available — playback will fail until mpv is installed.")
+        }
+
+        // A precached track holds the link it was opened with, direct or through StreamRelay as the
+        // settings were then, and keeps using it for every later read: after a change of proxy, Secure
+        // DNS or "Downloaded music only" it is dropped and precached again under the new settings.
+        coroutineScope.launch {
+            AppNetwork.settings
+                .map { Triple(it.proxy, it.dohUrl, it.offlineOnly) }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    cancelPrecaching()
+                    clearPrecacheExceptCurrentInternal()
+                    triggerPrecachingInternal()
+                }
         }
 
         // Load crossfade settings
@@ -1419,6 +1435,12 @@ class MpvPlayerAdapter(
         }
     }
 
+    override suspend fun readSystemOutputMuted(): Boolean? {
+        // The system's mute keys act on its default device. A device picked here is left to the app's own volume.
+        if (preferredAudioDevice != null) return null
+        return withContext(Dispatchers.IO) { SystemDefaultOutput.readMuted() }
+    }
+
     private suspend fun publishActiveOutput() {
         val key =
             preferredAudioDevice?.let(::audioOutputKey) ?: run {
@@ -1796,8 +1818,11 @@ class MpvPlayerAdapter(
      * always resolves to a single audio URL and never opens a video stream.
      */
     private fun buildPlaybackUrl(source: PlayableSource): String {
-        val audioSlave = source.audioSlaveUrl
-        return if (audioSlave != null) buildEdlUrl(source.url, audioSlave) else source.url
+        // Through StreamRelay while a proxy, Secure DNS or "Downloaded music only" is set; it rewrites
+        // a live playlist so its segments come through it as well.
+        val url = StreamRelay.wrap(source.url)
+        val audioSlave = source.audioSlaveUrl?.let { StreamRelay.wrap(it) }
+        return if (audioSlave != null) buildEdlUrl(url, audioSlave) else url
     }
 
     /**

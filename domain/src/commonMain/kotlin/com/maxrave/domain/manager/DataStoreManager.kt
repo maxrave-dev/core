@@ -150,6 +150,16 @@ interface DataStoreManager {
 
     suspend fun setPreferWordSyncedLyrics(prefer: Boolean)
 
+    /** For a video, YouTube's own transcript first, even with the YouTube source off; the list only when it has none. */
+    val youtubeTranscriptForVideos: Flow<Boolean>
+
+    suspend fun setYoutubeTranscriptForVideos(on: Boolean)
+
+    /** Whether YouTube captions may be ones YouTube generated itself; written ones still come first. */
+    val youtubeAutoCaptions: Flow<Boolean>
+
+    suspend fun setYoutubeAutoCaptions(on: Boolean)
+
     val translationLanguage: Flow<String>
 
     suspend fun setTranslationLanguage(language: String)

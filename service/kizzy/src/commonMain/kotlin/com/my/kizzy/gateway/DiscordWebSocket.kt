@@ -1,5 +1,6 @@
 package com.my.kizzy.gateway
 
+import com.maxrave.ktorext.getEngine
 import com.maxrave.logger.Logger
 import com.my.kizzy.gateway.entities.Heartbeat
 import com.my.kizzy.gateway.entities.Identify.Companion.toIdentifyPayload
@@ -64,7 +65,7 @@ open class DiscordWebSocket(
     private var heartbeatJob: Job? = null
     private var connected = false
     private var client: HttpClient =
-        HttpClient {
+        HttpClient(getEngine()) {
             install(WebSockets)
         }
     private val json =

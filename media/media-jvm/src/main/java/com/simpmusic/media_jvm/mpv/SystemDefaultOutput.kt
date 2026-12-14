@@ -7,6 +7,7 @@ import com.sun.jna.Native
 import com.sun.jna.NativeLibrary
 import com.sun.jna.Platform
 import com.sun.jna.Pointer
+import com.sun.jna.ptr.FloatByReference
 import com.sun.jna.ptr.IntByReference
 import com.sun.jna.ptr.PointerByReference
 import java.util.concurrent.TimeUnit
@@ -24,6 +25,28 @@ internal object SystemDefaultOutput {
 
     @Volatile
     private var failureLogged = false
+
+    @Volatile
+    private var muteFailureLogged = false
+
+    /**
+     * Whether the default output is muted or turned all the way down, for "Pause when muted".
+     *
+     * @return null when the system cannot say, a device with no volume of its own included. Blocks for a
+     *   moment, on Linux for up to two seconds.
+     */
+    fun readMuted(): Boolean? =
+        runCatching {
+            when {
+                Platform.isMac() -> readMacMuted()
+                Platform.isWindows() -> readWindowsMuted()
+                else -> readPulseMuted()
+            }
+        }.onFailure {
+            // Asked every second: once is enough to say that this system has no answer.
+            if (!muteFailureLogged) Logger.w(TAG, "Could not read whether the default output is muted: $it")
+            muteFailureLogged = true
+        }.getOrNull()
 
     /** @return null when the system cannot say. Blocks for a moment, on Linux for up to a second. */
     fun read(): String? =
@@ -61,15 +84,33 @@ internal object SystemDefaultOutput {
         }
     }
 
+    /**
+     * The device's own mute switch first, then its overall volume, which is what the volume keys move. Both
+     * read through AudioObjectGetPropertyData; measured on macOS 27 for the built-in output.
+     */
+    private fun readMacMuted(): Boolean? {
+        val device = IntByReference()
+        if (!audioProperty(SYSTEM_OBJECT, DEFAULT_OUTPUT_DEVICE, Int.SIZE_BYTES, device.pointer)) return null
+        val mute = IntByReference()
+        val muteRead = audioProperty(device.value, DEVICE_MUTE, Int.SIZE_BYTES, mute.pointer, SCOPE_OUTPUT)
+        if (muteRead && mute.value != 0) return true
+        val volume = FloatByReference()
+        if (!audioProperty(device.value, VIRTUAL_MAIN_VOLUME, Float.SIZE_BYTES, volume.pointer, SCOPE_OUTPUT)) {
+            return if (muteRead) false else null
+        }
+        return volume.value <= 0f
+    }
+
     private fun audioProperty(
         objectId: Int,
         selector: Int,
         size: Int,
         into: Pointer,
+        scope: Int = SCOPE_GLOBAL,
     ): Boolean {
         val address = Memory(3L * Int.SIZE_BYTES)
         address.setInt(0, selector)
-        address.setInt(4, SCOPE_GLOBAL)
+        address.setInt(4, scope)
         address.setInt(8, 0)
         val status =
             coreAudio
@@ -82,6 +123,9 @@ internal object SystemDefaultOutput {
     private const val DEFAULT_OUTPUT_DEVICE = 0x644F7574 // 'dOut'
     private const val DEVICE_UID = 0x75696420 // 'uid '
     private const val SCOPE_GLOBAL = 0x676C6F62 // 'glob'
+    private const val SCOPE_OUTPUT = 0x6F757470 // 'outp'
+    private const val DEVICE_MUTE = 0x6D757465 // 'mute', a UInt32
+    private const val VIRTUAL_MAIN_VOLUME = 0x766D7663 // 'vmvc', a Float32 from 0 to 1
     private const val CF_UTF8 = 0x08000100
     private const val UID_BYTES = 1_024L
 
@@ -121,6 +165,44 @@ internal object SystemDefaultOutput {
         }
     }
 
+    /** The default endpoint's IAudioEndpointVolume: its mute, then its master volume, which the volume keys move. */
+    private fun readWindowsMuted(): Boolean? {
+        val ole32 = NativeLibrary.getInstance("ole32")
+        val init = ole32.getFunction("CoInitializeEx").invokeInt(arrayOf(Pointer.NULL, 0))
+        try {
+            val enumerator = PointerByReference()
+            val created =
+                ole32
+                    .getFunction("CoCreateInstance")
+                    .invokeInt(arrayOf(guid(DEVICE_ENUMERATOR_CLASS), Pointer.NULL, CLSCTX_ALL, guid(DEVICE_ENUMERATOR), enumerator))
+            if (created < 0) return null
+            try {
+                val device = PointerByReference()
+                if (comCall(enumerator.value, GET_DEFAULT_AUDIO_ENDPOINT, E_RENDER, E_MULTIMEDIA, device) < 0) return null
+                try {
+                    val volume = PointerByReference()
+                    if (comCall(device.value, ACTIVATE, guid(AUDIO_ENDPOINT_VOLUME), CLSCTX_ALL, Pointer.NULL, volume) < 0) return null
+                    try {
+                        val muted = IntByReference()
+                        val muteRead = comCall(volume.value, GET_MUTE, muted) >= 0
+                        if (muteRead && muted.value != 0) return true
+                        val level = FloatByReference()
+                        if (comCall(volume.value, GET_MASTER_VOLUME_LEVEL_SCALAR, level) < 0) return if (muteRead) false else null
+                        return level.value <= 0f
+                    } finally {
+                        comCall(volume.value, RELEASE)
+                    }
+                } finally {
+                    comCall(device.value, RELEASE)
+                }
+            } finally {
+                comCall(enumerator.value, RELEASE)
+            }
+        } finally {
+            if (init >= 0) ole32.getFunction("CoUninitialize").invokeVoid(emptyArray<Any>())
+        }
+    }
+
     /** Calls method number [index] of a COM object: its first field points at the table of methods. */
     private fun comCall(
         target: Pointer,
@@ -150,11 +232,44 @@ internal object SystemDefaultOutput {
     private const val RELEASE = 2
     private const val GET_DEFAULT_AUDIO_ENDPOINT = 4 // IMMDeviceEnumerator
     private const val GET_ID = 5 // IMMDevice
+    private const val ACTIVATE = 3 // IMMDevice
+
+    // IAudioEndpointVolume, in endpointvolume.idl's order after IUnknown's three.
+    private const val AUDIO_ENDPOINT_VOLUME = "5CDF2C82-841E-4546-9722-0CF74078229A"
+    private const val GET_MASTER_VOLUME_LEVEL_SCALAR = 9
+    private const val GET_MUTE = 15
 
     /** mpv leaves this off the names it lists. */
     private const val ENDPOINT_PREFIX = "{0.0.0.00000000}."
 
     // ---- Linux: PulseAudio, or PipeWire answering for it ----
+
+    /** The default sink's mute, then its volume: muted when every channel is at 0 %. */
+    private fun readPulseMuted(): Boolean? {
+        val mute = pactl("get-sink-mute", "@DEFAULT_SINK@") ?: return null
+        if (mute.trim().endsWith("yes")) return true
+        val volume = pactl("get-sink-volume", "@DEFAULT_SINK@") ?: return false
+        val channels = PERCENT.findAll(volume).map { it.groupValues[1].toInt() }.toList()
+        return channels.isNotEmpty() && channels.all { it == 0 }
+    }
+
+    /** "Mute: yes" and "no" are translated, so pactl runs in the C locale. */
+    private fun pactl(vararg args: String): String? {
+        val builder = ProcessBuilder("pactl", *args).redirectErrorStream(false)
+        builder.environment().apply {
+            put("LC_ALL", "C")
+            remove("LANGUAGE")
+        }
+        val process = builder.start()
+        return try {
+            if (!process.waitFor(PACTL_TIMEOUT_MS, TimeUnit.MILLISECONDS) || process.exitValue() != 0) return null
+            process.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            process.destroyForcibly()
+        }
+    }
+
+    private val PERCENT = Regex("""(\d+)%""")
 
     private fun readPulse(): String? {
         val process = ProcessBuilder("pactl", "get-default-sink").redirectErrorStream(false).start()

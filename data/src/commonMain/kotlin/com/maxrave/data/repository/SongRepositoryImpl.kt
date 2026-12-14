@@ -58,6 +58,10 @@ import kotlinx.datetime.minus
 import kotlinx.datetime.toInstant
 import org.koin.mp.KoinPlatform.getKoin
 import kotlin.math.pow
+import com.maxrave.ktorext.network.AppNetwork
+import com.maxrave.data.network.isOnMeteredNetwork
+import com.maxrave.domain.data.entities.PendingDownloadEntity
+import kotlin.time.Clock
 
 private const val TAG = "SongRepositoryImpl"
 private const val COMMENTS_TAG = "Comments"
@@ -141,8 +145,41 @@ internal class SongRepositoryImpl(
             pending.size
         }
 
+    override fun getPendingDownloads(): Flow<List<PendingDownloadEntity>> = localDataSource.getPendingDownloads()
+
+    override suspend fun getPendingDownloads(reason: Int): List<PendingDownloadEntity> =
+        withContext(Dispatchers.IO) { localDataSource.getPendingDownloadsByReason(reason) }
+
+    override suspend fun setPendingDownload(
+        videoId: String,
+        reason: Int,
+        title: String?,
+        thumbnail: String?,
+    ) = withContext(Dispatchers.IO) {
+        val song = localDataSource.getSong(videoId)
+        localDataSource.insertPendingDownload(
+            PendingDownloadEntity(
+                videoId = videoId,
+                reason = reason,
+                title = title ?: song?.title.orEmpty(),
+                thumbnail = thumbnail ?: song?.thumbnails,
+                updatedAt = Clock.System.now().toEpochMilliseconds(),
+            ),
+        )
+    }
+
+    override suspend fun clearPendingDownload(videoId: String) =
+        withContext(Dispatchers.IO) { localDataSource.deletePendingDownload(videoId) }
+
+    override suspend fun clearPendingDownloads(reason: Int?) =
+        withContext(Dispatchers.IO) {
+            if (reason == null) localDataSource.deleteAllPendingDownloads() else localDataSource.deletePendingDownloadsByReason(reason)
+        }
+
     override suspend fun runSmartDownloads(count: Int): Int =
         withContext(Dispatchers.IO) {
+            // Downloaded music only holds every automatic download, Smart downloads' removals included.
+            if (AppNetwork.current.offlineOnly) return@withContext 0
             val mark = SongEntity.SMART_DOWNLOAD
             var queued = 0
             try {
@@ -157,6 +194,11 @@ internal class SongRepositoryImpl(
                 val nowTime = now()
                 val since = LocalDateTime(nowTime.date.minus(SMART_DOWNLOADS_WINDOW_DAYS, DateTimeUnit.DAY), nowTime.time)
                 val top = mutableListOf<SongEntity>()
+                // Paused, failed or queued downloads the user started (Pause all leaves them not downloaded).
+                val waiting =
+                    listOf(PendingDownloadEntity.PAUSED, PendingDownloadEntity.FAILED, PendingDownloadEntity.QUEUED)
+                        .flatMap { reason -> localDataSource.getPendingDownloadsByReason(reason) }
+                        .mapTo(HashSet()) { it.videoId }
                 for (videoId in rankBySmartDownloadScore(localDataSource.getSongPlaysSince(since), nowTime)) {
                     if (top.size >= count) break
                     val song = localDataSource.getSong(videoId) ?: continue
@@ -165,10 +207,15 @@ internal class SongRepositoryImpl(
                     if (!MusicVideoType.isAudio(song.videoType) || song.isLive) continue
                     // Downloaded or downloading without the mark: the user downloaded it themselves.
                     if (song.downloadState != DownloadState.STATE_NOT_DOWNLOADED && song.category != mark) continue
+                    // Waiting for the user's Resume or Retry without the mark: theirs as well, never claimed.
+                    if (song.category != mark && song.videoId in waiting) continue
                     top += song
                 }
 
                 top.filter { it.downloadState == DownloadState.STATE_NOT_DOWNLOADED }.forEach { song ->
+                    // Downloaded music only or mobile data can come on mid-pass: the pass ends here,
+                    // before it removes anything, so no download goes for one that cannot come in.
+                    if (AppNetwork.current.offlineOnly || isOnMeteredNetwork()) return@withContext queued
                     // No row updated means the song was deleted meanwhile, and its file would belong to no row.
                     if (localDataSource.updateSongCategory(song.videoId, mark) > 0) {
                         downloadHandler.downloadTrack(song.videoId, song.title, song.thumbnails.orEmpty())
@@ -176,6 +223,8 @@ internal class SongRepositoryImpl(
                     }
                 }
 
+                // Checked once more before removing: the downloads above may all have been in place already.
+                if (AppNetwork.current.offlineOnly || isOnMeteredNetwork()) return@withContext queued
                 // FIFO: the oldest marked download goes first, but never one still in today's top.
                 val keep = top.mapTo(HashSet()) { it.videoId }
                 val marked = localDataSource.getSongsByCategory(mark)
@@ -347,7 +396,8 @@ internal class SongRepositoryImpl(
         likeStatus: Int,
     ) = withContext(Dispatchers.Main) {
         localDataSource.updateLiked(likeStatus, videoId)
-        if (likeStatus == 1 && dataStoreManager.autoDownloadLikedSongs.first() == TRUE) {
+        // Downloaded music only pauses every automatic download until it is turned off.
+        if (likeStatus == 1 && dataStoreManager.autoDownloadLikedSongs.first() == TRUE && !AppNetwork.current.offlineOnly) {
             val song = localDataSource.getSong(videoId)
             if (song != null && song.downloadState != DownloadState.STATE_DOWNLOADED) {
                 Logger.d(TAG, "Auto-downloading liked song: $videoId")

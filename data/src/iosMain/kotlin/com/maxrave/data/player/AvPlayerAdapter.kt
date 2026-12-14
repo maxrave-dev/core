@@ -11,7 +11,9 @@ import com.maxrave.data.player.engine.EngineDeck
 import com.maxrave.data.player.engine.FileByteSource
 import com.maxrave.domain.data.player.*
 import com.maxrave.domain.extension.isVideo
+import com.maxrave.data.network.isOnMeteredNetwork
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.manager.NetworkPrefs
 import com.maxrave.domain.mediaservice.automix.TransitionPlan
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
@@ -36,6 +38,7 @@ import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.time.TimeSource
+import com.maxrave.common.ITAG
 
 /**
  * The iOS player. Songs play through AVAudioEngine: two [EngineDeck]s, so a crossfade runs both at once,
@@ -127,6 +130,9 @@ class AvPlayerAdapter internal constructor(
         videoPlayer.automaticallyWaitsToMinimizeStalling = true
         // AirPlay as an audio route, streamed from here: the tap (EQ, 8D) only runs on-device.
         videoPlayer.allowsExternalPlayback = false
+        // A player whose video is on screen is paused by default when the app leaves it (screen locked,
+        // another app opened). This one also carries the sound, which goes on as on Android.
+        videoPlayer.audiovisualBackgroundPlaybackPolicy = AVPlayerAudiovisualBackgroundPlaybackPolicyContinuesIfPossible
         host.onConfigurationChange = {
             publishOutputs()
             // iOS stopped the engine for a new route or sample rate. A moment later, so that a pause for
@@ -431,11 +437,15 @@ class AvPlayerAdapter internal constructor(
                 null
             } else {
                 withContext(Dispatchers.IO) {
-                    streams.getStream(dataStore, id, false, false, audioMimeType = "audio/mp4").filterNotNull().firstOrNull()
+                    // A track partly cached keeps the quality its bytes were stored in, whatever the network is now.
+                    val keepItag = cache.partialItag(id)?.takeIf { it !in ITAG.VIDEO }
+                    streams.getStream(dataStore, id, false, false, audioMimeType = "audio/mp4", keepItag = keepItag).filterNotNull().firstOrNull()
                 }
             }
         if (audio != null && !audio.contains(".m3u8")) {
-            val url = NSURL.URLWithString(audio) ?: error("Invalid stream URL")
+            // The engine reads through the app's own session; the URL is only for AVPlayer's fallback,
+            // so it goes through IosStreamRelay like every URL AVPlayer opens.
+            val url = NSURL.URLWithString(IosStreamRelay.wrap(audio)) ?: error("Invalid stream URL")
             return PlaybackSource.Engine(cache.openReader(id, audio), url)
         }
         // HLS combines audio/video in a format AVFoundation can decode without the separate
@@ -444,8 +454,17 @@ class AvPlayerAdapter internal constructor(
             audio ?: withContext(Dispatchers.IO) {
                 streams.getStream(dataStore, id, false, wantsVideo, muxed = true).filterNotNull().firstOrNull()
             }
-        val url = muxed?.let { NSURL.URLWithString(it) } ?: error("No playable stream was returned")
-        return PlaybackSource.Video(AVPlayerItem.playerItemWithURL(url))
+        val url = muxed?.let { NSURL.URLWithString(IosStreamRelay.wrap(it)) } ?: error("No playable stream was returned")
+        val item = AVPlayerItem.playerItemWithURL(url)
+        if (wantsVideo) {
+            // The HLS playlist lists every resolution and AVPlayer picks among them, so the Media quality
+            // choice for this network is applied as its ceiling.
+            val label =
+                dataStore.getString(NetworkPrefs.MOBILE_VIDEO_QUALITY).first()?.takeIf { isOnMeteredNetwork() && it.isNotEmpty() }
+                    ?: dataStore.videoQuality.first()
+            videoSquare(label)?.let { item.preferredMaximumResolution = it }
+        }
+        return PlaybackSource.Video(item)
     }
 
     /** What AVPlayer plays when the engine cannot read [source]; a file gets the duration repair AVFoundation needs. */
@@ -580,7 +599,10 @@ class AvPlayerAdapter internal constructor(
         if (LiveStreamRegistry.isLive(next.mediaId) || downloadedAudio(next.mediaId) != null) return
         if (cache.completeFile(next.mediaId) != null) return
         scope.launch(Dispatchers.IO) {
-            val url = streams.getStream(dataStore, next.mediaId, false, false, audioMimeType = "audio/mp4").filterNotNull().firstOrNull()
+            // A prefetch already part way keeps its quality, as playback does: the cache goes on from
+            // where it stopped, so the new link must be the same stream.
+            val keepItag = cache.partialItag(next.mediaId)?.takeIf { it !in ITAG.VIDEO }
+            val url = streams.getStream(dataStore, next.mediaId, false, false, audioMimeType = "audio/mp4", keepItag = keepItag).filterNotNull().firstOrNull()
             if (url != null && !url.contains(".m3u8")) cache.prefetch(next.mediaId, url)
         }
     }
@@ -1281,4 +1303,14 @@ class AvPlayerAdapter internal constructor(
         const val WAVEFORM_ATTEMPTS = 40
         const val WAVEFORM_RETRY_MS = 500L
     }
+}
+
+/**
+ * The ceiling for a "1080p" / "720p" / "360p" label: a square whose side is that height's 16:9 width,
+ * so a landscape video stops at that height and a portrait one at the same long side.
+ */
+private fun videoSquare(label: String): kotlinx.cinterop.CValue<platform.CoreGraphics.CGSize>? {
+    val height = label.removeSuffix("p").toIntOrNull() ?: return null
+    val side = height * 16.0 / 9.0
+    return platform.CoreGraphics.CGSizeMake(side, side)
 }

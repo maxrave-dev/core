@@ -56,6 +56,7 @@ import com.maxrave.domain.extension.now
 import com.maxrave.domain.utils.LIVE_RESULT_TYPE
 import kotlinx.coroutines.flow.Flow
 import kotlinx.datetime.LocalDateTime
+import com.maxrave.domain.data.entities.PendingDownloadEntity
 
 /**
  * The album name older builds stored when they could not find a real one.
@@ -633,6 +634,18 @@ interface DatabaseDao {
         downloadedAt: LocalDateTime? = if (downloadState == 3) now() else null,
     )
 
+    /**
+     * The song list of a playlist that is still downloaded (or downloading), and nothing else in its row,
+     * so liked or a download removed meanwhile is never written back. Returns the rows changed: 0 once its
+     * download is removed.
+     */
+    @Query("UPDATE playlist SET tracks = :tracks, trackCount = :trackCount WHERE id = :playlistId AND downloadState != 0")
+    suspend fun updateDownloadedPlaylistTracks(
+        playlistId: String,
+        tracks: String,
+        trackCount: Int,
+    ): Int
+
     @Query("SELECT * FROM playlist WHERE downloadState = 3 ORDER BY downloadedAt DESC LIMIT :limit OFFSET :offset")
     suspend fun getDownloadedPlaylists(
         limit: Int,
@@ -787,6 +800,25 @@ interface DatabaseDao {
 
     @Query("SELECT * FROM lyrics WHERE videoId = :videoId")
     suspend fun getLyrics(videoId: String): LyricsEntity?
+
+    // Downloads paused or failed, waiting for Resume or Retry, oldest first
+    @Query("SELECT * FROM pending_download ORDER BY updatedAt")
+    fun getPendingDownloads(): Flow<List<PendingDownloadEntity>>
+
+    @Query("SELECT * FROM pending_download WHERE reason = :reason ORDER BY updatedAt")
+    suspend fun getPendingDownloadsByReason(reason: Int): List<PendingDownloadEntity>
+
+    @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
+    suspend fun insertPendingDownload(download: PendingDownloadEntity)
+
+    @Query("DELETE FROM pending_download WHERE videoId = :videoId")
+    suspend fun deletePendingDownload(videoId: String)
+
+    @Query("DELETE FROM pending_download WHERE reason = :reason")
+    suspend fun deletePendingDownloadsByReason(reason: Int)
+
+    @Query("DELETE FROM pending_download")
+    suspend fun deleteAllPendingDownloads()
 
     // Blocked songs and artists, newest first
     @Query("SELECT * FROM blocked_song ORDER BY blockedAt DESC")

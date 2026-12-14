@@ -42,6 +42,7 @@ import com.maxrave.domain.data.entities.YourYouTubePlaylistList
 import com.maxrave.domain.data.entities.analytics.EventArtistEntity
 import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
 import com.maxrave.domain.data.entities.sync.SyncChangeEntity
+import com.maxrave.domain.data.entities.PendingDownloadEntity
 
 @Database(
     entities = [
@@ -53,9 +54,9 @@ import com.maxrave.domain.data.entities.sync.SyncChangeEntity
         AutoEqEntryEntity::class, AutoEqIndexMetaEntity::class, AutoEqCurveEntity::class,
         ArtistMotionEntity::class, SyncChangeEntity::class, DeletedLyricsEntity::class,
         BlockedSongEntity::class, BlockedArtistEntity::class, PlaybackPositionEntity::class, RecognizedSongEntity::class,
-        EqualizerPresetEntity::class, EqualizerOutputEntity::class,
+        EqualizerPresetEntity::class, EqualizerOutputEntity::class, PendingDownloadEntity::class,
     ],
-    version = 32,
+    version = 33,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3), AutoMigration(
@@ -132,6 +133,11 @@ import com.maxrave.domain.data.entities.sync.SyncChangeEntity
         AutoMigration(31, 32),
         AutoMigration(30, 32),
         AutoMigration(29, 32),
+        // 33 adds pending_download, the downloads paused or failed until Resume or Retry. One new table and nothing else.
+        AutoMigration(32, 33),
+        AutoMigration(31, 33),
+        AutoMigration(30, 33),
+        AutoMigration(29, 33),
     ],
 )
 @ConstructedBy(MusicDatabaseConstructor::class)

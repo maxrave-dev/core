@@ -13,6 +13,7 @@ import dev.maxrave.pipepipe.extractor.exceptions.ReCaptchaException
 import dev.maxrave.pipepipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager
 import io.ktor.http.URLBuilder
 import io.ktor.http.parseQueryString
+import com.maxrave.ktorext.network.applyAppNetwork
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
@@ -24,6 +25,7 @@ class NewPipeDownloaderImpl(
     private val client =
         OkHttpClient
             .Builder()
+            .applyAppNetwork()
             .proxy(proxy)
             .build()
 

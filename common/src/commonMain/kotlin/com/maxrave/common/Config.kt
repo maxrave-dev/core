@@ -311,6 +311,31 @@ object ITAG {
             AUDIO_AAC_HIGH -> AUDIO_OPUS_HIGH
             else -> null
         }
+
+    /** HE-AAC ~48 kbps, adaptive audio: the AAC step for "Low" where only AAC can be decoded (iOS). */
+    const val AUDIO_AAC_LOW: Int = 139
+
+    /** AAC-LC ~128 kbps, adaptive audio: the AAC step for "Medium" where only AAC can be decoded (iOS). */
+    const val AUDIO_AAC_MEDIUM: Int = 140
+
+    /**
+     * The AAC rendition of the step an audio itag stands for, for a player that decodes AAC only
+     * (AVFoundation). Not part of [AUDIO]: Android and Desktop never ask for these.
+     */
+    fun aacStepOf(itag: Int): Int =
+        when (itag) {
+            AUDIO_OPUS_LOW, AUDIO_AAC_LOW -> AUDIO_AAC_LOW
+            AUDIO_OPUS_MEDIUM, AUDIO_AAC_MEDIUM -> AUDIO_AAC_MEDIUM
+            else -> AUDIO_AAC_HIGH
+        }
+
+    /** The nominal rate of an AAC step from [aacStepOf], in kbps. */
+    fun aacKbpsOf(itag: Int): Int =
+        when (aacStepOf(itag)) {
+            AUDIO_AAC_LOW -> 48
+            AUDIO_AAC_MEDIUM -> 128
+            else -> 256
+        }
 }
 
 object QUALITY {

@@ -524,6 +524,28 @@ internal class DataStoreManagerImpl(
         }
     }
 
+    override val youtubeTranscriptForVideos: Flow<Boolean> =
+        settingsDataStore.data.map { preferences -> preferences[LYRICS_YOUTUBE_TRANSCRIPT_FOR_VIDEOS] == TRUE }.distinctUntilChanged()
+
+    override suspend fun setYoutubeTranscriptForVideos(on: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[LYRICS_YOUTUBE_TRANSCRIPT_FOR_VIDEOS] = if (on) TRUE else FALSE
+            }
+        }
+    }
+
+    override val youtubeAutoCaptions: Flow<Boolean> =
+        settingsDataStore.data.map { preferences -> preferences[LYRICS_YOUTUBE_AUTO_CAPTIONS] == TRUE }.distinctUntilChanged()
+
+    override suspend fun setYoutubeAutoCaptions(on: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[LYRICS_YOUTUBE_AUTO_CAPTIONS] = if (on) TRUE else FALSE
+            }
+        }
+    }
+
     override val translationLanguage =
         settingsDataStore.data.map { preferences ->
             val languageValue = language.first()
@@ -2091,6 +2113,8 @@ internal class DataStoreManagerImpl(
         val LYRICS_PROVIDER = stringPreferencesKey("lyrics_provider")
         val LYRICS_SOURCES = stringPreferencesKey("lyrics_sources")
         val LYRICS_PREFER_WORD_SYNC = stringPreferencesKey("lyrics_prefer_word_sync")
+        val LYRICS_YOUTUBE_TRANSCRIPT_FOR_VIDEOS = stringPreferencesKey("lyrics_youtube_transcript_for_videos")
+        val LYRICS_YOUTUBE_AUTO_CAPTIONS = stringPreferencesKey("lyrics_youtube_auto_captions")
         val TRANSLATION_LANGUAGE = stringPreferencesKey("translation_language")
         val USE_TRANSLATION_LANGUAGE = stringPreferencesKey("use_translation_language")
 

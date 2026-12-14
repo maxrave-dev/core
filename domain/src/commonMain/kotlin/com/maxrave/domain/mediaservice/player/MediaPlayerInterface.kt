@@ -243,6 +243,13 @@ interface MediaPlayerInterface {
         get() = NO_ACTIVE_OUTPUT
 
     /**
+     * Whether the computer's own output is muted or turned all the way down, for "Pause when muted"; null when
+     * that cannot be told. Nothing reports a change, so the caller asks again. Only Desktop answers: the Android
+     * and iOS handlers read the device volume themselves.
+     */
+    suspend fun readSystemOutputMuted(): Boolean? = null
+
+    /**
      * Route playback to the output with [id], or back to the system's own choice when [id] is null.
      *
      * This routes THIS player, not the whole device: a call keeps ringing on the speaker and other

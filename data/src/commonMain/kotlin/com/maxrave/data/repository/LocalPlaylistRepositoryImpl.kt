@@ -48,9 +48,14 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDateTime
+import com.maxrave.domain.mediaservice.handler.DownloadHandler
+import org.koin.mp.KoinPlatform.getKoin
+import com.maxrave.ktorext.network.AppNetwork
+import com.maxrave.domain.utils.isLive
 
 private const val TAG = "LocalPlaylistRepositoryImpl"
 
@@ -58,6 +63,7 @@ internal class LocalPlaylistRepositoryImpl(
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
 ) : LocalPlaylistRepository {
+    private val downloadHandler: DownloadHandler by lazy { getKoin().get() }
     override fun getLocalPlaylist(id: Long) =
         wrapDataResource {
             localDataSource.getLocalPlaylist(id)
@@ -617,6 +623,24 @@ internal class LocalPlaylistRepositoryImpl(
                     }.onFailure {
                         emit(LocalResource.Error<String>("$errorMessage: ${it.message}"))
                     }
+            }
+
+            // A downloaded playlist downloads what is added to it here, mobile data included: the user
+            // just asked for it. Downloaded music only holds it back like every automatic download.
+            // Last, after YouTube has the song: Desktop waits here for the whole download, and a
+            // download service Android refuses to start must not cost the YouTube update.
+            if ((localPlaylist.downloadState == DownloadState.STATE_DOWNLOADED || localPlaylist.downloadState == DownloadState.STATE_DOWNLOADING) &&
+                !AppNetwork.current.offlineOnly
+            ) {
+                try {
+                    localDataSource.getSong(song.videoId)?.takeIf { it.downloadState == DownloadState.STATE_NOT_DOWNLOADED && !it.isLive }?.let {
+                        downloadHandler.downloadTrack(it.videoId, it.title, it.thumbnails.orEmpty())
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    Logger.w(TAG, "Download of a song added to a downloaded playlist did not start: ${e.message}")
+                }
             }
         }.flowOn(Dispatchers.IO)
 
