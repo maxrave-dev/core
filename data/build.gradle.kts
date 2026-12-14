@@ -84,6 +84,8 @@ kotlin {
                 // application id (only Full builds do).
                 implementation(projects.discord)
                 implementation(projects.listenTogether)
+                // SimpMusic Connect's relay client and keys live beside the other paired transports.
+                implementation(projects.loginSync)
                 // ListenBrainz needs no app secret, so every build carries it.
                 implementation(projects.listenbrainz)
 
