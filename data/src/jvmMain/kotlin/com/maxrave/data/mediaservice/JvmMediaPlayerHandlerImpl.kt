@@ -509,7 +509,9 @@ class JvmMediaPlayerHandlerImpl(
                     return@collectLatest
                 }
                 while (true) {
-                    systemOutputMuted = player.readSystemOutputMuted() == true
+                    // Keep last known mute state on transient pactl failure/timeout (null)
+                    // rather than coercing null to false and spuriously unpausing playback.
+                    player.readSystemOutputMuted()?.let { systemOutputMuted = it }
                     pauseWhenMuted.onVolume(muted = player.volume <= 0f || systemOutputMuted)
                     delay(SYSTEM_VOLUME_POLL_MS)
                 }

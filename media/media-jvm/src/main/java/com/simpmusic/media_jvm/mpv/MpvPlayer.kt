@@ -319,9 +319,9 @@ class MpvPlayer private constructor(
             option(
                 "stream-lavf-o",
                 if (liveStream) {
-                    "reconnect=1,reconnect_delay_max=30"
+                    "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=30"
                 } else {
-                    "reconnect=1,reconnect_streamed=1,reconnect_delay_max=30"
+                    "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=30"
                 },
             )
 
