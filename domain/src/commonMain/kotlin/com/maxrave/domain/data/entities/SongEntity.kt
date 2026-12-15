@@ -3,6 +3,7 @@ package com.maxrave.domain.data.entities
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.maxrave.domain.data.entities.DownloadState.STATE_NOT_DOWNLOADED
+import com.maxrave.domain.data.model.genre.SongGenre
 import com.maxrave.domain.data.type.RecentlyType
 import com.maxrave.domain.extension.now
 import kotlinx.datetime.LocalDateTime
@@ -37,6 +38,11 @@ data class SongEntity(
     val inLibrary: LocalDateTime = now(),
     val canvasUrl: String? = null,
     val canvasThumbUrl: String? = null,
+    /**
+     * YouTube Music's genre chips for this song (database 34). Null: never asked. Empty: asked, and
+     * YouTube tags none. Written only by `SongGenreFetcher`; kept last so no constructor call moves.
+     */
+    val genres: List<SongGenre>? = null,
 ) : RecentlyType {
     override fun objectType(): RecentlyType.Type = RecentlyType.Type.SONG
 

@@ -28,6 +28,11 @@ data class AnalyticsPeriodStats(
     /** Plays whose album carried a usable year — the decade chart's real denominator. */
     val datedPlays: Int = 0,
     val fingerprint: ListeningFingerprint = ListeningFingerprint(),
+    /** Listening sessions in the span, see [listeningSessions]: a break over 30 minutes starts a new one. */
+    val sessions: Int = 0,
+    val longestSessionSeconds: Long = 0,
+    /** The day the longest session started on. */
+    val longestSessionDay: LocalDate? = null,
 ) {
     /** Plays per day over the days that had any, not over the calendar span. */
     val playsPerActiveDay: Int

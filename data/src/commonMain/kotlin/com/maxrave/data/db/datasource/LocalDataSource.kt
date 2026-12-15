@@ -1,5 +1,6 @@
 package com.maxrave.data.db.datasource
 
+import com.maxrave.domain.data.model.genre.SongGenre
 import com.maxrave.data.db.Converters
 import DatabaseDao
 import com.maxrave.data.db.MusicDatabase
@@ -188,6 +189,11 @@ internal class LocalDataSource(
     suspend fun clearCategoryFromLiked(category: String) = databaseDao.clearCategoryFromLiked(category)
 
     fun getSongAsFlow(videoId: String) = databaseDao.getSongAsFlow(videoId)
+
+    suspend fun updateSongGenres(
+        videoId: String,
+        genres: List<SongGenre>,
+    ) = databaseDao.updateSongGenres(videoId, genres)
 
     /**
      * Every path that stores a track funnels through here — playback, playlist browsing, the

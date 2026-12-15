@@ -3,6 +3,7 @@ package com.maxrave.data.db
 import androidx.room.ProvidedTypeConverter
 import androidx.room.TypeConverter
 import com.maxrave.domain.data.model.browse.album.Track
+import com.maxrave.domain.data.model.genre.SongGenre
 import com.maxrave.domain.data.model.metadata.Line
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
@@ -33,6 +34,18 @@ class Converters {
 
     @TypeConverter
     fun fromArrayList(list: List<String>?): String? = list?.let { json.encodeToString(it) }
+
+    @TypeConverter
+    fun fromStringToSongGenres(value: String?): List<SongGenre>? =
+        try {
+            value?.let { json.decodeFromString<List<SongGenre>>(it) }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        }
+
+    @TypeConverter
+    fun fromSongGenres(list: List<SongGenre>?): String? = list?.let { json.encodeToString(it) }
 
     @TypeConverter
     fun fromStringToListTrack(value: String?): List<Track>? =

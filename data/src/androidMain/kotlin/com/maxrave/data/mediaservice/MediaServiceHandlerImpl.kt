@@ -706,6 +706,8 @@ internal class MediaServiceHandlerImpl(
                                     ),
                             )
                         }
+                        // Genres for Analytics and the Info sheet, asked once per song (database 34).
+                        songRepository.requestGenres(songEntity.videoId, songEntity.genres)
                         updateDiscordRpc(songEntity)
                         // Launched separately: "now playing" is a network round trip, and this job
                         // still has the rest of the track state to publish.
@@ -733,6 +735,8 @@ internal class MediaServiceHandlerImpl(
                                 songEntity = songEntity,
                             )
                         }
+                        // A row just inserted has never been asked for its genres.
+                        songRepository.requestGenres(songEntity.videoId, null)
                         updateDiscordRpc(songEntity)
                         // Launched separately: "now playing" is a network round trip, and this job
                         // still has the rest of the track state to publish.
@@ -1462,13 +1466,15 @@ internal class MediaServiceHandlerImpl(
         // Separate local and remote data
         // Local Add Prefix to PlaylistID to differentiate between local and remote
         // Local: LC-PlaylistID
-        val playlistId = _queueData.value.data.playlistId ?: return
+        // A list the app builds itself (Your top tracks, Favorites, Downloaded, Most played…) has no id:
+        // it has no next page, but Endless queue still carries it on with the radio of its last track.
+        val playlistId = _queueData.value.data.playlistId
         Logger.w("Check loadMore", playlistId.toString())
         val continuation = _queueData.value.data.continuation
         // Downloaded music only: nothing more can come from YouTube. A local playlist still pages from the database.
-        if (AppNetwork.current.offlineOnly && !(continuation != null && playlistId.startsWith(LOCAL_PLAYLIST_ID))) return
+        if (AppNetwork.current.offlineOnly && !(continuation != null && playlistId?.startsWith(LOCAL_PLAYLIST_ID) == true)) return
         Logger.w("Check loadMore", continuation.toString())
-        if (continuation != null) {
+        if (continuation != null && playlistId != null) {
             if (playlistId.startsWith(LOCAL_PLAYLIST_ID)) {
                 coroutineScope.launch {
                     _queueData.update {

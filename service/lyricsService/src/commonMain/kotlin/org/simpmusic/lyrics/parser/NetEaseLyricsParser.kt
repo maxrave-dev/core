@@ -15,7 +15,15 @@ internal fun parseNetEaseWords(text: String): List<SungLine> =
                 val end = stamps.getOrNull(index + 1)?.range?.first ?: raw.length
                 TimedPiece(stamp.groupValues[1].toLongOrNull() ?: start, raw.substring(stamp.range.last + 1, end))
             }
-        SungLine(start, start + length, pieces)
+        // NetEase's line can run on to the next one, the pause after it included, and the reader would keep
+        // lighting the last word through the whole pause. The sung pieces say where the singing stops: the
+        // latest start plus length among them (a closing bracket may come last with no length of its own).
+        val sungEnd =
+            pieces.indices
+                .filter { pieces[it].text.isNotBlank() }
+                .mapNotNull { i -> stamps[i].groupValues[2].toLongOrNull()?.let { pieces[i].startMs + it } }
+                .maxOrNull()
+        SungLine(start, sungLineEnd(start, start + length, sungEnd), pieces)
     }
 
 /**
@@ -40,5 +48,5 @@ internal fun parseNetEaseLines(text: String): List<SungLine> =
         }.sortedBy { it.startMs }
 
 private val YRC_LINE = Regex("^\\[(\\d+),(\\d+)\\]")
-private val YRC_STAMP = Regex("\\((\\d+),\\d+,-?\\d+\\)")
+private val YRC_STAMP = Regex("\\((\\d+),(\\d+),-?\\d+\\)")
 private val LRC_STAMP = Regex("\\[(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?(?:-\\d+)?\\]")

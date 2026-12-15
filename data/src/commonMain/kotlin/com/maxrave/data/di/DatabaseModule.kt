@@ -14,6 +14,7 @@ import com.maxrave.data.librarysync.SyncChangeRecorder
 import com.maxrave.data.librarysync.SyncPrefs
 import com.maxrave.data.librarysync.createLibrarySyncDataStore
 import com.maxrave.data.radio.AiArtistFilter
+import com.maxrave.data.genre.SongGenreFetcher
 import com.maxrave.data.db.datasource.AnalyticsDatasource
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.db.getDatabaseBuilder
@@ -83,6 +84,11 @@ val databaseModule =
         // AiSList, cached in its own file outside the settings backup (see AiArtistFilter).
         single(createdAtStart = true) {
             AiArtistFilter(get<YouTube>(), get<DataStoreManager>(), createLocalDataStore("ai_artist_list"))
+        }
+
+        // The one place genres are looked up and stored (song.genres, database 34).
+        single {
+            SongGenreFetcher(get<LocalDataSource>(), get<YouTube>(), get<DataStoreManager>())
         }
 
         single(createdAtStart = true) {

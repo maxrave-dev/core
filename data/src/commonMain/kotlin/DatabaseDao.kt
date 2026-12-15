@@ -41,6 +41,8 @@ import com.maxrave.domain.data.entities.YourYouTubePlaylistList
 import com.maxrave.domain.data.entities.analytics.EventArtistEntity
 import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
 import com.maxrave.domain.data.entities.analytics.query.ArtistFirstPlay
+import com.maxrave.domain.data.entities.analytics.query.ArtistListening
+import com.maxrave.domain.data.entities.analytics.query.SongPlaysGenres
 import com.maxrave.domain.data.entities.analytics.query.DecadeCount
 import com.maxrave.domain.data.entities.analytics.query.PlaybackSample
 import com.maxrave.domain.data.entities.analytics.query.SongPlaySample
@@ -49,6 +51,7 @@ import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtist
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtistTime
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedTracks
 import com.maxrave.domain.data.model.blocked.BlockedArtist
+import com.maxrave.domain.data.model.genre.SongGenre
 import com.maxrave.domain.data.model.blocked.BlockedContent
 import com.maxrave.domain.data.type.PlaylistType
 import com.maxrave.domain.data.type.RecentlyType
@@ -261,6 +264,13 @@ interface DatabaseDao {
 
     @Query("SELECT * FROM song WHERE videoId = :videoId")
     fun getSongAsFlow(videoId: String): Flow<SongEntity?>
+
+    /** Stores a song's genres (database 34). Written only by SongGenreFetcher. */
+    @Query("UPDATE song SET genres = :genres WHERE videoId = :videoId")
+    suspend fun updateSongGenres(
+        videoId: String,
+        genres: List<SongGenre>,
+    )
 
     @Query("UPDATE song SET totalPlayTime = totalPlayTime + 1 WHERE videoId = :videoId")
     suspend fun updateTotalPlayTime(videoId: String)
@@ -1703,6 +1713,40 @@ interface DatabaseDao {
         startTimestamp: LocalDateTime,
         endTimestamp: LocalDateTime,
     ): List<PlaybackSample>
+
+    /**
+     * Every song played in the range, with its plays and the genres stored on its row.
+     *
+     * LEFT JOIN, so plays of a song with no row still count in the total; `hasSong` says whether a
+     * row exists for a genre lookup to write to. `genres` goes through the SongGenre converter.
+     */
+    @Query(
+        "SELECT pe.videoId AS videoId, COUNT(*) AS plays, s.videoId IS NOT NULL AS hasSong, s.genres AS genres" +
+            " FROM playback_event pe LEFT JOIN song s ON s.videoId = pe.videoId" +
+            " WHERE pe.timestamp BETWEEN :startTimestamp AND :endTimestamp" +
+            " GROUP BY pe.videoId ORDER BY plays DESC",
+    )
+    suspend fun getSongPlaysWithGenresInRange(
+        startTimestamp: LocalDateTime,
+        endTimestamp: LocalDateTime,
+    ): List<SongPlaysGenres>
+
+    /** One artist's plays, listened seconds and first play, on every device. */
+    @Query(
+        "SELECT COUNT(*) AS plays, COALESCE(SUM(pe.listenedSecond), 0) AS seconds, MIN(ea.timestamp) AS firstPlayed" +
+            " FROM event_artist ea JOIN playback_event pe ON pe.eventId = ea.eventId" +
+            " WHERE ea.channelId = :channelId",
+    )
+    fun getArtistListening(channelId: String): Flow<ArtistListening>
+
+    /** One artist's most played song; null when none was played. */
+    @Query(
+        "SELECT pe.videoId AS videoId, COUNT(*) AS playCount, SUM(pe.listenedSecond) AS totalListeningTime" +
+            " FROM event_artist ea JOIN playback_event pe ON pe.eventId = ea.eventId" +
+            " WHERE ea.channelId = :channelId" +
+            " GROUP BY pe.videoId ORDER BY playCount DESC LIMIT 1",
+    )
+    fun getArtistTopSong(channelId: String): Flow<TopPlayedTracks?>
 
     /**
      * Every play on this device since [from], for the Smart downloads score. Plays synced from another

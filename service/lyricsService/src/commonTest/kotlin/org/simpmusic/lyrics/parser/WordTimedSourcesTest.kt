@@ -58,6 +58,30 @@ class WordTimedSourcesTest {
     }
 
     @Test
+    fun netEaseLineEndsWhenItsLastWordIsSung() {
+        // NetEase's own line runs on to the next one; "paradise" is sung from 2520 for 2340 ms.
+        val line = parseNetEaseWords("[930,3960](930,330,0)We’re (1260,1260,0)on (2520,2340,0)paradise(4860,30,0) ").single()
+        assertEquals(4_860L, line.endMs)
+        // An instrumental after the last word: lit while it is sung, not until the next line.
+        val held = parseNetEaseWords("[60840,15060](60840,1680,0)edge (62520,2010,0)paradise(64530,11370,0) ").single()
+        assertEquals(64_530L, held.endMs)
+        // A mark written last with no length of its own does not cut the word before it short.
+        assertEquals(1_500L, parseNetEaseWords("[1000,5000](1000,500,0)hey(1000,0,0)!").single().endMs)
+    }
+
+    @Test
+    fun kuGouLineEndsWhenItsLastWordIsSung() {
+        assertEquals(2_900L, parseKuGouText("[2000,3000]<0,400,0>first <400,500,0>line").lines.single().endMs)
+    }
+
+    @Test
+    fun aWordThatEndsOutsideItsLineKeepsTheFilesEnd() {
+        // Past the line the file gives, or a word with no length: the file's own end stands.
+        assertEquals(3_000L, parseKuGouText("[2000,1000]<0,400,0>first <400,900,0>line").lines.single().endMs)
+        assertEquals(2_000L, parseNetEaseWords("[1000,1000](1000,0,0)hey").single().endMs)
+    }
+
+    @Test
     fun netEaseLinesReadEveryTimeForm() {
         val lines = parseNetEaseLines("[00:01.50]one\n[00:02.250][00:09.00]again\n[00:00.00-1]zero\n[00:12]whole")
         assertEquals(

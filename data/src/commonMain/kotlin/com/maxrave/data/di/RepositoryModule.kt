@@ -124,7 +124,7 @@ val repositoryModule =
         }
 
         single<SongRepository>(createdAtStart = true) {
-            SongRepositoryImpl(get(), get(), get(), get(), get())
+            SongRepositoryImpl(get(), get(), get(), get(), get(), get())
         }
 
         single<StreamRepository>(createdAtStart = true) {
@@ -136,7 +136,7 @@ val repositoryModule =
         }
 
         single<AnalyticsRepository>(createdAtStart = true) {
-            AnalyticsRepositoryImpl(get())
+            AnalyticsRepositoryImpl(get(), get())
         }
 
         // Lazy: only the taste card in Library asks for it.

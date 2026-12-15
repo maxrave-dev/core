@@ -1,6 +1,7 @@
 package com.maxrave.domain.data.entities.analytics.query
 
 import androidx.room.ColumnInfo
+import com.maxrave.domain.data.model.genre.SongGenre
 import kotlinx.datetime.LocalDateTime
 
 /**
@@ -46,4 +47,25 @@ data class ArtistFirstPlay(
 data class DecadeCount(
     @ColumnInfo(name = "decade") val decade: Int,
     @ColumnInfo(name = "playCount") val playCount: Int,
+)
+
+/**
+ * One song played inside a span: its plays and the genres stored on its `song` row.
+ * [hasSong] is false when no `song` row exists, so there is nothing a genre lookup could write to.
+ */
+data class SongPlaysGenres(
+    @ColumnInfo(name = "videoId") val videoId: String,
+    @ColumnInfo(name = "plays") val plays: Int,
+    @ColumnInfo(name = "hasSong") val hasSong: Boolean,
+    @ColumnInfo(name = "genres") val genres: List<SongGenre>?,
+)
+
+/**
+ * Everything played of one artist, on every device. [firstPlayed] is a `LocalDateTime` for the same
+ * reason as in [PlaybackSample]; it is null when the artist was never played.
+ */
+data class ArtistListening(
+    @ColumnInfo(name = "plays") val plays: Int,
+    @ColumnInfo(name = "seconds") val seconds: Long,
+    @ColumnInfo(name = "firstPlayed") val firstPlayed: LocalDateTime?,
 )

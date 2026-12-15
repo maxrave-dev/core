@@ -56,7 +56,7 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         BlockedSongEntity::class, BlockedArtistEntity::class, PlaybackPositionEntity::class, RecognizedSongEntity::class,
         EqualizerPresetEntity::class, EqualizerOutputEntity::class, PendingDownloadEntity::class,
     ],
-    version = 33,
+    version = 34,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3), AutoMigration(
@@ -138,6 +138,12 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         AutoMigration(31, 33),
         AutoMigration(30, 33),
         AutoMigration(29, 33),
+        // 34 adds song.genres, nullable, nothing else: YouTube Music's genre chips per song, null until looked up.
+        AutoMigration(33, 34),
+        AutoMigration(32, 34),
+        AutoMigration(31, 34),
+        AutoMigration(30, 34),
+        AutoMigration(29, 34),
     ],
 )
 @ConstructedBy(MusicDatabaseConstructor::class)

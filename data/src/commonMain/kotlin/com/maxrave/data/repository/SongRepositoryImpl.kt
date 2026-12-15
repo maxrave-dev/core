@@ -1,5 +1,9 @@
 package com.maxrave.data.repository
 
+import kotlinx.coroutines.flow.distinctUntilChanged
+import com.maxrave.kotlinytmusicscraper.pages.RadioBuilderParser
+import com.maxrave.domain.data.model.genre.SongGenre
+import com.maxrave.data.genre.SongGenreFetcher
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.extension.getFullDataFromDB
@@ -72,7 +76,22 @@ internal class SongRepositoryImpl(
     private val youTube: YouTube,
     private val aiArtistFilter: AiArtistFilter,
     private val blockedContentRepository: BlockedContentRepository,
+    private val genreFetcher: SongGenreFetcher,
 ) : SongRepository {
+    override fun requestGenres(
+        videoId: String,
+        stored: List<SongGenre>?,
+    ) = genreFetcher.requestFromPlayback(videoId, stored)
+
+    override fun getSongGenres(videoId: String): Flow<List<SongGenre>?> =
+        localDataSource.getSongAsFlow(videoId).map { it?.genres }.distinctUntilChanged()
+
+    override suspend fun lookUpGenres(videoId: String): Boolean = genreFetcher.lookUp(videoId) != null
+
+    // One genre seed through the Radio builder's own id builder, so the 13-character `z` rule holds
+    // ("RDATG0k0r0n7E", Electro house, is exactly 13 characters).
+    override fun genreRadioId(genre: SongGenre): String? = RadioBuilderParser.radioId(listOf("RDAT" + genre.id), emptyList())
+
     override fun getAllSongs(limit: Int): Flow<List<SongEntity>> =
         flow {
             emit(localDataSource.getAllSongs(limit))

@@ -52,6 +52,17 @@ private fun Char.isWrittenWithoutSpaces(): Boolean =
         this in 'က'..'႟' ||
         this in 'ក'..'៿'
 
+/**
+ * Where a KuGou or NetEase line ends for the reader, which keeps lighting the last word until then. Both
+ * give every word its own length: the end of the last sung word is used when it falls inside the line
+ * the file gives, the file's own end otherwise.
+ */
+internal fun sungLineEnd(
+    startMs: Long,
+    fileEndMs: Long,
+    sungEndMs: Long?,
+): Long = sungEndMs?.takeIf { it in (startMs + 1)..fileEndMs } ?: fileEndMs
+
 /** One line of a KuGou or NetEase file, before its credits are taken out. */
 internal class SungLine(
     val startMs: Long,

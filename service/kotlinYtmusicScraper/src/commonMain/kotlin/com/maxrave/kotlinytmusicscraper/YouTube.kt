@@ -1375,6 +1375,20 @@ class YouTube {
                 .distinctBy { it.token }
         }
 
+    /**
+     * The genre chips YouTube puts above [videoId]'s radio, for one song. Unlike [radioGenres] a
+     * failed request is a failure, not an empty list, so a lost connection is not stored as
+     * "this song has no genre".
+     */
+    suspend fun songGenres(videoId: String): Result<List<RadioSeed>> =
+        runCatching {
+            RadioBuilderParser.parseGenreChips(
+                Json.parseToJsonElement(
+                    ytMusic.next(WEB_REMIX, videoId, "RDAMVM$videoId", null, null, null).bodyAsText(),
+                ),
+            )
+        }
+
     /** Like, dislike, or undo either: [action] is the token the comment's toolbar carries for it. */
     suspend fun performCommentAction(action: String): Result<Unit> =
         runCatching {
