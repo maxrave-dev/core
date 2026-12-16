@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * The one place that asks YouTube for a song's genres and stores them on its `song` row.
@@ -70,6 +72,8 @@ internal class SongGenreFetcher(
                 return@withContext localDataSource.getSong(videoId)?.genres
             }
             try {
+                // The labels come back in the request's language; it is stored with them.
+                val hl = youTube.locale.hl
                 val chips =
                     youTube.songGenres(videoId).getOrElse { error ->
                         Logger.w(TAG, "Genres for $videoId failed: ${error.message}")
@@ -81,7 +85,7 @@ internal class SongGenreFetcher(
                             chip.token
                                 .removePrefix(RADIO_PREFIX)
                                 .takeIf { it.isNotEmpty() }
-                                ?.let { SongGenre(id = it, label = chip.title) }
+                                ?.let { SongGenre(id = it, label = chip.title, hl = hl) }
                         }.distinctBy { it.id }
                 localDataSource.updateSongGenres(videoId, genres)
                 Logger.d(TAG, "Genres for $videoId: ${genres.size}")
@@ -91,8 +95,14 @@ internal class SongGenreFetcher(
             }
         }
 
+    /** Waits, at most [PENDING_WAIT], for a lookup of [videoId] that is still running; returns at once otherwise. */
+    suspend fun awaitPending(videoId: String) {
+        withTimeoutOrNull(PENDING_WAIT) { inFlight.first { videoId !in it } }
+    }
+
     companion object {
         private const val TAG = "Genres"
+        private val PENDING_WAIT = 20.seconds
         private const val RADIO_PREFIX = "RDAT"
     }
 }

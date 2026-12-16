@@ -40,6 +40,8 @@ private const val TAG = "Scrobbler"
  */
 class Scrobbler(
     private val dataStoreManager: DataStoreManager,
+    /** Called once per play when it becomes a scrobble, whether or not any service is signed in. */
+    private val onListened: (videoId: String) -> Unit = {},
 ) {
     /** Below this a track is never scrobbled, per Last.fm's rules. */
     private val minimumTrackSeconds = 30
@@ -130,6 +132,7 @@ class Scrobbler(
             song = currentSong ?: return
             startedAt = startedAtEpochSeconds
         }
+        onListened(song.videoId)
 
         val pending = song.toPendingScrobble(startedAt)
         coroutineScope {

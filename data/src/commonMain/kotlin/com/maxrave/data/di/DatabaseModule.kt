@@ -14,6 +14,7 @@ import com.maxrave.data.librarysync.SyncChangeRecorder
 import com.maxrave.data.librarysync.SyncPrefs
 import com.maxrave.data.librarysync.createLibrarySyncDataStore
 import com.maxrave.data.radio.AiArtistFilter
+import com.maxrave.data.audioanalysis.AudioAnalysisContributor
 import com.maxrave.data.genre.SongGenreFetcher
 import com.maxrave.data.db.datasource.AnalyticsDatasource
 import com.maxrave.data.db.datasource.LocalDataSource
@@ -89,6 +90,16 @@ val databaseModule =
         // The one place genres are looked up and stored (song.genres, database 34).
         single {
             SongGenreFetcher(get<LocalDataSource>(), get<YouTube>(), get<DataStoreManager>())
+        }
+
+        // Shares a listened song's loudness, length, BPM, key and genres with the lyrics server.
+        single {
+            AudioAnalysisContributor(
+                get<LocalDataSource>(),
+                get<SongGenreFetcher>(),
+                get<SimpMusicLyricsClient>(),
+                get<DataStoreManager>(),
+            )
         }
 
         single(createdAtStart = true) {

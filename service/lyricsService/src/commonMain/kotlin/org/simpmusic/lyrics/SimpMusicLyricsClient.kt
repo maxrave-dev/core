@@ -6,12 +6,14 @@ import com.maxrave.logger.Logger
 import io.ktor.client.call.body
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.isSuccess
 import org.simpmusic.lyrics.am.AMAlbumResource
 import org.simpmusic.lyrics.am.AMSongWithAlbum
 import org.simpmusic.lyrics.am.parseAMHlsVariants
 import org.simpmusic.lyrics.am.pickAMRendition
 import org.simpmusic.lyrics.am.AMArtistResource
 import org.simpmusic.lyrics.am.AMSearchResponse
+import org.simpmusic.lyrics.models.request.AudioAnalysisBody
 import org.simpmusic.lyrics.models.request.DeleteBody
 import org.simpmusic.lyrics.models.request.LyricsBody
 import org.simpmusic.lyrics.models.request.TranslatedLyricsBody
@@ -94,6 +96,16 @@ class SimpMusicLyricsClient {
                     HmacUri.TRANSLATED_HMAC_URI,
                 )
             lyricsService.insertTranslatedLyrics(translatedLyricsBody, hmacTimestamp).bodyOrThrow<TranslatedLyricsResponse>()
+        }
+
+    /** One song's audio analysis; the server merges it into what it holds and answers nothing else. */
+    suspend fun insertAudioAnalysis(audioAnalysisBody: AudioAnalysisBody): Result<Unit> =
+        runCatching {
+            val hmacTimestamp = hmacService.getMacTimestampPair(HmacUri.AUDIO_ANALYSIS_HMAC_URI)
+            val response = lyricsService.insertAudioAnalysis(audioAnalysisBody, hmacTimestamp)
+            if (!response.status.isSuccess()) {
+                throw SimpMusicLyricsApiException(response.status.value, "Audio analysis refused with HTTP ${response.status.value}")
+            }
         }
 
     suspend fun voteLyrics(

@@ -18,4 +18,5 @@ object HmacUri {
     const val TRANSLATED_HMAC_URI = "/v1/translated"
     const val VOTE_HMAC_URI = "/v1/vote"
     const val VOTE_TRANSLATED_HMAC_URI = "/v1/translated/vote"
+    const val AUDIO_ANALYSIS_HMAC_URI = "/v1/audio-analysis"
 }

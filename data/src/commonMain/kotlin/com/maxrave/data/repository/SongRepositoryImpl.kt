@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import com.maxrave.kotlinytmusicscraper.pages.RadioBuilderParser
 import com.maxrave.domain.data.model.genre.SongGenre
 import com.maxrave.data.genre.SongGenreFetcher
+import com.maxrave.data.audioanalysis.AudioAnalysisContributor
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.extension.getFullDataFromDB
@@ -77,7 +78,10 @@ internal class SongRepositoryImpl(
     private val aiArtistFilter: AiArtistFilter,
     private val blockedContentRepository: BlockedContentRepository,
     private val genreFetcher: SongGenreFetcher,
+    private val audioAnalysisContributor: AudioAnalysisContributor,
 ) : SongRepository {
+    override fun contributeAudioAnalysis(videoId: String) = audioAnalysisContributor.contribute(videoId)
+
     override fun requestGenres(
         videoId: String,
         stored: List<SongGenre>?,

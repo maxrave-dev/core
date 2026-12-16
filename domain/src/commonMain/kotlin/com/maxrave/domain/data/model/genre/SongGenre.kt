@@ -14,4 +14,9 @@ import kotlinx.serialization.Serializable
 data class SongGenre(
     val id: String,
     val label: String,
+    /**
+     * The language ([label] is in it) of the request that returned this genre, so the label can be
+     * shared with the lyrics server under the right language. Null for genres stored before it was kept.
+     */
+    val hl: String? = null,
 )
