@@ -11,6 +11,7 @@ import com.maxrave.domain.data.entities.NewFormatEntity
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.mediaService.SponsorSkipSegments
 import com.maxrave.domain.data.player.LiveStreamRegistry
+import com.maxrave.domain.data.player.UnavailableVideoRegistry
 import com.maxrave.domain.extension.isBefore
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.extension.plusSeconds
@@ -18,6 +19,7 @@ import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
+import com.maxrave.kotlinytmusicscraper.extractor.VideoUnavailableException
 import com.maxrave.kotlinytmusicscraper.models.MediaType
 import com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse
 import com.maxrave.logger.Logger
@@ -203,6 +205,7 @@ internal class StreamRepositoryImpl(
                     preferredAudioLanguage = dataStoreManager.preferredAudioLanguage.first(),
                 )
                 .onSuccess { data ->
+                    UnavailableVideoRegistry.recordAvailability(videoId, unavailable = false)
                     val response = data.second
                     val isLive = response.videoDetails?.isLive == true
                     LiveStreamRegistry.recordLiveStatus(videoId, isLive)
@@ -433,6 +436,9 @@ internal class StreamRepositoryImpl(
                 }.onFailure {
                     it.printStackTrace()
                     Logger.e("Stream", "Error: ${it.message}")
+                    // Only a stream that resolves clears the mark: a network error or a cancelled
+                    // lookup says nothing about the video.
+                    if (it is VideoUnavailableException) UnavailableVideoRegistry.recordAvailability(videoId, unavailable = true)
                     emit(null)
                 }
         }.flowOn(Dispatchers.IO)

@@ -7,7 +7,9 @@ import com.maxrave.domain.data.model.radiobuilder.RadioSeed
 import com.maxrave.kotlinytmusicscraper.YouTube.Companion.DEFAULT_VISITOR_DATA
 import com.maxrave.kotlinytmusicscraper.extension.toListFormat
 import com.maxrave.kotlinytmusicscraper.extractor.ExtractSource
+import com.maxrave.kotlinytmusicscraper.extractor.VideoUnavailableException
 import com.maxrave.kotlinytmusicscraper.extractor.contentLengthOf
+import com.maxrave.kotlinytmusicscraper.extractor.namesVideoAsGone
 import com.maxrave.kotlinytmusicscraper.extractor.orderByAudioTrack
 import com.maxrave.kotlinytmusicscraper.models.AccountInfo
 import com.maxrave.kotlinytmusicscraper.models.AlbumItem
@@ -1465,6 +1467,19 @@ class YouTube {
         }
     }
 
+    /** [tempRes]'s playability reason in English: as given when the app language is English, else asked again. */
+    private suspend fun englishPlayabilityReason(
+        videoId: String,
+        tempRes: PlayerResponse,
+    ): String? =
+        if (locale.hl == "en") {
+            tempRes.playabilityStatus.reason
+        } else {
+            runCatching {
+                ytMusic.player(WEB_REMIX, videoId, null, null, hl = "en").body<PlayerResponse>().playabilityStatus.reason
+            }.getOrNull()
+        }
+
     suspend fun newPipePlayer(
         videoId: String,
         tempRes: PlayerResponse,
@@ -1474,7 +1489,15 @@ class YouTube {
         var decodedSigResponse: PlayerResponse?
         var sigResponse: PlayerResponse?
         Logger.d(TAG, "YouTube TempRes ${tempRes.playabilityStatus}")
-        if (tempRes.playabilityStatus.status != "OK") {
+        val status = tempRes.playabilityStatus.status
+        if (status != "OK") {
+            // YouTube's own answer that the video cannot be played. Its reason is in the app
+            // language, so it is read in English, where "Video unavailable" can be told from a
+            // refusal that passes, such as "The page needs to be reloaded".
+            if (status == "UNPLAYABLE" || status == "ERROR") {
+                val reason = englishPlayabilityReason(videoId, tempRes)
+                if (namesVideoAsGone(reason)) throw VideoUnavailableException(videoId, reason)
+            }
             return null
         } else {
             sigResponse = tempRes
