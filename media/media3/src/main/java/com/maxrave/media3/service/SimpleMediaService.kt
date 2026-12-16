@@ -161,9 +161,15 @@ internal class SimpleMediaService :
     override fun onDestroy() {
         super.onDestroy()
         Logger.w("Service", "Simple Media Service Destroyed")
-        if (simpleMediaServiceHandler.shouldReleaseOnTaskRemoved()) {
-            release()
+        // Always release the MediaSession so a subsequent service restart does not crash with
+        // "Session ID must be unique", while keeping the Koin singleton handler/scope alive
+        // unless onTaskRemoved() is terminating the process.
+        try {
+            mediaSession?.release()
+        } catch (e: Exception) {
+            Logger.e("Service", "Error releasing MediaSession in onDestroy: ${e.message}")
         }
+        mediaSession = null
     }
 
     override fun onTrimMemory(level: Int) {

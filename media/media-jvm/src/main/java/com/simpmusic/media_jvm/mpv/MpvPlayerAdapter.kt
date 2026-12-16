@@ -363,6 +363,9 @@ class MpvPlayerAdapter(
         coroutineScope.launch {
             when (internalState) {
                 InternalState.READY, InternalState.ENDED, InternalState.PAUSED -> {
+                    if (isCrossfading) {
+                        commitIncomingAsCurrent()
+                    }
                     currentPlayer?.let { player ->
                         // At the end of the queue the handle is parked at EOF, and telling mpv to
                         // play there does nothing — the press would look ignored. Rewind first so
@@ -393,8 +396,16 @@ class MpvPlayerAdapter(
                     cachedIsLoading = false
                 }
 
-                else -> {
-                    Logger.w(TAG, "Play: Called in invalid state: $internalState")
+                InternalState.ERROR, InternalState.IDLE -> {
+                    if (localCurrentMediaItemIndex in playlist.indices) {
+                        Logger.d(TAG, "Play: Recovering from $internalState by reloading track $localCurrentMediaItemIndex")
+                        internalPlayWhenReady = true
+                        retryCount = 0
+                        val resumePos = cachedPosition.coerceAtLeast(0L)
+                        loadAndPlayTrackInternal(localCurrentMediaItemIndex, resumePos, shouldPlay = true)
+                    } else {
+                        Logger.w(TAG, "Play: Called in $internalState with no valid track")
+                    }
                 }
             }
         }
@@ -450,6 +461,11 @@ class MpvPlayerAdapter(
 
     override fun stop() {
         coroutineScope.launch {
+            internalPlayWhenReady = false
+            if (isCrossfading) {
+                cancelCrossfadeAndCleanup(revertIndex = false)
+            }
+            currentLoadJob?.cancel()
             currentPlayer?.let { player ->
                 Logger.d(TAG, "Stop called")
                 player.stop()
@@ -878,6 +894,11 @@ class MpvPlayerAdapter(
 
     override fun clearMediaItems() {
         coroutineScope.launch {
+            currentLoadJob?.cancel()
+            precacheJob?.cancel()
+            if (isCrossfading) {
+                cancelCrossfadeAndCleanup(revertIndex = false)
+            }
             playlist.clear()
             localCurrentMediaItemIndex = -1
             clearShuffleOrder()
@@ -1582,7 +1603,10 @@ class MpvPlayerAdapter(
      * JvmMediaPlayerHandlerImpl uses thread-safe StateFlow updates
      * and contains runBlocking calls that would deadlock on Main.
      */
-    private fun transitionToState(newState: InternalState) {
+    private fun transitionToState(
+        newState: InternalState,
+        emitDefaultError: Boolean = true,
+    ) {
         if (internalState == newState) return
 
         val oldState = internalState
@@ -1649,14 +1673,16 @@ class MpvPlayerAdapter(
             InternalState.ERROR -> {
                 listeners.forEach { it.onPlaybackStateChanged(PlayerConstants.STATE_IDLE) }
                 listeners.forEach { it.onIsPlayingChanged(false) }
-                listeners.forEach {
-                    it.onPlayerError(
-                        PlayerError(
-                            errorCode = 403,
-                            errorCodeName = "ERROR_UNKNOWN",
-                            message = "Can not extract playable URL or playback error",
-                        ),
-                    )
+                if (emitDefaultError) {
+                    listeners.forEach {
+                        it.onPlayerError(
+                            PlayerError(
+                                errorCode = 403,
+                                errorCodeName = "ERROR_UNKNOWN",
+                                message = "Can not extract playable URL or playback error",
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -1754,28 +1780,34 @@ class MpvPlayerAdapter(
                     setupPlayerEventsInternal(player)
                     player.applyPlaybackLevels()
 
+                    val effectivePlay = internalPlayWhenReady
                     if (cachedPrecache != null) {
                         // The precached handle already has the file loaded and held paused;
                         // unpausing is all that is needed (VLC needed an explicit play() here too).
-                        if (shouldPlay) {
+                        if (startPositionMs > 0) {
+                            player.seekTo(startPositionMs)
+                            cachedPosition = startPositionMs
+                        }
+                        if (effectivePlay) {
                             player.play()
                         }
-                        Logger.d(TAG, "Playing from precache for $videoId")
+                        Logger.d(TAG, "Playing from precache for $videoId (play=$effectivePlay)")
                     } else {
                         val source = resolvedSource
                         if (source != null) {
-                            player.loadFile(buildPlaybackUrl(source), startPaused = !shouldPlay)
+                            player.loadFile(
+                                buildPlaybackUrl(source),
+                                startPaused = !effectivePlay,
+                                startMs = startPositionMs,
+                            )
+                            if (startPositionMs > 0) {
+                                cachedPosition = startPositionMs
+                            }
                         } else {
                             Logger.e(TAG, "resolvedSource is null — should not happen")
                             transitionToState(InternalState.ERROR)
                             return@launch
                         }
-                    }
-
-                    if (startPositionMs > 0) {
-                        delay(100)
-                        player.seekTo(startPositionMs)
-                        cachedPosition = startPositionMs
                     }
 
                     // Always transition to READY first so UI receives
@@ -1901,15 +1933,17 @@ class MpvPlayerAdapter(
                             }
                             if (retryCount < maxRetryCount) {
                                 retryCount++
-                                Logger.w(TAG, "Retrying playback (attempt $retryCount/$maxRetryCount) for $currentVideoId")
+                                val resumePositionMs = cachedPosition.coerceAtLeast(0L)
+                                val shouldResume = internalPlayWhenReady
+                                Logger.w(TAG, "Retrying playback (attempt $retryCount/$maxRetryCount) for $currentVideoId at ${resumePositionMs}ms")
                                 try {
                                     // Invalidate cached format so fresh URL is fetched
                                     streamRepository.invalidateFormat(currentVideoId)
                                     streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$currentVideoId")
                                     // Evict stale precache
                                     precachedPlayers.remove(currentVideoId)?.player?.release()
-                                    // Reload the track
-                                    loadAndPlayTrackInternal(localCurrentMediaItemIndex, 0L, shouldPlay = true)
+                                    // Reload the track from the saved position
+                                    loadAndPlayTrackInternal(localCurrentMediaItemIndex, resumePositionMs, shouldPlay = shouldResume)
                                     return@launch
                                 } catch (e: Exception) {
                                     if (e is CancellationException) throw e
@@ -1925,7 +1959,7 @@ class MpvPlayerAdapter(
                                 message = "Playback error",
                             )
                         listeners.forEach { it.onPlayerError(error) }
-                        transitionToState(InternalState.ERROR)
+                        transitionToState(InternalState.ERROR, emitDefaultError = false)
                     }
                 }
 
@@ -2131,6 +2165,9 @@ class MpvPlayerAdapter(
             crossfadeEnabled &&
                 !crossfadeSuppressed &&
                 !crossfadeHeldBySleepTimer &&
+                // Skip crossfade if outgoing mpv handle already unloaded at EOF (length == 0):
+                // otherwise incoming track fades slowly from 0 over silence while stuck in ENDED.
+                (currentPlayer?.length ?: 0L) > 0L &&
                 // Repeat One loops this track through the branch below instead of fading into the next.
                 internalRepeatMode != PlayerConstants.REPEAT_MODE_ONE &&
                 hasNextMediaItem() &&
@@ -2186,14 +2223,17 @@ class MpvPlayerAdapter(
         }
         lastBlockedCrossfadeIndex = -1
 
+        // Set synchronously before launch to prevent duplicate concurrent crossfades.
+        setCrossfading(true)
+
         // Pinned now, not inside the launch: the target is already chosen, and an append that runs
         // before the fade makes it current must not take its slot.
         if (internalShuffleModeEnabled) pinnedNextItems.add(playlist[nextIndex])
 
+        crossfadeJob?.cancel()
         crossfadeJob =
             coroutineScope.launch {
                 try {
-                    setCrossfading(true)
                     val nextMediaItem = playlist[nextIndex]
                     val nextVideoId = nextMediaItem.mediaId
 
@@ -2241,10 +2281,14 @@ class MpvPlayerAdapter(
                                 override fun error(player: MpvPlayer) {
                                     Logger.e(TAG, "Secondary player error during crossfade")
                                     coroutineScope.launch {
+                                        if (secondaryPlayer !== player) return@launch
                                         crossfadeJob?.cancel()
                                         secondaryPlayer?.release()
                                         secondaryPlayer = null
                                         setCrossfading(false)
+                                        streamRepository.invalidateFormat(nextVideoId)
+                                        streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$nextVideoId")
+                                        precachedPlayers.remove(nextVideoId)?.player?.release()
                                         seekTo(nextIndex, 0)
                                     }
                                 }
@@ -2437,6 +2481,8 @@ class MpvPlayerAdapter(
         // triggerCrossfadeTransition); give it the full one now that it is the current player.
         setupPlayerEventsInternal(incoming)
 
+        // Ensure unmuted in case crossfadeJob was cancelled during the initial 50ms mute window.
+        incoming.setMute(false)
         // It was mid fade-in, so its ramp sits somewhere below full — open it back up. The master
         // volume is untouched by the crossfade and already holds whatever the user set.
         incoming.applyPlaybackLevels()
