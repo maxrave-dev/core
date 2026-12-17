@@ -46,6 +46,7 @@ import io.ktor.client.plugins.defaultRequest
 import io.ktor.client.plugins.logging.DEFAULT
 import io.ktor.client.plugins.logging.LogLevel
 import io.ktor.client.plugins.logging.Logging
+import io.ktor.client.call.body
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.accept
 import io.ktor.client.request.get
@@ -58,6 +59,7 @@ import io.ktor.client.request.prepareRequest
 import io.ktor.client.request.forms.submitForm
 import io.ktor.client.request.setBody
 import io.ktor.client.request.url
+import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
@@ -65,11 +67,13 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.Parameters
 import io.ktor.http.contentType
+import io.ktor.http.encodeURLParameter
 import io.ktor.http.userAgent
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.serialization.kotlinx.protobuf.protobuf
 import io.ktor.serialization.kotlinx.xml.xml
 import io.ktor.utils.io.readRemaining
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -81,6 +85,16 @@ import kotlinx.datetime.toInstant
 import kotlinx.io.readByteArray
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 import nl.adaptivity.xmlutil.XmlDeclMode
 import nl.adaptivity.xmlutil.serialization.XML
 import okio.FileSystem
@@ -90,6 +104,7 @@ import okio.Path.Companion.toPath
 import okio.SYSTEM
 import okio.buffer
 import okio.use
+import kotlin.random.Random
 import kotlin.time.ExperimentalTime
 
 private const val TAG = "YouTubeScraperClient"
@@ -98,6 +113,9 @@ private const val DOWNLOAD_USER_AGENT =
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 private const val DEFAULT_PARALLEL_DOWNLOADS = 4
 private const val CHUNK_SIZE = 1024L * 1024L // 1MB per chunk
+
+// PipePipe's CONTENT_PLAYBACK_NONCE_ALPHABET.
+private const val PLAYBACK_NONCE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 class Ytmusic {
     val normalJson =
@@ -424,16 +442,171 @@ class Ytmusic {
             parameter("prettyPrint", false)
         }
 
-    internal suspend fun nativePlayer(client: YouTubeClient, videoId: String, visitor: String?, cpn: String) =
-        httpClient.post("https://www.youtube.com/youtubei/v1/player") {
-            contentType(ContentType.Application.Json)
-            header(HttpHeaders.UserAgent, client.userAgent)
-            header("X-YouTube-Client-Name", client.xClientName.toString())
-            header("X-YouTube-Client-Version", client.clientVersion)
-            setBody(PlayerBody(context = client.toContext(locale, visitor), videoId = videoId,
-                playlistId = null, cpn = cpn, playbackContext = PlayerBody.PlaybackContext()))
-            parameter("prettyPrint", false)
+    /**
+     * A VISIONOS player request exactly as [shape]'s extractor sends it on Android and Desktop (see
+     * [VisionOsShape]). The shape iOS sent before (www.youtube.com, a Safari user agent, the
+     * sw.js_data visitor id) was answered with "Sign in to confirm you're not a bot" on 2026-12-16
+     * whenever its visitor id was missing.
+     */
+    internal suspend fun nativePlayer(
+        shape: VisionOsShape,
+        videoId: String,
+        cpn: String,
+    ): HttpResponse {
+        val visitorData =
+            visionOsPost(shape, shape.visitorIdUrl, shape.visitorIdAcceptLanguage, visitorData = null, query = emptyList()) {}
+                .body<JsonObject>()["responseContext"]
+                ?.jsonObject
+                ?.get("visitorData")
+                ?.jsonPrimitive
+                ?.contentOrNull
+                ?: error("Could not get visitorData")
+        return visionOsPost(
+            shape,
+            "https://youtubei.googleapis.com/youtubei/v1/player",
+            shape.playerAcceptLanguage,
+            visitorData = visitorData,
+            query = listOf("t" to playbackNonce(12), "id" to videoId),
+        ) {
+            put("videoId", videoId)
+            put("cpn", cpn)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
         }
+    }
+
+    // prepareJsonBuilder + the mobile POST, field for field; the Accept-Language is what the
+    // extractor's Request adds from the call's localization.
+    private suspend fun visionOsPost(
+        shape: VisionOsShape,
+        url: String,
+        acceptLanguage: String,
+        visitorData: String?,
+        query: List<Pair<String, String>>,
+        fields: JsonObjectBuilder.() -> Unit,
+    ) = httpClient.post(url) {
+        contentType(ContentType.Application.Json)
+        header(HttpHeaders.UserAgent, shape.userAgent)
+        header("X-Goog-Api-Format-Version", "2")
+        header(HttpHeaders.AcceptLanguage, acceptLanguage)
+        parameter("prettyPrint", false)
+        query.forEach { (name, value) -> parameter(name, value) }
+        setBody(
+            buildJsonObject {
+                putJsonObject("context") {
+                    putJsonObject("client") {
+                        put("clientName", "VISIONOS")
+                        put("clientVersion", shape.clientVersion)
+                        put("clientScreen", "WATCH")
+                        put("platform", "MOBILE")
+                        visitorData?.let { put("visitorData", it) }
+                        put("deviceMake", "Apple")
+                        put("deviceModel", shape.deviceModel)
+                        put("osName", "visionOS")
+                        put("osVersion", shape.osVersion)
+                        put("hl", shape.hl)
+                        put("gl", shape.gl)
+                        put("utcOffsetMinutes", 0)
+                    }
+                    putJsonObject("request") {
+                        putJsonArray("internalExperimentFlags") {}
+                        put("useSsl", true)
+                    }
+                    putJsonObject("user") {
+                        put("lockedSafetyMode", false)
+                    }
+                }
+                fields()
+            },
+        )
+    }
+
+    /**
+     * The status a HEAD request for [url] answers with, or null when it could not be sent. Android's
+     * `headCheckRandomStream` takes only 2xx as healthy.
+     */
+    internal suspend fun headStatus(url: String): Int? =
+        try {
+            httpClient.head(url).status.value
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            null
+        }
+
+    /**
+     * PipePipe's own server decoder, the tier Android falls back to when the device cannot solve a
+     * challenge (`YoutubeJavaScriptPlayerManager.fetchLatestPlayerMetadata`, PipePipeExtractor
+     * 78e6f0d162): the player id and signature timestamp YouTube serves now.
+     */
+    internal suspend fun pipePipeLatestPlayer(): Pair<String, Int>? =
+        try {
+            val json =
+                httpClient
+                    .get("https://api.pipepipe.dev/decoder/latest-player") {
+                        header(HttpHeaders.UserAgent, "PipePipe/4.9.0")
+                        header(HttpHeaders.AcceptLanguage, "en-GB, en;q=0.9")
+                    }.body<JsonObject>()
+            val player = json["player"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+            val timestamp = json["signatureTimestamp"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+            if (player != null && timestamp != null) player to timestamp else null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            Logger.w(TAG, "pipepipe.dev latest-player failed: ${e.message}")
+            null
+        }
+
+    /**
+     * `YoutubeApiDecoder.decodeBatch`'s server call: every `n` and signature of [playerId] solved in one
+     * GET. Answers (signatures, n parameters), or null unless every value came back, as PipePipe throws
+     * then.
+     */
+    internal suspend fun pipePipeDecode(
+        playerId: String,
+        signatures: List<String>,
+        nParameters: List<String>,
+    ): Pair<Map<String, String>, Map<String, String>>? {
+        val sigs = signatures.distinct()
+        val ns = nParameters.distinct()
+        if (sigs.isEmpty() && ns.isEmpty()) return emptyMap<String, String>() to emptyMap()
+        return try {
+            val url =
+                buildString {
+                    append("https://api.pipepipe.dev/decoder/decode?player=").append(playerId)
+                    if (ns.isNotEmpty()) append("&n=").append(ns.joinToString(",") { it.encodeURLParameter() })
+                    if (sigs.isNotEmpty()) append("&sig=").append(sigs.joinToString(",") { it.encodeURLParameter() })
+                }
+            val json =
+                httpClient
+                    .get(url) {
+                        header(HttpHeaders.UserAgent, "PipePipe/5.6.1")
+                        header(HttpHeaders.AcceptLanguage, "en-GB, en;q=0.9")
+                    }.body<JsonObject>()
+            if (json["type"]?.jsonPrimitive?.contentOrNull != "result") return null
+            val responses = json["responses"]?.jsonArray ?: return null
+            // The n answers come first, then the signatures, as the URL asked for them.
+            var index = 0
+            fun answers(wanted: List<String>): Map<String, String>? {
+                if (wanted.isEmpty()) return emptyMap()
+                val item = responses.getOrNull(index++)?.jsonObject ?: return null
+                if (item["type"]?.jsonPrimitive?.contentOrNull != "result") return null
+                val data = item["data"]?.jsonObject ?: return null
+                return wanted.associateWith { data[it]?.jsonPrimitive?.contentOrNull?.takeIf { v -> v.isNotEmpty() } ?: return null }
+            }
+            val nAnswers = answers(ns) ?: return null
+            val sigAnswers = answers(sigs) ?: return null
+            sigAnswers to nAnswers
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            Logger.w(TAG, "pipepipe.dev decode failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun playbackNonce(length: Int): String =
+        (1..length).map { PLAYBACK_NONCE_ALPHABET[Random.nextInt(PLAYBACK_NONCE_ALPHABET.length)] }.joinToString("")
 
     suspend fun noLogInPlayer(
         videoId: String,

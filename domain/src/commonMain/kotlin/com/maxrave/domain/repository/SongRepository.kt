@@ -118,6 +118,13 @@ interface SongRepository {
     /** The `RDAT…` radio id of one genre, built the way the Radio builder builds it. */
     fun genreRadioId(genre: SongGenre): String?
 
+    /**
+     * Shares the song's loudness, length, BPM, key and genres with the SimpMusic Lyrics server, from
+     * the player handlers once the song has been listened to. Does nothing unless "Help build lyrics
+     * database" is on, or in Downloaded music only; returns at once.
+     */
+    fun contributeAudioAnalysis(videoId: String)
+
     fun insertSong(songEntity: SongEntity): Flow<Long>
 
     fun updateThumbnailsSongEntity(

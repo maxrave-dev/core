@@ -8,6 +8,7 @@ import com.maxrave.kotlinytmusicscraper.YouTube.Companion.DEFAULT_VISITOR_DATA
 import com.maxrave.kotlinytmusicscraper.extension.toListFormat
 import com.maxrave.kotlinytmusicscraper.extractor.ExtractSource
 import com.maxrave.kotlinytmusicscraper.extractor.VideoUnavailableException
+import com.maxrave.kotlinytmusicscraper.extractor.audioTrackRank
 import com.maxrave.kotlinytmusicscraper.extractor.contentLengthOf
 import com.maxrave.kotlinytmusicscraper.extractor.namesVideoAsGone
 import com.maxrave.kotlinytmusicscraper.extractor.orderByAudioTrack
@@ -106,6 +107,7 @@ import io.ktor.client.engine.http
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.URLBuilder
 import io.ktor.http.parseQueryString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.async
@@ -140,6 +142,9 @@ import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
 
 private const val TAG = "YouTubeScraper"
+
+// The tag Android's Extractor logs under, so a tier reads the same on every platform.
+private const val EXTRACTOR_TAG = "Extractor"
 
 /**
  * Special thanks to [z-huang/InnerTune](https://github.com/z-huang/InnerTune)
@@ -1656,6 +1661,146 @@ class YouTube {
                 ),
         )
 
+    /**
+     * Android's `Extractor.newPipePlayer` and the checks around it, tier for tier, where PipePipe and
+     * BravePipe (JVM libraries) cannot run: PipePipe with challenges solved on the device, PipePipe with
+     * challenges solved at api.pipepipe.dev, then BravePipe. Whichever tier answers, one random link
+     * must then not be refused, as [newPipePlayer] requires; links are ordered by audio track the same
+     * way ([orderByAudioTrack]).
+     */
+    private suspend fun nativeStreams(
+        videoId: String,
+        cpn: String,
+        preferredAudioLanguage: String?,
+    ): Triple<String?, PlayerResponse, MediaType> {
+        val answer =
+            pipePipeTier(videoId, cpn, NativeCipher.LOCAL)
+                ?: pipePipeTier(videoId, cpn, NativeCipher.API)
+                ?: braveTier(videoId, cpn)
+                ?: throw RuntimeException("No URL found")
+        val thumb = answer.videoDetails?.thumbnail?.thumbnails?.firstOrNull()
+        val type = if (thumb != null && thumb.width == thumb.height) MediaType.Song else MediaType.Video
+        // A live broadcast plays from its HLS playlist: no fixed-length links to order or check.
+        if (answer.videoDetails?.isLive == true) return Triple(cpn, answer, type)
+        val data = answer.streamingData ?: throw RuntimeException("No URL found")
+        val ordered =
+            answer.copy(
+                streamingData =
+                    data.copy(
+                        adaptiveFormats =
+                            data.adaptiveFormats.sortedBy { format ->
+                                format.url?.let { audioTrackRank(it, preferredAudioLanguage) } ?: Int.MAX_VALUE
+                            },
+                    ),
+            )
+        val links =
+            ordered.streamingData
+                ?.let { it.adaptiveFormats + it.formats.orEmpty() }
+                .orEmpty()
+                .mapNotNull { it.url }
+        val randomUrl = links.randomOrNull() ?: throw RuntimeException("No URL found")
+        if (ytMusic.is403Url(randomUrl)) {
+            Logger.d(EXTRACTOR_TAG, "YouTube NewPipe No URL Found")
+            throw RuntimeException("No URL found")
+        }
+        return Triple(cpn, ordered, type)
+    }
+
+    /**
+     * One PipePipe extraction (`YoutubeStreamExtractor.onFetchPage` + `extractDirectFormats`): its
+     * VISIONOS player, the WEB_REMIX supplement scanned first so its itags win, then the checks
+     * `Extractor.pipePipeStreams` makes: the audio and video itags the app plays must be there, and a
+     * HEAD on one of those links must answer 2xx. A rejected link from the device tier makes the
+     * Faraday table refresh, as only that table can go stale. Null hands over to the next tier.
+     */
+    private suspend fun pipePipeTier(
+        videoId: String,
+        cpn: String,
+        cipher: NativeCipher,
+    ): PlayerResponse? {
+        val tier = if (cipher == NativeCipher.LOCAL) "local" else "pipepipe.dev"
+        return try {
+            val visionOs = visionOsResponse(VisionOsShape.PIPEPIPE, videoId, cpn)
+            if (visionOs.videoDetails?.isLive == true) {
+                ExtractSource.record(videoId, "PipePipe · $tier · live")
+                return visionOs
+            }
+            val remix = webRemixFormats(ytMusic, videoId, cipher) ?: throw RuntimeException("WEB_REMIX links could not be decoded")
+            val data = visionOs.streamingData ?: throw RuntimeException("YouTube streaming data is missing")
+            val merged = visionOs.copy(streamingData = data.copy(adaptiveFormats = remix.formats + data.adaptiveFormats))
+            val links = merged.streamingData?.adaptiveFormats.orEmpty().mapNotNull { f -> f.url?.let { f.itag to it } }
+            val itags = links.map { it.first }
+            if (!(itags.any { it in ITAG.AUDIO } && itags.any { it in ITAG.VIDEO })) {
+                Logger.d(EXTRACTOR_TAG, "PipePipe[$tier] missing required itags for $videoId (got=$itags)")
+                return null
+            }
+            val candidate = links.filter { it.first in ITAG.AUDIO + ITAG.VIDEO }.randomOrNull()
+            if (candidate == null || ytMusic.headStatus(candidate.second)?.let { it in 200..299 } != true) {
+                Logger.d(EXTRACTOR_TAG, "PipePipe[$tier] stream URL HEAD check failed (non 2xx) for $videoId")
+                if (cipher == NativeCipher.LOCAL) invalidateLocalCipher()
+                return null
+            }
+            val label = if (cipher == NativeCipher.LOCAL) remix.decodedBy ?: "local" else "pipepipe.dev"
+            ExtractSource.record(videoId, "PipePipe · $label")
+            Logger.d(EXTRACTOR_TAG, "extract source=PipePipe[$tier] itags=$itags for $videoId")
+            merged
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            Logger.w(EXTRACTOR_TAG, "PipePipe[$tier] extractor failed for $videoId: ${e.message}")
+            null
+        }
+    }
+
+    /** BravePipe's extraction (`YoutubeStreamExtractor.onFetchPage`): its VISIONOS player alone. */
+    private suspend fun braveTier(
+        videoId: String,
+        cpn: String,
+    ): PlayerResponse? =
+        try {
+            visionOsResponse(VisionOsShape.BRAVEPIPE, videoId, cpn).also { response ->
+                val live = response.videoDetails?.isLive == true
+                ExtractSource.record(videoId, if (live) "BravePipe · live" else "BravePipe")
+                Logger.d(
+                    EXTRACTOR_TAG,
+                    "extract source=BravePipe itags=${response.streamingData?.adaptiveFormats.orEmpty().map { it.itag }} for $videoId",
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            Logger.w(EXTRACTOR_TAG, "BravePipe extractor failed for $videoId: ${e.message}")
+            null
+        }
+
+    /**
+     * A VISIONOS player response for [shape], refused unless playable (`checkPlayabilityStatus`),
+     * with the request's cpn appended to every direct link, as `createDirectItag` and
+     * `buildAndAddItagInfoToList` do. Their s/n decoding has nothing to do here: VISIONOS links carry
+     * neither (measured 2026-12-16).
+     */
+    private suspend fun visionOsResponse(
+        shape: VisionOsShape,
+        videoId: String,
+        cpn: String,
+    ): PlayerResponse {
+        val response = ytMusic.nativePlayer(shape, videoId, cpn).body<PlayerResponse>()
+        check(response.playabilityStatus.status == "OK") {
+            response.playabilityStatus.reason ?: "VISIONOS player response is not valid"
+        }
+        return response.copy(
+            streamingData =
+                response.streamingData?.let { data ->
+                    data.copy(
+                        adaptiveFormats =
+                            data.adaptiveFormats.map { format ->
+                                format.url?.let { format.copy(url = "$it&cpn=$cpn") } ?: format
+                            },
+                    )
+                },
+        )
+    }
+
     @OptIn(ExperimentalTime::class)
     suspend fun player(
         videoId: String,
@@ -1675,28 +1820,7 @@ class YouTube {
                         ]
                     }.joinToString("")
 
-            nativePlaybackClient()?.let { client ->
-                val native = ytMusic.nativePlayer(client, videoId, visitorData(), cpn).body<PlayerResponse>()
-                check(native.playabilityStatus.status == "OK") {
-                    native.playabilityStatus.reason ?: "This track is unavailable to the iOS playback client"
-                }
-                val stream = native.streamingData
-                check(stream?.hlsManifestUrl != null || stream?.adaptiveFormats?.any { !it.url.isNullOrEmpty() } == true) {
-                    "No AAC or HLS stream is available for this track"
-                }
-                val thumb = native.videoDetails?.thumbnail?.thumbnails?.firstOrNull()
-                val type = if (thumb != null && thumb.width == thumb.height) MediaType.Song else MediaType.Video
-                // Signed in: YouTube Music's own client adds the Premium 256 kbps renditions, the
-                // way PipePipe supplements its configured client with WEB_REMIX.
-                val premium = premiumAudioFormats(ytMusic, videoId)
-                val merged =
-                    if (premium.isEmpty() || stream == null) {
-                        native
-                    } else {
-                        native.copy(streamingData = stream.copy(adaptiveFormats = premium + stream.adaptiveFormats))
-                    }
-                return@runCatching Triple(cpn, merged, type)
-            }
+            if (playsNatively) return@runCatching nativeStreams(videoId, cpn, preferredAudioLanguage)
 
             var decodedSigResponse: PlayerResponse? = null
             val tempRes =

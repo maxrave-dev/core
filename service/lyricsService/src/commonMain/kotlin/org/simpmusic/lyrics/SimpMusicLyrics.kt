@@ -28,6 +28,7 @@ import io.ktor.http.parameters
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.json.Json
 import org.simpmusic.lyrics.am.AMTokenManager
+import org.simpmusic.lyrics.models.request.AudioAnalysisBody
 import org.simpmusic.lyrics.models.request.DeleteBody
 import org.simpmusic.lyrics.models.request.LyricsBody
 import org.simpmusic.lyrics.models.request.TranslatedLyricsBody
@@ -148,6 +149,17 @@ class SimpMusicLyrics {
             hmac = hmacTimestamp.first,
         )
         setBody(translatedLyricsBody)
+    }
+
+    suspend fun insertAudioAnalysis(
+        audioAnalysisBody: AudioAnalysisBody,
+        hmacTimestamp: Pair<String, String>,
+    ) = httpClient.post(baseUrl + "audio-analysis") {
+        buildDefaultHeaders(
+            timestamp = hmacTimestamp.second,
+            hmac = hmacTimestamp.first,
+        )
+        setBody(audioAnalysisBody)
     }
 
     suspend fun deleteLyrics(

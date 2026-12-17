@@ -1,10 +1,12 @@
 package com.maxrave.kotlinytmusicscraper
 
-import com.maxrave.kotlinytmusicscraper.models.YouTubeClient
+// PipePipe and BravePipe run here as they are; the native port is for iOS only.
+internal actual val playsNatively: Boolean = false
 
-internal actual fun nativePlaybackClient(): YouTubeClient? = null
-
-internal actual suspend fun premiumAudioFormats(
+internal actual suspend fun webRemixFormats(
     ytMusic: Ytmusic,
     videoId: String,
-): List<com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse.StreamingData.Format> = emptyList()
+    cipher: NativeCipher,
+): WebRemixFormats? = WebRemixFormats(emptyList(), null)
+
+internal actual suspend fun invalidateLocalCipher() = Unit

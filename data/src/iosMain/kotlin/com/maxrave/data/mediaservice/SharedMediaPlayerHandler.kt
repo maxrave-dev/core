@@ -222,7 +222,8 @@ class SharedMediaPlayerHandler(
      * threading it through [createMediaServiceHandler] would mean changing that expect signature
      * and all three actuals for one dependency.
      */
-    private val scrobbler = Scrobbler(dataStoreManager)
+    // Once a play counts as listened, the song's audio analysis goes to the lyrics server too.
+    private val scrobbler = Scrobbler(dataStoreManager) { videoId -> songRepository.contributeAudioAnalysis(videoId) }
     override var onUpdateNotification: (List<GenericCommandButton>) -> Unit = {}
     override var showToast: (ToastType) -> Unit = {}
     override var pushPlayerError: (PlayerError) -> Unit = {}

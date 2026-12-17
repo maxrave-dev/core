@@ -39,6 +39,7 @@ import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.time.TimeSource
 import com.maxrave.common.ITAG
+import com.maxrave.common.MERGING_DATA_TYPE
 
 /**
  * The iOS player. Songs play through AVAudioEngine: two [EngineDeck]s, so a crossfade runs both at once,
@@ -57,6 +58,10 @@ class AvPlayerAdapter internal constructor(
     private val cache: IosAudioCache,
 ) : MediaPlayerInterface {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    // Per track, as Android and Desktop count it: a new track starts again from 0.
+    private var retryVideoId: String? = null
+    private var retryCount = 0
     private val audioSettings = IosAudioSettings()
     private val engineDecks = listOf(EngineDeck(audioSettings), EngineDeck(audioSettings))
     private val host = AudioEngineHost(engineDecks)
@@ -243,7 +248,7 @@ class AvPlayerAdapter internal constructor(
                 val deck = currentDeck
                 val failure = deck.failure
                 if (failure != null && state != PlayerConstants.STATE_IDLE) {
-                    fail(failure)
+                    failOrRetry(failure)
                 } else if (state == PlayerConstants.STATE_READY) {
                     // A stall mid-track: the engine wants frames the network has not brought yet.
                     setLoading(playWhenReady && deck.starved)
@@ -260,7 +265,7 @@ class AvPlayerAdapter internal constructor(
                         applyPlayback()
                     }
                     AVPlayerItemStatusFailed -> if (state != PlayerConstants.STATE_IDLE) {
-                        fail(item.error?.localizedDescription ?: "Unable to play this stream")
+                        failOrRetry(item.error?.localizedDescription ?: "Unable to play this stream")
                     }
                 }
                 // A stall mid-track: AVPlayer wants to play but is waiting for data.
@@ -316,6 +321,38 @@ class AvPlayerAdapter internal constructor(
         loading = value
         listeners.toList().forEach { it.onIsLoadingChanged(value) }
     }
+    /**
+     * A track that could not be loaded or read: loaded again from where it stopped, twice per track,
+     * then reported. The retry Android (`CrossfadeExoPlayerAdapter`) and Desktop (`MpvPlayerAdapter`)
+     * make on a source error, `maxRetryCount = 2` like theirs, with the stored format invalidated as
+     * they do. Loading again asks for fresh links, which runs the extractor's tiers once more.
+     */
+    private fun failOrRetry(message: String) {
+        val videoId = currentMediaItem?.mediaId
+        if (videoId != null) {
+            if (retryVideoId != videoId) {
+                retryVideoId = videoId
+                retryCount = 0
+            }
+            if (retryCount < MAX_RETRY_COUNT) {
+                retryCount++
+                Logger.w(TAG, "Retrying playback (attempt $retryCount/$MAX_RETRY_COUNT) for $videoId: $message")
+                val resumePosition = currentPosition.coerceAtLeast(0)
+                // iOS resolves a fresh link on every load and never plays the stored one, so the
+                // invalidation can run beside the reload; it only keeps the stored row honest.
+                scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        streams.invalidateFormat(videoId)
+                        streams.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$videoId")
+                    }
+                }
+                load(resumePosition)
+                return
+            }
+        }
+        fail(message)
+    }
+
     private fun fail(message: String) {
         engineDecks.forEach { it.playing = false }
         host.pause()
@@ -579,7 +616,7 @@ class AvPlayerAdapter internal constructor(
                 if (pendingSeekPosition > 0) videoPlayer.seekToTime(CMTimeMakeWithSeconds(pendingSeekPosition / 1000.0, 1000))
                 applyPlayback()
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { if (request == generation) fail(error.message ?: "Playback failed") }
+            catch (error: Exception) { if (request == generation) failOrRetry(error.message ?: "Playback failed") }
         }
     }
 
@@ -1276,6 +1313,7 @@ class AvPlayerAdapter internal constructor(
     private companion object {
         const val TAG = "AvPlayerAdapter"
         const val TICK_MS = 100L
+        const val MAX_RETRY_COUNT = 2
         const val PREPARE_LEAD_MS = 1_500L
         const val PLAN_TOLERANCE_MS = 1_000L
         const val READY_TIMEOUT_MS = 8_000L
