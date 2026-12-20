@@ -17,6 +17,7 @@ import com.maxrave.domain.data.entities.AutoEqEntryEntity
 import com.maxrave.domain.data.entities.AutoEqIndexMetaEntity
 import com.maxrave.domain.data.entities.BlockedArtistEntity
 import com.maxrave.domain.data.entities.BlockedSongEntity
+import com.maxrave.domain.data.entities.CarPinnedPlaylistEntity
 import com.maxrave.domain.data.entities.DeletedLyricsEntity
 import com.maxrave.domain.data.entities.EpisodeEntity
 import com.maxrave.domain.data.entities.EqualizerOutputEntity
@@ -55,8 +56,9 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         ArtistMotionEntity::class, SyncChangeEntity::class, DeletedLyricsEntity::class,
         BlockedSongEntity::class, BlockedArtistEntity::class, PlaybackPositionEntity::class, RecognizedSongEntity::class,
         EqualizerPresetEntity::class, EqualizerOutputEntity::class, PendingDownloadEntity::class,
+        CarPinnedPlaylistEntity::class,
     ],
-    version = 34,
+    version = 35,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3), AutoMigration(
@@ -144,6 +146,13 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         AutoMigration(31, 34),
         AutoMigration(30, 34),
         AutoMigration(29, 34),
+        // 35 adds car_pinned_playlist, the playlists pinned for Android Auto. One new table and nothing else.
+        AutoMigration(34, 35),
+        AutoMigration(33, 35),
+        AutoMigration(32, 35),
+        AutoMigration(31, 35),
+        AutoMigration(30, 35),
+        AutoMigration(29, 35),
     ],
 )
 @ConstructedBy(MusicDatabaseConstructor::class)

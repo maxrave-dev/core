@@ -56,6 +56,7 @@ import com.maxrave.domain.mediaservice.handler.DownloadHandler
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.repository.CacheRepository
+import com.maxrave.domain.repository.CarRepository
 import com.maxrave.domain.repository.HomeRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
 import com.maxrave.domain.repository.PlaylistRepository
@@ -64,6 +65,7 @@ import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.logger.Logger
 import com.maxrave.media3.cast.CastHandoffManager
+import com.maxrave.media3.lancast.LanCastHandoff
 import com.maxrave.media3.waveform.WaveformReader
 import com.maxrave.media3.cast.CastStreamResolver
 import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter
@@ -234,6 +236,14 @@ private val mediaServiceModule =
             ).also { it.start() }
         }
 
+        // DLNA, Sonos and FCast: in every build, no GMS.
+        single<LanCastHandoff>(createdAtStart = true) {
+            LanCastHandoff(
+                adapter = get<MediaPlayerInterface>() as CrossfadeExoPlayerAdapter,
+                scope = get(qualifier = named(SERVICE_SCOPE)),
+            ).also { it.start() }
+        }
+
         // MediaSession Callback for main player
         single<MediaLibrarySession.Callback>(createdAtStart = true) {
             SimpleMediaSessionCallback(
@@ -247,6 +257,7 @@ private val mediaServiceModule =
                 get<HomeRepository>(),
                 get<StreamRepository>(),
                 get<DataStoreManager>(),
+                get<CarRepository>(),
             )
         }
 

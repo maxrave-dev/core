@@ -2,6 +2,12 @@
 
 package com.maxrave.data.player
 
+import com.maxrave.domain.mediaservice.player.RemoteKind
+import com.maxrave.domain.mediaservice.player.toRemoteMedia
+import com.maxrave.domain.mediaservice.player.RemoteOutputs
+import com.maxrave.domain.mediaservice.player.RemoteRenderer
+import com.maxrave.domain.mediaservice.player.RemoteStatus
+import kotlinx.coroutines.flow.collectLatest
 import com.maxrave.data.io.fileSystem
 import com.maxrave.data.player.dsp.BiquadFilter
 import com.maxrave.data.player.engine.AudioByteSource
@@ -125,11 +131,22 @@ class AvPlayerAdapter internal constructor(
     private var lastSilenceSeekAt = 0L
     private val analysisAskedAt = mutableMapOf<String, TimeSource.Monotonic.ValueTimeMark>()
 
-    // Cast: while a receiver is connected the queue plays there and the local decks stay idle.
-    private var remoteName: String? = null
-    private val remoteActive get() = remoteName != null
+    // Cast: while a receiver (Google Cast, DLNA, Sonos, FCast) is connected the queue plays there and the
+    // local decks stay idle. Followed from RemoteOutputs.active, the one place that says which one.
+    private var remote: RemoteRenderer? = null
+    private val remoteActive get() = remote != null
     private var remoteEndHandled = false
     private var remoteStatusAt = TimeSource.Monotonic.markNow()
+
+    // The receiver's last confirmed position, or where the track was handed over until it reports one:
+    // a receiver that refuses the track (no AAC stream) hands it back where it was, not at 0.
+    private var remotePositionMs = 0L
+
+    // While a track is being handed over, the receiver's status still describes the one before.
+    private var remoteLoading = false
+
+    // Set while playWhenReady follows Play or Pause pressed on the receiver itself.
+    private var syncingFromRemote = false
 
     init {
         videoPlayer.automaticallyWaitsToMinimizeStalling = true
@@ -161,27 +178,15 @@ class AvPlayerAdapter internal constructor(
         scope.launch { dataStore.crossfadeSkipAlbum.collect { skipCrossfadeInAlbum = it == DataStoreManager.TRUE } }
         scope.launch { dataStore.skipSilent.collect { skipSilenceEnabled = it == DataStoreManager.TRUE } }
         scope.launch {
-            IosCastHub.session.collect { name ->
+            RemoteOutputs.active.collectLatest { renderer ->
                 when {
-                    name != null && remoteName == null -> enterRemote(name)
-                    name == null && remoteName != null -> leaveRemote()
-                }
-            }
-        }
-        scope.launch {
-            IosCastHub.status.collect { status ->
-                if (!remoteActive) return@collect
-                remoteStatusAt = TimeSource.Monotonic.markNow()
-                setState(if (status.buffering) PlayerConstants.STATE_BUFFERING else PlayerConstants.STATE_READY)
-                setLoading(status.buffering)
-                if (status.finished && !remoteEndHandled) {
-                    remoteEndHandled = true
-                    when {
-                        repeatMode == PlayerConstants.REPEAT_MODE_ONE -> remoteLoad(0)
-                        hasNextMediaItem() -> next(PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO)
-                        else -> { playWhenReady = false; setState(PlayerConstants.STATE_ENDED) }
+                    renderer != null && renderer !== remote -> {
+                        if (remote != null) leaveRemote()
+                        enterRemote(renderer)
                     }
+                    renderer == null && remote != null -> leaveRemote()
                 }
+                renderer?.status?.collect { status -> onRemoteStatus(renderer, status) }
             }
         }
         scope.launch {
@@ -370,7 +375,11 @@ class AvPlayerAdapter internal constructor(
     }
     private fun applyPlayback() {
         if (remoteActive) {
-            if (playWhenReady) IosCastHub.remote?.play() else IosCastHub.remote?.pause()
+            // Following what the receiver itself did: nothing to send back.
+            if (syncingFromRemote) return
+            val renderer = remote
+            val play = playWhenReady
+            scope.launch { runCatching { if (play) renderer?.play() else renderer?.pause() } }
             return
         }
         if (playWhenReady) {
@@ -664,25 +673,72 @@ class AvPlayerAdapter internal constructor(
 
     // ---------- Cast ----------
 
-    private fun enterRemote(name: String) {
+    private fun onRemoteStatus(
+        renderer: RemoteRenderer,
+        status: RemoteStatus,
+    ) {
+        if (remote !== renderer || remoteLoading || status.error != null) return
+        if (renderer.kind.isLan && state == PlayerConstants.STATE_ENDED && remoteEndHandled) return
+        remoteStatusAt = TimeSource.Monotonic.markNow()
+        remotePositionMs = status.positionMs
+        // Play or Pause pressed on a LAN receiver becomes the queue's own wish, so the next track
+        // starts the same way. Not on the end report: the queue moves on playing.
+        if (renderer.kind.isLan && !status.buffering && !status.finished && playWhenReady != status.playing) {
+            syncingFromRemote = true
+            playWhenReady = status.playing
+            syncingFromRemote = false
+        }
+        setState(if (status.buffering) PlayerConstants.STATE_BUFFERING else PlayerConstants.STATE_READY)
+        setLoading(status.buffering)
+        if (status.finished && !remoteEndHandled) {
+            remoteEndHandled = true
+            when {
+                repeatMode == PlayerConstants.REPEAT_MODE_ONE -> remoteLoad(0)
+                hasNextMediaItem() -> next(PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+                else -> { playWhenReady = false; setState(PlayerConstants.STATE_ENDED) }
+            }
+        }
+    }
+
+    private fun enterRemote(renderer: RemoteRenderer) {
         val position = currentPosition
         abortCrossfade()
         engineDecks.forEach { it.playing = false }
         host.pause()
         videoPlayer.pause()
-        remoteName = name
-        listeners.toList().forEach { it.onCastStateChanged(GenericCastState(isRemote = true, deviceName = name)) }
+        remote = renderer
+        listeners.toList().forEach { it.onCastStateChanged(GenericCastState(isRemote = true, deviceName = renderer.name)) }
         if (currentMediaItem != null) remoteLoad(position)
     }
 
     private fun leaveRemote() {
+        val handBackPaused = RemoteOutputs.handBackPaused
+        RemoteOutputs.handBackPaused = false
         val position = currentPosition
-        remoteName = null
+        val left = remote
+        val remoteLoadingAtLeave = remoteLoading
+        val resumeLocalOnError = !handBackPaused && left?.resumeLocalOnError == true
+        remote = null
+        remoteLoading = false
         loadJob?.cancel()
         listeners.toList().forEach { it.onCastStateChanged(GenericCastState.NOT_CASTING) }
-        // Back on this device where the receiver was, paused as Android leaves it.
-        playWhenReady = false
-        if (currentMediaItem != null) load(position)
+        // Back on this device where the receiver was: paused after Google Cast, as Android leaves it; a
+        // LAN receiver hands back play or pause as it was.
+        if (handBackPaused || left?.kind == RemoteKind.GOOGLE_CAST) {
+            playWhenReady = false
+        } else if (left != null && left.kind.isLan && !resumeLocalOnError) {
+            // A receiver that failed hands back paused; otherwise as it last reported (paused at the
+            // receiver stays paused), or the app's own wish if it never reported.
+            val status = left.status.value
+            when {
+                status.error != null -> playWhenReady = false
+                !remoteLoadingAtLeave -> playWhenReady = status.playing
+            }
+        }
+        if (currentMediaItem != null) {
+            load(position)
+            if (resumeLocalOnError && !playWhenReady) playWhenReady = true
+        }
     }
 
     /**
@@ -695,10 +751,19 @@ class AvPlayerAdapter internal constructor(
         val request = ++generation
         loadJob?.cancel()
         remoteEndHandled = false
+        remotePositionMs = position
+        remoteStatusAt = TimeSource.Monotonic.markNow()
+        remoteLoading = true
         setState(PlayerConstants.STATE_BUFFERING)
+        val renderer = remote ?: return
         loadJob =
             scope.launch {
                 try {
+                    if (renderer.kind.isLan) {
+                        // A LAN receiver resolves its own AAC stream behind the session's proxy.
+                        renderer.load(media.toRemoteMedia(), position, playWhenReady)
+                        return@launch
+                    }
                     val wantsVideo = watchVideoEnabled && media.isVideo()
                     val audio =
                         if (wantsVideo) {
@@ -714,19 +779,19 @@ class AvPlayerAdapter internal constructor(
                         } ?: error("No stream to cast")
                     if (request != generation) return@launch
                     val contentType = if (url.contains(".m3u8")) "application/x-mpegURL" else "audio/mp4"
-                    IosCastHub.remote?.load(
-                        url = url,
-                        contentType = contentType,
-                        title = media.metadata.title.orEmpty(),
-                        artist = media.metadata.artist.orEmpty(),
-                        artworkUrl = media.metadata.artworkUri,
-                        positionMs = position,
-                        autoplay = playWhenReady,
-                    )
+                    renderer.load(media.toRemoteMedia(url, contentType), position, playWhenReady)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
                     if (request == generation) fail(error.message ?: "Cast failed")
+                } finally {
+                    if (request == generation) {
+                        remoteLoading = false
+                        // A LAN renderer's status now describes the new track. Google Cast's still
+                        // describes the old one until the receiver reports: replaying it would read the
+                        // old track's end as the new one's.
+                        if (remote === renderer && renderer.kind.isLan) onRemoteStatus(renderer, renderer.status.value)
+                    }
                 }
             }
     }
@@ -1026,6 +1091,17 @@ class AvPlayerAdapter internal constructor(
     }
 
     override fun play() = mutate {
+        // On a receiver: Play goes there (applyPlayback); nothing local is prepared. A queue that
+        // ended on the receiver starts its last track over.
+        if (remoteActive) {
+            if (state == PlayerConstants.STATE_ENDED) {
+                playWhenReady = true
+                remoteLoad(0)
+            } else {
+                playWhenReady = true
+            }
+            return@mutate
+        }
         if (state == PlayerConstants.STATE_ENDED && backend != Backend.NONE) {
             // A track parked at its end plays nothing; start it over, as Android and Desktop do.
             pendingSeekPosition = 0
@@ -1052,7 +1128,8 @@ class AvPlayerAdapter internal constructor(
     }
     override fun seekTo(positionMs: Long) = mutate {
         if (remoteActive) {
-            IosCastHub.remote?.seek(positionMs.coerceAtLeast(0))
+            val renderer = remote
+            scope.launch { runCatching { renderer?.seek(positionMs.coerceAtLeast(0)) } }
             listeners.toList().forEach { it.onSeeked(positionMs.coerceAtLeast(0)) }
             return@mutate
         }
@@ -1155,7 +1232,7 @@ class AvPlayerAdapter internal constructor(
     override fun getUnshuffledIndex(shuffledIndex: Int): Int = order.getOrElse(shuffledIndex) { -1 }
     override val isPlaying get() =
         when {
-            remoteActive -> IosCastHub.status.value.playing
+            remoteActive -> remote?.status?.value?.playing == true
             backend == Backend.ENGINE ->
                 state == PlayerConstants.STATE_READY && host.running && currentDeck.playing && !currentDeck.starved
             backend == Backend.VIDEO ->
@@ -1166,8 +1243,8 @@ class AvPlayerAdapter internal constructor(
         when {
             remoteActive -> {
                 // The receiver reports its position now and then; carry it forward while it plays.
-                val status = IosCastHub.status.value
-                status.positionMs + if (status.playing) remoteStatusAt.elapsedNow().inWholeMilliseconds else 0L
+                val status = remote?.status?.value ?: RemoteStatus()
+                remotePositionMs + if (status.playing && status.error == null) remoteStatusAt.elapsedNow().inWholeMilliseconds else 0L
             }
             backend == Backend.ENGINE -> currentDeck.positionMs(host.outputLatencySeconds)
             backend == Backend.VIDEO && videoPlayer.currentItem?.status == AVPlayerItemStatusReadyToPlay ->
@@ -1177,7 +1254,7 @@ class AvPlayerAdapter internal constructor(
         }
     override val duration get() =
         when {
-            remoteActive -> IosCastHub.status.value.durationMs
+            remoteActive -> remote?.status?.value?.durationMs ?: 0L
             backend == Backend.ENGINE -> currentDeck.durationMs
             backend == Backend.VIDEO -> videoPlayer.currentItem?.let { secondsToMillis(CMTimeGetSeconds(it.duration)) } ?: 0L
             else -> 0L

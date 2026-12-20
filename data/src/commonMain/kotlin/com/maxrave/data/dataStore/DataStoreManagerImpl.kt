@@ -23,6 +23,9 @@ import com.maxrave.domain.data.player.ModulationType
 import com.maxrave.domain.data.player.NightLevel
 import com.maxrave.domain.data.player.ReverbPreset
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.manager.LibrefmSessionData
+import com.maxrave.domain.manager.ListenBrainzSessionData
+import com.maxrave.domain.manager.TealSessionData
 import com.maxrave.domain.manager.DataStoreManager.Values.AI_PROVIDER_GEMINI
 import com.maxrave.domain.manager.DataStoreManager.Values.FALSE
 import com.maxrave.domain.manager.DataStoreManager.Values.GITHUB
@@ -1970,18 +1973,136 @@ internal class DataStoreManagerImpl(
             preferences[LISTENBRAINZ_USERNAME] ?: ""
         }
 
-    /** Written as a pair in one edit, like [setLastfmSession]; an empty token clears both. */
+    /** Token and username in one edit, like [setLastfmSession]; the server stays as the user set it. */
     override suspend fun setListenBrainzSession(
         token: String,
+        username: String,
+        validatedFor: String?,
+    ): Boolean {
+        var saved = false
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                val storedApi = settings[LISTENBRAINZ_API]?.takeIf { it.isNotEmpty() } ?: LISTENBRAINZ_OFFICIAL_API
+                if (validatedFor != null && validatedFor != storedApi) return@edit
+                settings[LISTENBRAINZ_TOKEN] = token
+                settings[LISTENBRAINZ_USERNAME] = if (token.isEmpty()) "" else username
+                saved = true
+            }
+        }
+        if (saved) Logger.i("Auth", if (token.isEmpty()) "ListenBrainz: token cleared" else "ListenBrainz: token saved")
+        return saved
+    }
+
+    /** A token belongs to one server, so switching servers drops it in the same edit. */
+    override suspend fun setListenBrainzApiBase(apiBase: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                if ((settings[LISTENBRAINZ_API] ?: "") != apiBase) {
+                    settings[LISTENBRAINZ_TOKEN] = ""
+                    settings[LISTENBRAINZ_USERNAME] = ""
+                }
+                settings[LISTENBRAINZ_API] = apiBase
+            }
+        }
+        Logger.i("Auth", "ListenBrainz: server changed, token cleared")
+    }
+
+    override val listenBrainzApiBase: Flow<String> =
+        settingsDataStore.data.map { preferences -> preferences[LISTENBRAINZ_API] ?: "" }
+
+    override val listenBrainzSession: Flow<ListenBrainzSessionData> =
+        settingsDataStore.data.map { preferences ->
+            ListenBrainzSessionData(
+                token = preferences[LISTENBRAINZ_TOKEN] ?: "",
+                username = preferences[LISTENBRAINZ_USERNAME] ?: "",
+                apiBase = preferences[LISTENBRAINZ_API]?.takeIf { it.isNotEmpty() } ?: LISTENBRAINZ_OFFICIAL_API,
+            )
+        }
+
+    override suspend fun clearListenBrainzSessionIf(
+        token: String,
+        apiBase: String,
+    ) {
+        var cleared = false
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                val storedApi = settings[LISTENBRAINZ_API]?.takeIf { it.isNotEmpty() } ?: LISTENBRAINZ_OFFICIAL_API
+                if (settings[LISTENBRAINZ_TOKEN] == token && storedApi == apiBase) {
+                    settings[LISTENBRAINZ_TOKEN] = ""
+                    settings[LISTENBRAINZ_USERNAME] = ""
+                    cleared = true
+                }
+            }
+        }
+        if (cleared) Logger.i("Auth", "ListenBrainz: token cleared")
+    }
+
+    override val librefmSession: Flow<LibrefmSessionData> =
+        settingsDataStore.data.map { preferences ->
+            LibrefmSessionData(preferences[LIBREFM_SESSION_KEY] ?: "", preferences[LIBREFM_USERNAME] ?: "")
+        }
+
+    override suspend fun setLibrefmSession(
+        sessionKey: String,
         username: String,
     ) {
         withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
-                settings[LISTENBRAINZ_TOKEN] = token
-                settings[LISTENBRAINZ_USERNAME] = if (token.isEmpty()) "" else username
+                settings[LIBREFM_SESSION_KEY] = sessionKey
+                settings[LIBREFM_USERNAME] = if (sessionKey.isEmpty()) "" else username
             }
         }
-        Logger.i("Auth", if (token.isEmpty()) "ListenBrainz: token cleared" else "ListenBrainz: token saved")
+        Logger.i("Auth", if (sessionKey.isEmpty()) "Libre.fm: session cleared" else "Libre.fm: session saved")
+    }
+
+    override val librefmScrobbleEnabled: Flow<String> =
+        settingsDataStore.data.map { preferences -> preferences[LIBREFM_SCROBBLE_ENABLED] ?: TRUE }
+
+    override suspend fun setLibrefmScrobbleEnabled(enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings -> settings[LIBREFM_SCROBBLE_ENABLED] = if (enabled) TRUE else FALSE }
+        }
+    }
+
+    override val tealSession: Flow<TealSessionData> =
+        settingsDataStore.data.map { preferences ->
+            TealSessionData(
+                did = preferences[TEAL_DID] ?: "",
+                handle = preferences[TEAL_HANDLE] ?: "",
+                pdsUrl = preferences[TEAL_PDS] ?: "",
+                appPassword = preferences[TEAL_APP_PASSWORD] ?: "",
+            )
+        }
+
+    override suspend fun setTealSession(session: TealSessionData) {
+        val clear = session.did.isEmpty()
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[TEAL_DID] = session.did
+                settings[TEAL_HANDLE] = if (clear) "" else session.handle
+                settings[TEAL_PDS] = if (clear) "" else session.pdsUrl
+                settings[TEAL_APP_PASSWORD] = if (clear) "" else session.appPassword
+            }
+        }
+        Logger.i("Auth", if (clear) "teal.fm: account cleared" else "teal.fm: account saved")
+    }
+
+    override val tealScrobbleEnabled: Flow<String> =
+        settingsDataStore.data.map { preferences -> preferences[TEAL_SCROBBLE_ENABLED] ?: TRUE }
+
+    override suspend fun setTealScrobbleEnabled(enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings -> settings[TEAL_SCROBBLE_ENABLED] = if (enabled) TRUE else FALSE }
+        }
+    }
+
+    override val tealStatusEnabled: Flow<String> =
+        settingsDataStore.data.map { preferences -> preferences[TEAL_STATUS_ENABLED] ?: FALSE }
+
+    override suspend fun setTealStatusEnabled(enabled: Boolean) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings -> settings[TEAL_STATUS_ENABLED] = if (enabled) TRUE else FALSE }
+        }
     }
 
     override val listenBrainzScrobbleEnabled: Flow<String> =
@@ -2231,6 +2352,19 @@ internal class DataStoreManagerImpl(
         val LISTENBRAINZ_TOKEN = stringPreferencesKey("listenbrainz_token")
         val LISTENBRAINZ_USERNAME = stringPreferencesKey("listenbrainz_username")
         val LISTENBRAINZ_SCROBBLE_ENABLED = stringPreferencesKey("listenbrainz_scrobble_enabled")
+        val LISTENBRAINZ_API = stringPreferencesKey("listenbrainz_api")
+
+        /** Same value as org.simpmusic.listenbrainz.OFFICIAL_API_BASE; data does not see that module's constants here. */
+        const val LISTENBRAINZ_OFFICIAL_API = "https://api.listenbrainz.org/1/"
+        val LIBREFM_SESSION_KEY = stringPreferencesKey("librefm_session")
+        val LIBREFM_USERNAME = stringPreferencesKey("librefm_username")
+        val LIBREFM_SCROBBLE_ENABLED = stringPreferencesKey("librefm_scrobble_enabled")
+        val TEAL_DID = stringPreferencesKey("teal_did")
+        val TEAL_HANDLE = stringPreferencesKey("teal_handle")
+        val TEAL_PDS = stringPreferencesKey("teal_pds")
+        val TEAL_APP_PASSWORD = stringPreferencesKey("teal_app_password")
+        val TEAL_SCROBBLE_ENABLED = stringPreferencesKey("teal_scrobble_enabled")
+        val TEAL_STATUS_ENABLED = stringPreferencesKey("teal_status_enabled")
 
         val LOCAL_TRACKING_ENABLED = stringPreferencesKey("local_tracking_enabled")
 

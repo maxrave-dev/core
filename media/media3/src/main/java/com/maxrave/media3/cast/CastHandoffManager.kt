@@ -21,6 +21,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.simpmusic.cast.currentCastDeviceName
+import org.simpmusic.cast.isGoogleCastSessionActive
 
 /**
  * Owns the local ↔ Cast-receiver handoff.
@@ -60,7 +61,9 @@ internal class CastHandoffManager(
     private val playerListener =
         object : Player.Listener {
             override fun onDeviceInfoChanged(deviceInfo: DeviceInfo) {
-                val remote = deviceInfo.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE
+                // A second check besides the device type: only a real Google Cast session hands off here,
+                // never a LAN receiver (whose player reports itself local anyway).
+                val remote = deviceInfo.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE && (isGoogleCastSessionActive() || isRemote)
                 if (remote == isRemote) return
                 isRemote = remote
                 if (remote) onCastConnected() else onCastDisconnected()

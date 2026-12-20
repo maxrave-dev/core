@@ -1,5 +1,7 @@
 package com.maxrave.data.di
 
+import com.maxrave.data.mediaservice.LanCastManager
+import com.maxrave.domain.mediaservice.player.OutputSwitcher
 import com.maxrave.common.AppIdentity
 import com.maxrave.common.Config.SERVICE_SCOPE
 import com.maxrave.data.io.fileDir
@@ -20,6 +22,7 @@ import com.maxrave.data.repository.LyricsCanvasRepositoryImpl
 import com.maxrave.data.repository.PlaybackPositionRepositoryImpl
 import com.maxrave.data.repository.PlaylistRepositoryImpl
 import com.maxrave.data.repository.PodcastRepositoryImpl
+import com.maxrave.data.repository.CarRepositoryImpl
 import com.maxrave.data.repository.RecognitionHistoryRepositoryImpl
 import com.maxrave.data.repository.SearchRepositoryImpl
 import com.maxrave.data.repository.SongRepositoryImpl
@@ -45,6 +48,7 @@ import com.maxrave.domain.repository.LyricsCanvasRepository
 import com.maxrave.domain.repository.PlaybackPositionRepository
 import com.maxrave.domain.repository.PlaylistRepository
 import com.maxrave.domain.repository.PodcastRepository
+import com.maxrave.domain.repository.CarRepository
 import com.maxrave.domain.repository.RecognitionHistoryRepository
 import com.maxrave.domain.repository.SearchRepository
 import com.maxrave.domain.repository.SongRepository
@@ -127,6 +131,7 @@ val repositoryModule =
             SongRepositoryImpl(get(), get(), get(), get(), get(), get(), get())
         }
 
+        single<OutputSwitcher> { LanCastManager(get(), get(), get()) }
         single<StreamRepository>(createdAtStart = true) {
             StreamRepositoryImpl(get(), get())
         }
@@ -160,6 +165,9 @@ val repositoryModule =
             EqualizerRepositoryImpl(get(), get(), get())
         }
 
+        single<CarRepository> {
+            CarRepositoryImpl(get())
+        }
         single<RecognitionHistoryRepository> {
             RecognitionHistoryRepositoryImpl(get())
         }

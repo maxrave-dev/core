@@ -15,6 +15,7 @@ import com.maxrave.domain.extension.isBefore
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.extension.plusSeconds
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.repository.CastStream
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
@@ -122,6 +123,32 @@ internal class StreamRepositoryImpl(
     override suspend fun getFormatFlow(videoId: String) = localDataSource.getNewFormatAsFlow(videoId)
 
     override fun getExtractSource(videoId: String): String? = youTube.getExtractSource(videoId)
+
+    override suspend fun getCastStream(
+        videoId: String,
+        itag: Int?,
+        preferredAudioLanguage: String?,
+    ): CastStream? {
+        val response =
+            youTube
+                .player(videoId, preferredAudioLanguage = preferredAudioLanguage)
+                .getOrElse {
+                    Logger.w("Stream", "$videoId: cast stream failed: ${it.message}")
+                    return null
+                }.second
+        if (response.videoDetails?.isLive == true) return null
+        val formats = response.streamingData?.adaptiveFormats.orEmpty().filter { it.isAudio && !it.url.isNullOrEmpty() }
+        val wanted = if (itag != null) listOf(itag) else CAST_AAC_ITAGS
+        val format = wanted.firstNotNullOfOrNull { want -> formats.firstOrNull { it.itag == want } } ?: return null
+        Logger.i("Stream", "$videoId: cast stream itag ${format.itag}")
+        return CastStream(
+            url = format.url ?: return null,
+            itag = format.itag,
+            contentLength = format.contentLength,
+            mimeType = format.mimeType.substringBefore(';').ifBlank { "audio/mp4" },
+            durationMs = (response.videoDetails?.lengthSeconds?.toLongOrNull() ?: 0L) * 1000,
+        )
+    }
 
     override suspend fun updateFormat(videoId: String) {
         localDataSource.getNewFormat(videoId)?.let { oldFormat ->
@@ -533,3 +560,6 @@ internal class StreamRepositoryImpl(
         }
     }
 }
+
+/** AAC renditions every DLNA, Sonos and FCast receiver plays: 256 kbps (Premium), then 128 kbps. */
+private val CAST_AAC_ITAGS = listOf(141, 140)

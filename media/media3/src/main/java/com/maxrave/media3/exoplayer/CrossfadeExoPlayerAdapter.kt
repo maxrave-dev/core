@@ -53,6 +53,7 @@ import com.maxrave.media3.audio.EqualizerAudioProcessor
 import com.maxrave.media3.audio.EqualizerCurve
 import com.maxrave.media3.audio.SleepFadeAudioProcessor
 import com.maxrave.media3.audio.StereoEffectsAudioProcessor
+import com.maxrave.media3.lancast.RemoteRendererPlayer
 import com.maxrave.media3.service.mediasourcefactory.isLiveStreamDetected
 import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter.Companion.SPEED_PITCH_STEP
 import com.maxrave.media3.service.mediasourcefactory.MergingMediaSourceFactory
@@ -639,6 +640,11 @@ internal class CrossfadeExoPlayerAdapter(
         }
     }
 
+    /** After a LAN cast: the session's delegate back on the local player before playback resumes here. */
+    internal fun restoreLocalDelegate() {
+        currentPlayer?.let { forwardingPlayer.swapDelegate(it) }
+    }
+
     /** Remote queue advanced — keep the local playlist pointer and UI in sync. */
     internal fun notifyRemoteTransition(playlistIndex: Int) {
         if (!isCastActive || playlistIndex !in playlist.indices) return
@@ -655,6 +661,11 @@ internal class CrossfadeExoPlayerAdapter(
         if (!isCastActive) return
         internalPlayWhenReady = isPlaying
         listeners.forEach { it.onIsPlayingChanged(isPlaying) }
+    }
+
+    internal fun notifyRemoteSeek(positionMs: Long) {
+        cachedPosition = positionMs
+        listeners.forEach { it.onSeeked(positionMs) }
     }
 
     internal fun notifyRemotePlaybackState(playbackState: Int) {
@@ -912,7 +923,8 @@ internal class CrossfadeExoPlayerAdapter(
         if (isCurrentTrackLive()) return
         castRemotePlayer?.let { remote ->
             remote.seekTo(positionMs)
-            cachedPosition = positionMs
+            // The LAN delegate also handles MediaSession seeks and reports them itself.
+            if (remote !is RemoteRendererPlayer) notifyRemoteSeek(positionMs)
             return
         }
         // Reflected immediately so the progress bar does not snap back while the seek is queued.

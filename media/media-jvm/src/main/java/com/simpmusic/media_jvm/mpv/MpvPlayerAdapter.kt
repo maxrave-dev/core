@@ -1,5 +1,10 @@
 package com.simpmusic.media_jvm.mpv
 
+import com.maxrave.domain.data.player.GenericCastState
+import com.maxrave.domain.mediaservice.player.RemoteOutputs
+import com.maxrave.domain.mediaservice.player.RemoteRenderer
+import com.maxrave.domain.mediaservice.player.RemoteStatus
+import com.maxrave.domain.mediaservice.player.toRemoteMedia
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.data.player.AppOnScreen
 import com.maxrave.domain.data.player.AudioEffects
@@ -117,6 +122,16 @@ class MpvPlayerAdapter(
                     clearPrecacheExceptCurrentInternal()
                     triggerPrecachingInternal()
                 }
+        }
+
+        coroutineScope.launch {
+            RemoteOutputs.active.collectLatest { renderer ->
+                if (renderer !== remote) {
+                    if (remote != null) leaveRemote()
+                    if (renderer != null) enterRemote(renderer)
+                }
+                renderer?.status?.collect { status -> onRemoteStatus(renderer, status) }
+            }
         }
 
         // Load crossfade settings
@@ -320,6 +335,13 @@ class MpvPlayerAdapter(
     private var retryVideoId: String? = null
     private val maxRetryCount = 2
 
+    // LAN cast (DLNA, Sonos, FCast): while a receiver is connected the queue plays there and no mpv
+    // handle is open. Followed from RemoteOutputs.active, written only by the output switcher.
+    private var remote: RemoteRenderer? = null
+    private var remoteLoading = false
+    private var remoteEndHandled = false
+    private var remoteStatusAt = TimeSource.Monotonic.markNow()
+
     // Playlist management
     private val playlist = mutableListOf<GenericMediaItem>()
     private var localCurrentMediaItemIndex = -1
@@ -360,6 +382,18 @@ class MpvPlayerAdapter(
 
     override fun play() {
         Logger.d(TAG, "play() called (current state: $internalState)")
+        remote?.let { renderer ->
+            internalPlayWhenReady = true
+            // While a track is being handed over, the load itself starts it from internalPlayWhenReady.
+            coroutineScope.launch {
+                if (internalState == InternalState.ENDED) {
+                    loadAndPlayTrackInternal(localCurrentMediaItemIndex, 0L, shouldPlay = true)
+                } else if (!remoteLoading) {
+                    runCatching { renderer.play() }
+                }
+            }
+            return
+        }
         coroutineScope.launch {
             when (internalState) {
                 InternalState.READY, InternalState.ENDED, InternalState.PAUSED -> {
@@ -402,6 +436,16 @@ class MpvPlayerAdapter(
 
     override fun pause() {
         Logger.d(TAG, "pause() called (current state: $internalState)")
+        remote?.let { renderer ->
+            internalPlayWhenReady = false
+            coroutineScope.launch { if (!remoteLoading) runCatching { renderer.pause() } }
+            // Clear sleep-timer attenuation before local playback resumes.
+            if (internalSleepFadeFactor < 1f) {
+                internalSleepFadeFactor = 1f
+                forEachLiveHandle { it.setSleepFadeVolume(100) }
+            }
+            return
+        }
         coroutineScope.launch {
             try {
                 // Pausing mid-crossfade stays on A+1 — the track the UI already shows — and freezes
@@ -449,6 +493,12 @@ class MpvPlayerAdapter(
     }
 
     override fun stop() {
+        // On a LAN receiver Stop pauses it: the session stays, nothing starts on this computer.
+        remote?.let { renderer ->
+            internalPlayWhenReady = false
+            coroutineScope.launch { runCatching { renderer.pause() } }
+            return
+        }
         coroutineScope.launch {
             currentPlayer?.let { player ->
                 Logger.d(TAG, "Stop called")
@@ -464,6 +514,14 @@ class MpvPlayerAdapter(
         if (isCurrentTrackLive()) return
         // Updated here rather than inside the coroutine so the UI reflects the seek immediately.
         cachedPosition = positionMs
+        remote?.let { renderer ->
+            remoteStatusAt = TimeSource.Monotonic.markNow()
+            coroutineScope.launch {
+                runCatching { renderer.seek(positionMs) }
+                notifyListeners { onSeeked(positionMs) }
+            }
+            return
+        }
         // The mpv call hops to the player thread, same as the volume setters: reaching into a
         // handle from the caller's thread races the release that happens on the player thread, and
         // a handle destroyed between the isReleased check and the native call is a use-after-free.
@@ -564,16 +622,24 @@ class MpvPlayerAdapter(
             // A live broadcast has no start to go back to, so Previous always means the previous track.
             if (cachedPosition > positionThresholdMs && !isCurrentTrackLive()) {
                 Logger.d(TAG, "seekToPrevious: pos=${cachedPosition}ms > ${positionThresholdMs}ms — seeking to start")
-                currentPlayer?.seekTo(0)
-                cachedPosition = 0
+                if (remote != null) {
+                    seekTo(0L)
+                } else {
+                    currentPlayer?.seekTo(0)
+                    cachedPosition = 0
+                }
             } else if (hasPreviousMediaItem()) {
                 Logger.d(TAG, "seekToPrevious: pos=${cachedPosition}ms <= ${positionThresholdMs}ms — going to previous track")
                 val prevIndex = getPreviousMediaItemIndex()
                 seekTo(prevIndex, 0)
             } else if (!isCurrentTrackLive()) {
                 Logger.d(TAG, "seekToPrevious: No previous item, seeking to start")
-                currentPlayer?.seekTo(0)
-                cachedPosition = 0
+                if (remote != null) {
+                    seekTo(0L)
+                } else {
+                    currentPlayer?.seekTo(0)
+                    cachedPosition = 0
+                }
             }
         }
     }
@@ -934,10 +1000,14 @@ class MpvPlayerAdapter(
     // ========== Playback State Properties ==========
 
     override val isPlaying: Boolean
-        get() = internalState == InternalState.PLAYING
+        get() = remote?.status?.value?.playing ?: (internalState == InternalState.PLAYING)
 
     override val currentPosition: Long
-        get() = cachedPosition
+        get() =
+            remote?.status?.value?.let { status ->
+                // The receiver reports its position about once a second; carried forward while it plays.
+                cachedPosition + if (status.playing) remoteStatusAt.elapsedNow().inWholeMilliseconds else 0L
+            } ?: cachedPosition
 
     override val duration: Long
         get() = cachedDuration
@@ -1679,6 +1749,112 @@ class MpvPlayerAdapter(
         }
     }
 
+    // ========== LAN cast ==========
+
+    private suspend fun enterRemote(renderer: RemoteRenderer) {
+        val position = cachedPosition
+        if (isCrossfading) commitIncomingAsCurrent()
+        currentLoadJob?.cancel()
+        stopPositionUpdates()
+        cleanupEventListenerInternal()
+        unpinCurrent()
+        currentPlayer?.release()
+        currentPlayer = null
+        currentPlayerIsVideo = false
+        _currentVideoFrames.value = null
+        remote = renderer
+        notifyListeners { onCastStateChanged(GenericCastState(isRemote = true, deviceName = renderer.name)) }
+        currentMediaItem?.let { remoteLoad(renderer, it, position, internalPlayWhenReady) }
+    }
+
+    private fun leaveRemote() {
+        val handBackPaused = RemoteOutputs.handBackPaused
+        RemoteOutputs.handBackPaused = false
+        val position = currentPosition
+        val leaving = remote
+        when {
+            handBackPaused -> internalPlayWhenReady = false
+            leaving?.resumeLocalOnError == true -> internalPlayWhenReady = true
+            leaving?.status?.value?.error != null -> internalPlayWhenReady = false
+        }
+        remote = null
+        remoteLoading = false
+        currentLoadJob?.cancel()
+        notifyListeners { onCastStateChanged(GenericCastState.NOT_CASTING) }
+        // Back on this computer where the receiver was, playing or paused as it was.
+        if (localCurrentMediaItemIndex in playlist.indices) {
+            loadAndPlayTrackInternal(localCurrentMediaItemIndex, position, internalPlayWhenReady)
+        }
+    }
+
+    private fun remoteLoad(
+        renderer: RemoteRenderer,
+        mediaItem: GenericMediaItem,
+        positionMs: Long,
+        shouldPlay: Boolean,
+    ) {
+        remoteEndHandled = false
+        remoteLoading = true
+        // Only ever raised here: prepare() asks with false, and must not undo a Play given meanwhile.
+        if (shouldPlay) internalPlayWhenReady = true
+        cachedPosition = positionMs
+        remoteStatusAt = TimeSource.Monotonic.markNow()
+        transitionToState(InternalState.PREPARING)
+        notifyListeners { onMediaItemTransition(mediaItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO) }
+        currentLoadJob =
+            coroutineScope.launch {
+                renderer.load(mediaItem.toRemoteMedia(), positionMs, internalPlayWhenReady)
+                if (remote === renderer) {
+                    remoteLoading = false
+                    // Play or Pause given while the track was handed over.
+                    val status = renderer.status.value
+                    if (status.error == null && status.playing != internalPlayWhenReady) {
+                        runCatching { if (internalPlayWhenReady) renderer.play() else renderer.pause() }
+                    }
+                    onRemoteStatus(renderer, renderer.status.value)
+                }
+            }
+    }
+
+    private fun onRemoteStatus(
+        renderer: RemoteRenderer,
+        status: RemoteStatus,
+    ) {
+        if (remote !== renderer || remoteLoading) return
+        // A receiver that failed hands back paused.
+        if (status.error != null) {
+            internalPlayWhenReady = false
+            return
+        }
+        // Paused or resumed on the receiver itself: the handback follows what it last reported.
+        if (!status.buffering) internalPlayWhenReady = status.playing
+        remoteStatusAt = TimeSource.Monotonic.markNow()
+        cachedPosition = status.positionMs
+        if (status.durationMs > 0) cachedDuration = status.durationMs
+        when {
+            status.buffering -> transitionToState(InternalState.PREPARING)
+            status.playing -> transitionToState(InternalState.PLAYING)
+            internalState != InternalState.ENDED -> transitionToState(InternalState.PAUSED)
+        }
+        // PAUSED does not end the loading PREPARING started (only READY and PLAYING do).
+        if (!status.buffering && cachedIsLoading) {
+            cachedIsLoading = false
+            notifyListeners { onIsLoadingChanged(false) }
+        }
+        if (status.finished && !remoteEndHandled) {
+            remoteEndHandled = true
+            when {
+                internalRepeatMode == PlayerConstants.REPEAT_MODE_ONE ->
+                    loadAndPlayTrackInternal(localCurrentMediaItemIndex, 0L, shouldPlay = true)
+                hasNextMediaItem() -> {
+                    internalPlayWhenReady = true
+                    seekTo(getNextMediaItemIndex(), 0)
+                }
+                else -> transitionToState(InternalState.ENDED)
+            }
+        }
+    }
+
     /**
      * Load and play track - MUST run on coroutineScope
      */
@@ -1693,6 +1869,10 @@ class MpvPlayerAdapter(
         val videoId = mediaItem.mediaId
 
         currentLoadJob?.cancel()
+        remote?.let { renderer ->
+            remoteLoad(renderer, mediaItem, startPositionMs, shouldPlay)
+            return
+        }
 
         currentLoadJob =
             coroutineScope.launch {

@@ -21,6 +21,12 @@
     <string name="view_count">%1$s views</string>
     <string name="song">Song</string>
     <string name="play_all">Play all</string>
+    <string name="pinned">Pinned</string>
+    <string name="quick_add">Quick add</string>
+    <string name="quick_add_done">Added to %1$s</string>
+    <string name="quick_add_not_set">Pick a Quick-add playlist in SimpMusic, Settings, Android Auto</string>
+    <string name="quick_add_failed">Couldn\'t add this song</string>
+    <string name="nothing_playing">Nothing is playing</string>
     <plurals name="n_song">
         <item quantity="one">%d song</item>
         <item quantity="other">%d songs</item>

@@ -31,6 +31,7 @@ import com.maxrave.domain.data.entities.PlaylistEntity
 import com.maxrave.domain.data.entities.PodcastWithEpisodes
 import com.maxrave.domain.data.entities.PodcastsEntity
 import com.maxrave.domain.data.entities.QueueEntity
+import com.maxrave.domain.data.entities.CarPinnedPlaylistEntity
 import com.maxrave.domain.data.entities.RecognizedSongEntity
 import com.maxrave.domain.data.entities.SearchHistory
 import com.maxrave.domain.data.entities.SetVideoIdEntity
@@ -876,6 +877,23 @@ interface DatabaseDao {
 
     @Query("DELETE FROM playback_position WHERE videoId NOT IN (SELECT videoId FROM playback_position ORDER BY savedAt DESC LIMIT :limit)")
     suspend fun keepNewestPlaybackPositions(limit: Int)
+
+    // Playlists pinned for Android Auto, in the order the user put them
+    @Query("SELECT * FROM car_pinned_playlist ORDER BY position")
+    fun getCarPinnedPlaylists(): Flow<List<CarPinnedPlaylistEntity>>
+
+    @Query("DELETE FROM car_pinned_playlist")
+    suspend fun deleteCarPinnedPlaylists()
+
+    @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
+    suspend fun insertCarPinnedPlaylists(playlists: List<CarPinnedPlaylistEntity>)
+
+    /** The whole list at once: reordering moves every row, so it is rewritten in one transaction. */
+    @Transaction
+    suspend fun replaceCarPinnedPlaylists(playlists: List<CarPinnedPlaylistEntity>) {
+        deleteCarPinnedPlaylists()
+        insertCarPinnedPlaylists(playlists)
+    }
 
     // Songs recognized through the microphone, newest first
     @Query("SELECT * FROM recognized_song ORDER BY recognizedAt DESC")

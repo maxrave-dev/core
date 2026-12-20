@@ -86,6 +86,11 @@ kotlin {
                 implementation(projects.listenTogether)
                 // ListenBrainz needs no app secret, so every build carries it.
                 implementation(projects.listenbrainz)
+                // Libre.fm and teal.fm need no app secret either, so every build carries them.
+                implementation(projects.librefm)
+                implementation(projects.teal)
+                // DLNA, Sonos and FCast casting: plain Kotlin, no GMS, so every build carries it.
+                implementation(projects.lanCast)
 
                 // Last.fm (gated: real scrobbler for full builds, no-op stub for FOSS builds)
                 if (isFullBuild) {

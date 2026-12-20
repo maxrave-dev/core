@@ -79,7 +79,26 @@ data class RelatedPage(
             songString: String = "Song",
         ): YTItem? {
             return when {
-                renderer.isSong ->
+                renderer.isSong -> {
+                    val groups = renderer.subtitle?.runs?.splitBySeparator() ?: return null
+                    val leadingRun = groups.first().singleOrNull()
+                    val nextGroup = groups.getOrNull(1)
+                    // The type label is a plain run. Its locale can differ from the caller's
+                    // resources, so also recognize the artist group by its browse endpoints.
+                    val artistRuns =
+                        if (leadingRun != null && leadingRun.navigationEndpoint == null && nextGroup != null &&
+                            nextGroup.any { run ->
+                                val endpoint = run.navigationEndpoint?.browseEndpoint
+                                endpoint != null && (endpoint.isArtistEndpoint || endpoint.browseId.startsWith("UC"))
+                            }
+                        ) {
+                            nextGroup
+                        } else {
+                            groups.firstOrNull { group ->
+                                val run = group.firstOrNull()
+                                run == null || run.text != songString || run.navigationEndpoint != null
+                            } ?: return null
+                        }
                     SongItem(
                         id = renderer.navigationEndpoint?.watchEndpoint?.videoId ?: return null,
                         title =
@@ -88,20 +107,12 @@ data class RelatedPage(
                                 ?.firstOrNull()
                                 ?.text ?: return null,
                         artists =
-                            renderer.subtitle
-                                ?.runs
-                                ?.splitBySeparator()
-                                ?.filterNot {
-                                    it.firstOrNull()?.text == songString &&
-                                        it.firstOrNull()?.navigationEndpoint == null
-                                }?.firstOrNull()
-                                ?.oddElements()
-                                ?.map {
-                                    Artist(
-                                        name = it.text,
-                                        id = it.navigationEndpoint?.browseEndpoint?.browseId,
-                                    )
-                                } ?: return null,
+                            artistRuns.oddElements().map {
+                                Artist(
+                                    name = it.text,
+                                    id = it.navigationEndpoint?.browseEndpoint?.browseId,
+                                )
+                            },
                         album = null,
                         duration = null,
                         thumbnail = renderer.thumbnailRenderer?.musicThumbnailRenderer?.getThumbnailUrl() ?: return null,
@@ -109,6 +120,7 @@ data class RelatedPage(
                         musicVideoType = renderer.musicVideoType,
                         isLive = renderer.isLive,
                     )
+                }
 
                 renderer.isVideo ->
                     VideoItem(

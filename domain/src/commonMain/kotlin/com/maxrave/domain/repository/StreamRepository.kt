@@ -75,4 +75,25 @@ interface StreamRepository {
      * describes one extraction rather than the format row, which outlives it in the cache.
      */
     fun getExtractSource(videoId: String): String?
+
+    /**
+     * An AAC stream for a LAN receiver (DLNA, Sonos, FCast), kept in memory only: unlike [getStream]
+     * nothing is written to the format table this device plays from. With [itag] set (a refresh after
+     * the link expired) only that itag is taken, so the receiver keeps reading the same file. Null when
+     * there is no AAC rendition.
+     */
+    suspend fun getCastStream(
+        videoId: String,
+        itag: Int? = null,
+        preferredAudioLanguage: String? = null,
+    ): CastStream?
 }
+
+/** An AAC rendition handed to a LAN receiver through the cast proxy. */
+data class CastStream(
+    val url: String,
+    val itag: Int,
+    val contentLength: Long?,
+    val mimeType: String,
+    val durationMs: Long,
+)

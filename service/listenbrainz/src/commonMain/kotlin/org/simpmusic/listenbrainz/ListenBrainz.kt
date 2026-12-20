@@ -1,6 +1,8 @@
 package org.simpmusic.listenbrainz
 
 import com.maxrave.ktorext.getEngine
+import com.maxrave.ktorext.lanHttpEngine
+import com.maxrave.ktorext.network.isLocalHost
 import com.maxrave.logger.Logger
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
@@ -14,6 +16,7 @@ import io.ktor.content.TextContent
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.Url
 import io.ktor.http.isSuccess
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -32,7 +35,8 @@ import kotlin.coroutines.cancellation.CancellationException
 // API: https://listenbrainz.readthedocs.io/en/latest/users/api/core.html
 
 private const val TAG = "ListenBrainz"
-private const val API = "https://api.listenbrainz.org/1/"
+/** listenbrainz.org's own API. A self-hosted server that speaks the same API can be used instead. */
+const val OFFICIAL_API_BASE = "https://api.listenbrainz.org/1/"
 private const val CLIENT_NAME = "SimpMusic"
 
 /** What a listen says about a track, in the shape of ListenBrainz's `track_metadata`. */
@@ -68,12 +72,38 @@ sealed interface ListenBrainzOutcome {
         val message: String,
         val retryable: Boolean = false,
     ) : ListenBrainzOutcome
+
+    /** HTTP 413: the body is over the server's limit (multi-scrobbler defaults to 100 KB). */
+    data object TooLarge : ListenBrainzOutcome
+}
+
+/**
+ * The API base the user typed, cleaned up: trimmed, with a trailing slash. Null when it is not an
+ * http(s) URL, or when it is plain http to a host outside the user's own network: the token rides
+ * in every request, so it only goes out unencrypted to a server at home.
+ * Only the standard layout is supported: `<base>validate-token` and `<base>submit-listens`.
+ */
+fun normalizeApiBase(input: String): String? {
+    val trimmed = input.trim()
+    if (trimmed.isEmpty()) return OFFICIAL_API_BASE
+    val url = runCatching { Url(trimmed) }.getOrNull() ?: return null
+    if (url.host.isEmpty()) return null
+    val scheme = url.protocol.name
+    if (scheme != "https" && !(scheme == "http" && isLocalHost(url.host))) return null
+    if (!trimmed.startsWith("$scheme://", ignoreCase = true)) return null
+    return if (trimmed.endsWith("/")) trimmed else "$trimmed/"
 }
 
 private val json = Json { ignoreUnknownKeys = true }
 
-private val client =
-    HttpClient(getEngine()) {
+// Credentials ride in every request, so neither client follows a redirect: a server must not be
+// able to send the token on to another host.
+private val client = listenBrainzClient(HttpClient(getEngine()))
+private val lanClient = listenBrainzClient(HttpClient(lanHttpEngine()))
+
+private fun listenBrainzClient(base: HttpClient): HttpClient =
+    base.config {
+        followRedirects = false
         install(HttpTimeout) {
             connectTimeoutMillis = 15_000
             requestTimeoutMillis = 15_000
@@ -81,11 +111,17 @@ private val client =
         }
     }
 
+/** Plain http only ever reaches a local host ([normalizeApiBase]); iOS needs [lanHttpEngine] for it. */
+private fun clientFor(apiBase: String): HttpClient = if (apiBase.startsWith("http://")) lanClient else client
+
 /** Checks a pasted token. `GET /1/validate-token` answers 200 either way and says so in `valid`. */
-suspend fun validateToken(token: String): ListenBrainzTokenCheck =
+suspend fun validateToken(
+    token: String,
+    apiBase: String = OFFICIAL_API_BASE,
+): ListenBrainzTokenCheck =
     try {
         val response =
-            client.get(API + "validate-token") {
+            clientFor(apiBase).get(apiBase + "validate-token") {
                 header(HttpHeaders.Authorization, "Token ${token.trim()}")
             }
         val body = response.bodyAsText()
@@ -112,14 +148,16 @@ suspend fun validateToken(token: String): ListenBrainzTokenCheck =
 suspend fun submitPlayingNow(
     token: String,
     track: ListenBrainzTrack,
-): ListenBrainzOutcome = submit(token, listenPayload(track, listenedAtEpochSeconds = null))
+    apiBase: String = OFFICIAL_API_BASE,
+): ListenBrainzOutcome = submit(token, apiBase, listenPayload(track, listenedAtEpochSeconds = null))
 
 /** Records a listen. [listenedAtEpochSeconds] is when playback started. */
 suspend fun submitListen(
     token: String,
     track: ListenBrainzTrack,
     listenedAtEpochSeconds: Long,
-): ListenBrainzOutcome = submit(token, listenPayload(track, listenedAtEpochSeconds))
+    apiBase: String = OFFICIAL_API_BASE,
+): ListenBrainzOutcome = submit(token, apiBase, listenPayload(track, listenedAtEpochSeconds))
 
 /** Listens this many to a request at most; ListenBrainz's own limit is 1000. */
 const val MAX_IMPORT_BATCH = 500
@@ -131,23 +169,26 @@ const val MAX_IMPORT_BATCH = 500
 suspend fun submitImport(
     token: String,
     listens: List<Pair<ListenBrainzTrack, Long>>,
-): ListenBrainzOutcome = submit(token, importPayload(listens))
+    apiBase: String = OFFICIAL_API_BASE,
+): ListenBrainzOutcome = submit(token, apiBase, importPayload(listens))
 
 private suspend fun submit(
     token: String,
+    apiBase: String,
     payload: JsonObject?,
 ): ListenBrainzOutcome {
     // ListenBrainz rejects a listen without both names (HTTP 400), so it is not worth sending.
     payload ?: return ListenBrainzOutcome.Error("Missing artist or track name")
     return try {
         val response: HttpResponse =
-            client.post(API + "submit-listens") {
+            clientFor(apiBase).post(apiBase + "submit-listens") {
                 header(HttpHeaders.Authorization, "Token ${token.trim()}")
                 setBody(TextContent(payload.toString(), ContentType.Application.Json))
             }
         when {
             response.status.isSuccess() -> ListenBrainzOutcome.Ok
             response.status == HttpStatusCode.Unauthorized -> ListenBrainzOutcome.InvalidToken
+            response.status == HttpStatusCode.PayloadTooLarge -> ListenBrainzOutcome.TooLarge
             else ->
                 ListenBrainzOutcome.Error(
                     message = "HTTP ${response.status.value}: ${response.bodyAsText().take(200)}",

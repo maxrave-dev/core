@@ -346,7 +346,13 @@ class JvmMediaPlayerHandlerImpl(
     override val currentSongIndex: StateFlow<Int> = _currentSongIndex.asStateFlow()
 
     // Desktop never casts; expose a fixed not-casting state to satisfy the interface.
-    override val castState: StateFlow<GenericCastState> = MutableStateFlow(GenericCastState.NOT_CASTING).asStateFlow()
+    // Set while the queue plays on a LAN receiver (MpvPlayerAdapter reports it).
+    private val _castState = MutableStateFlow(GenericCastState.NOT_CASTING)
+    override val castState: StateFlow<GenericCastState> = _castState.asStateFlow()
+
+    override fun onCastStateChanged(castState: GenericCastState) {
+        _castState.value = castState
+    }
 
     // List of Specific variables
 
@@ -1142,7 +1148,7 @@ class JvmMediaPlayerHandlerImpl(
                         // Riding the existing 5s tick instead of adding one: the scrobble point is
                         // half the track or four minutes, so five seconds of granularity is plenty
                         // and the 100ms loop stays as cheap as it was.
-                        scrobbler.onProgress(player.currentPosition)
+                        scrobbler.onProgress(player.currentPosition, player.isPlaying)
                     }
                 }
             }
@@ -1224,16 +1230,19 @@ class JvmMediaPlayerHandlerImpl(
             }
 
             PlayerEvent.Next -> {
+                scrobbler.onSkipped()
                 resetCrossfade()
                 player.seekToNext()
             }
 
             PlayerEvent.Previous -> {
+                scrobbler.onSkipped()
                 resetCrossfade()
                 player.seekToPrevious()
             }
 
             PlayerEvent.SkipToPrevious -> {
+                scrobbler.onSkipped()
                 resetCrossfade()
                 player.seekToPreviousMediaItem()
             }
@@ -1472,6 +1481,7 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun playMediaItemInMediaSource(index: Int) {
+        scrobbler.onSkipped()
         dislikedSongs.onChosen(
             queueData.value.data.listTracks
                 .getOrNull(index)
@@ -2469,6 +2479,7 @@ class JvmMediaPlayerHandlerImpl(
         type: String,
         index: Int?,
     ) {
+        scrobbler.onSkipped()
         val track =
             when (anyTrack) {
                 is Track -> anyTrack
@@ -2875,6 +2886,7 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
+        coroutineScope.launch { scrobbler.onPlayingChanged(isPlaying, player.currentPosition) }
         _controlState.value = _controlState.value.copy(isPlaying = isPlaying)
         if (isPlaying) {
             pauseWhenMuted.onPlaying()
@@ -3144,6 +3156,9 @@ class JvmMediaPlayerHandlerImpl(
         _controlState.update {
             it.copy(isCrossfading = isCrossfading)
         }
+        // teal.fm's short-track rule allows for a fade only when one really ran.
+        if (isCrossfading) coroutineScope.launch { scrobbler.onCrossfadeStarted() }
+        if (!isCrossfading) coroutineScope.launch { scrobbler.onCrossfadeEnded() }
         // A radio batch lands 1–3 s after the transition that asked for it, which with crossfade on
         // is mid-fade, and the adapters refuse to trim while fading (the fade remembers the track it
         // may revert to as a playlist POSITION). Retry the moment the fade ends, or users with

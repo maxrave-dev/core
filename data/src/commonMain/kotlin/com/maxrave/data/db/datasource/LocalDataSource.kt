@@ -30,6 +30,7 @@ import com.maxrave.domain.data.entities.PlaybackPositionEntity
 import com.maxrave.domain.data.entities.PlaylistEntity
 import com.maxrave.domain.data.entities.PodcastsEntity
 import com.maxrave.domain.data.entities.QueueEntity
+import com.maxrave.domain.data.entities.CarPinnedPlaylistEntity
 import com.maxrave.domain.data.entities.RecognizedSongEntity
 import com.maxrave.domain.data.entities.SearchHistory
 import com.maxrave.domain.data.entities.SetVideoIdEntity
@@ -608,6 +609,10 @@ internal class LocalDataSource(
     }
 
     suspend fun deletePlaybackPosition(videoId: String) = databaseDao.deletePlaybackPosition(videoId)
+
+    fun getCarPinnedPlaylists() = databaseDao.getCarPinnedPlaylists()
+
+    suspend fun replaceCarPinnedPlaylists(playlists: List<CarPinnedPlaylistEntity>) = databaseDao.replaceCarPinnedPlaylists(playlists)
 
     fun getRecognizedSongs() = databaseDao.getRecognizedSongs()
 

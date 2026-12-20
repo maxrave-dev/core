@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pinned">Đã ghim</string>
+    <string name="quick_add">Thêm nhanh</string>
+    <string name="quick_add_done">Đã thêm vào %1$s</string>
+    <string name="quick_add_not_set">Chọn danh sách phát để thêm nhanh trong Cài đặt Android Auto của SimpMusic</string>
+    <string name="quick_add_failed">Không thể thêm bài hát này</string>
+    <string name="nothing_playing">Không có bài hát nào đang phát</string>
+</resources>

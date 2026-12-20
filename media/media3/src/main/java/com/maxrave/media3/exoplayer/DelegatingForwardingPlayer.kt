@@ -94,7 +94,8 @@ internal class DelegatingForwardingPlayer(
     // ========== Playback-Ended Suppression ==========
 
     /**
-     * When true, [getPlaybackState] remaps [Player.STATE_ENDED] to [Player.STATE_BUFFERING].
+     * When true, [getPlaybackState] remaps [Player.STATE_ENDED] to [Player.STATE_BUFFERING]
+     * only while the delegate still has a media item.
      *
      * This prevents [androidx.media3.session.MediaLibraryService] from dropping the
      * foreground-service notification during the gap between one ExoPlayer finishing
@@ -108,7 +109,8 @@ internal class DelegatingForwardingPlayer(
 
     override fun getPlaybackState(): Int {
         val state = super.getPlaybackState()
-        if (state == Player.STATE_ENDED && suppressPlaybackEnded) {
+        // An empty playlist also reports ENDED after a clear, but it cannot buffer.
+        if (state == Player.STATE_ENDED && suppressPlaybackEnded && !currentTimeline.isEmpty) {
             return Player.STATE_BUFFERING
         }
         return state

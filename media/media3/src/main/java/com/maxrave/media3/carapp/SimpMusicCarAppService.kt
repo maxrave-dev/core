@@ -74,7 +74,7 @@ internal class SimpMusicCarSession : Session() {
         carContext.getCarService(ScreenManager::class.java).push(
             LibraryTabCarScreen(carContext, ::ensureBrowser),
         )
-        return NowPlayingCarScreen(carContext)
+        return NowPlayingCarScreen(carContext, ::ensureBrowser)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -85,7 +85,7 @@ internal class SimpMusicCarSession : Session() {
             if (screenManager.top !is NowPlayingCarScreen) {
                 // Pop first: the browse stack may already sit at the host's 5-screen cap
                 screenManager.popToRoot()
-                screenManager.push(NowPlayingCarScreen(carContext))
+                screenManager.push(NowPlayingCarScreen(carContext, ::ensureBrowser))
             }
         }
     }

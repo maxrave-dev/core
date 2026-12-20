@@ -18,10 +18,14 @@ internal data class PendingScrobble(
     val durationSeconds: Int? = null,
     val videoId: String? = null,
     val startedAtEpochSeconds: Long,
+    /** teal.fm only: the record key made once for this play, so a resend writes the same record. */
+    val tid: String? = null,
+    /** teal.fm only: all the play's artists, in order. */
+    val artists: List<String>? = null,
 )
 
 /**
- * Plays waiting for Last.fm or ListenBrainz, oldest first, one list per service, in a preferences
+ * Plays waiting for Last.fm, ListenBrainz, Libre.fm or teal.fm, oldest first, one list per service, in a preferences
  * file of its own: it is not in the settings backup, so a restored backup never resends another
  * device's plays. Each list belongs to the account it was recorded for and is dropped as soon as
  * another account asks for it, so a play never lands on the wrong profile.
@@ -34,6 +38,8 @@ internal class ScrobbleQueue(
     ) {
         LASTFM("lastfm"),
         LISTENBRAINZ("listenbrainz"),
+        LIBREFM("librefm"),
+        TEAL("teal"),
         ;
 
         val account = stringPreferencesKey("${key}_account")
@@ -66,6 +72,16 @@ internal class ScrobbleQueue(
             prefs[service.account] = account
             prefs[service.pending] = json.encodeToString((current + play).takeLast(MAX_PENDING))
         }
+    }
+
+    /** Small values kept with the queue, outside the settings backup (teal.fm's status record of this device). */
+    suspend fun note(key: String): String? = store.data.first()[stringPreferencesKey(key)]
+
+    suspend fun setNote(
+        key: String,
+        value: String?,
+    ) {
+        store.edit { prefs -> if (value == null) prefs.remove(stringPreferencesKey(key)) else prefs[stringPreferencesKey(key)] = value }
     }
 
     /** Removes the oldest [count] plays, the ones just sent. */

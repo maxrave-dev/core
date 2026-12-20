@@ -92,7 +92,7 @@ internal class SearchCarScreen(
                         playViaBrowser(carContext, browserProvider(), item, TAG)
                         // Land back on the playback screen, matching the classic surface
                         screenManager.popToRoot()
-                        screenManager.push(NowPlayingCarScreen(carContext))
+                        screenManager.push(NowPlayingCarScreen(carContext, browserProvider))
                     },
                 )
             }

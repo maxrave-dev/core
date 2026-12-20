@@ -101,7 +101,7 @@ internal class MediaListCarScreen(
                         .Builder(Action.MEDIA_PLAYBACK)
                         .setOnClickListener {
                             screenManager.popToRoot()
-                            screenManager.push(NowPlayingCarScreen(carContext))
+                            screenManager.push(NowPlayingCarScreen(carContext, browserProvider))
                         }.build(),
                 ).setHeader(
                     Header
@@ -131,7 +131,7 @@ internal class MediaListCarScreen(
                         playViaBrowser(carContext, browserProvider(), item, TAG)
                         // Land back on the playback screen, matching the classic surface
                         screenManager.popToRoot()
-                        screenManager.push(NowPlayingCarScreen(carContext))
+                        screenManager.push(NowPlayingCarScreen(carContext, browserProvider))
                     }
                 },
             )

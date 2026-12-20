@@ -670,6 +670,10 @@ object MEDIA_CUSTOM_COMMAND {
     // Android Auto (Car App Library): asks the session for its platform token
     const val GET_PLATFORM_TOKEN = "get_platform_token"
     const val KEY_PLATFORM_TOKEN = "platform_token"
+
+    // Android Auto: adds the playing song to the Quick-add playlist; the reply carries KEY_MESSAGE
+    const val QUICK_ADD = "quick_add"
+    const val KEY_MESSAGE = "message"
 }
 
 object MEDIA_NOTIFICATION {
