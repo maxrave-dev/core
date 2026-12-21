@@ -62,6 +62,8 @@ internal class SimpMusicCarAppService : CarAppService() {
             HostValidator
                 .Builder(applicationContext)
                 .addAllowedHosts(androidx.car.app.R.array.hosts_allowlist_sample)
+                // AARE's official release signing certificate (https://github.com/prototux/AARE#install).
+                .addAllowedHost("net.prototux.aare", "63ef0de1db2c09bb7fb25ce7ea4adc3538af423b885278b59df2889c7f18286f")
                 .build()
         }
 
