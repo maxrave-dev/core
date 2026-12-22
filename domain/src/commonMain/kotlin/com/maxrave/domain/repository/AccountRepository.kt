@@ -21,10 +21,18 @@ package com.maxrave.domain.repository
 
 import com.maxrave.domain.data.entities.GoogleAccountEntity
 import com.maxrave.domain.data.model.account.AccountInfo
+import com.maxrave.domain.utils.Resource
 import kotlinx.coroutines.flow.Flow
 
 interface AccountRepository {
     fun getAccountInfo(cookie: String): Flow<List<AccountInfo>>
+
+    /** Whether YouTube still accepts this sign-in. An error means it gave no answer, not that the sign-in expired. */
+    fun isYouTubeSessionValid(
+        cookie: String,
+        authUser: Int,
+        pageId: String?,
+    ): Flow<Resource<Boolean>>
 
     fun getYouTubeCookie(): String?
 

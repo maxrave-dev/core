@@ -20,10 +20,12 @@
 package com.maxrave.data.repository
 
 import com.maxrave.data.db.datasource.LocalDataSource
+import com.maxrave.data.extension.errorText
 import com.maxrave.data.mapping.toDomainAccountInfo
 import com.maxrave.domain.data.entities.GoogleAccountEntity
 import com.maxrave.domain.data.model.account.AccountInfo
 import com.maxrave.domain.repository.AccountRepository
+import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +55,23 @@ internal class AccountRepositoryImpl(
                 }.onFailure {
                     Logger.e(TAG, "getAccountInfo: ${it.message}", it)
                     emit(emptyList())
+                }
+        }.flowOn(Dispatchers.IO)
+
+    override fun isYouTubeSessionValid(
+        cookie: String,
+        authUser: Int,
+        pageId: String?,
+    ): Flow<Resource<Boolean>> =
+        flow {
+            youTube
+                .accountInfo(cookie, authUser, pageId)
+                .onSuccess { account ->
+                    Logger.i("Auth", "YouTube session check: ${if (account != null) "valid" else "expired"}")
+                    emit(Resource.Success(account != null))
+                }.onFailure {
+                    Logger.w("Auth", "YouTube session check: no answer (${it::class.simpleName})")
+                    emit(Resource.Error<Boolean>(it.errorText ?: "Unknown error"))
                 }
         }.flowOn(Dispatchers.IO)
 

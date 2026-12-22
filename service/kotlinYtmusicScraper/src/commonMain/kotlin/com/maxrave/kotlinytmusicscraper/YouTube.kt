@@ -2236,10 +2236,14 @@ class YouTube {
             null
         }
 
-    suspend fun accountInfo(customCookie: String? = null): Result<AccountInfo?> =
+    suspend fun accountInfo(
+        cookie: String,
+        authUser: Int,
+        pageId: String?,
+    ): Result<AccountInfo?> =
         runCatching {
             ytMusic
-                .accountMenu(customCookie, WEB_REMIX)
+                .accountMenu(WEB_REMIX, cookie, authUser, pageId)
                 .apply {
                     Logger.d(TAG, this.bodyAsText())
                 }.body<AccountMenuResponse>()

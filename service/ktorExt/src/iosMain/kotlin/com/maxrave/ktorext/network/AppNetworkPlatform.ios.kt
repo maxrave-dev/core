@@ -24,12 +24,21 @@ package com.maxrave.ktorext.network
 import io.ktor.client.engine.HttpClientEngineConfig
 import io.ktor.client.engine.HttpClientEngineFactory
 import io.ktor.client.engine.darwin.Darwin
+import kotlinx.cinterop.CFunction
+import kotlinx.cinterop.COpaquePointer
+import kotlinx.cinterop.COpaquePointerVar
+import kotlinx.cinterop.invoke
+import kotlinx.cinterop.pointed
+import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.useContents
+import kotlinx.cinterop.value
+import platform.CoreFoundation.CFRelease
 import platform.CoreFoundation.CFRetain
 import platform.CoreFoundation.CFStringRef
 import platform.CoreFoundation.kCFStreamPropertySOCKSPassword
 import platform.CoreFoundation.kCFStreamPropertySOCKSUser
 import platform.Foundation.CFBridgingRelease
+import platform.Foundation.CFBridgingRetain
 import platform.Foundation.NSProcessInfo
 import platform.Foundation.NSURLSessionConfiguration
 import platform.Foundation.NSURLAuthenticationChallenge
@@ -38,11 +47,8 @@ import platform.Foundation.NSURLCredentialPersistence
 import platform.Foundation.NSURLSessionAuthChallengeDisposition
 import platform.Foundation.NSURLSessionAuthChallengeUseCredential
 import platform.Foundation.create
-import platform.Network.NW_DEFAULT_PRIVACY_CONTEXT
 import platform.Network.nw_endpoint_create_host
 import platform.Network.nw_endpoint_create_url
-import platform.Network.nw_privacy_context_flush_cache
-import platform.Network.nw_privacy_context_require_encrypted_name_resolution
 import platform.Network.nw_proxy_config_add_excluded_domain
 import platform.Network.nw_proxy_config_create_http_connect
 import platform.Network.nw_proxy_config_create_socksv5
@@ -50,8 +56,12 @@ import platform.Network.nw_proxy_config_set_username_and_password
 import platform.Network.nw_proxy_config_t
 import platform.Network.nw_resolver_config_add_server_address
 import platform.Network.nw_resolver_config_create_https
+import platform.Network.nw_resolver_config_t
 import platform.Network.proxyConfigurations
 import platform.WebKit.WKWebsiteDataStore
+import platform.posix.RTLD_NOW
+import platform.posix.dlopen
+import platform.posix.dlsym
 
 /**
  * Secure DNS on iOS is Apple's own per-app setting: every connection made through the default privacy
@@ -61,15 +71,46 @@ import platform.WebKit.WKWebsiteDataStore
 internal actual fun onNetworkSettingsChanged(settings: NetworkSettings) {
     val url = settings.dohUrl
     if (url == null) {
-        nw_privacy_context_require_encrypted_name_resolution(NW_DEFAULT_PRIVACY_CONTEXT, false, null)
+        requireEncryptedDns(false, null)
     } else {
         val resolver = nw_resolver_config_create_https(nw_endpoint_create_url(url))
         DohProvider.forUrl(url)?.bootstrap?.forEach { address ->
             nw_resolver_config_add_server_address(resolver, nw_endpoint_create_host(address, "443"))
         }
-        nw_privacy_context_require_encrypted_name_resolution(NW_DEFAULT_PRIVACY_CONTEXT, true, resolver)
+        requireEncryptedDns(true, resolver)
     }
-    nw_privacy_context_flush_cache(NW_DEFAULT_PRIVACY_CONTEXT)
+}
+
+/**
+ * Turns encrypted DNS on or off for the default privacy context and flushes its DNS cache. [required] without a
+ * [resolver] (Apple could not read the URL) blocks plain DNS instead of quietly going back to it.
+ *
+ * Never read NW_DEFAULT_PRIVACY_CONTEXT from Kotlin: at run time it is an Objective-C block, not the object its
+ * header declares, and Kotlin/Native throws an uncatchable NSGenericException on turning it into a Kotlin object.
+ * That crashed 2.9.0 on every launch once a proxy, Secure DNS or "Downloaded music only" was saved (#3131). So
+ * the context stays a raw pointer here. All three symbols exist from iOS 14.
+ */
+private fun requireEncryptedDns(
+    required: Boolean,
+    resolver: nw_resolver_config_t?,
+) {
+    // The cast picks one of dlopen's two overloads; a null path means the running app itself.
+    val process = dlopen(null as String?, RTLD_NOW)
+    val context =
+        dlsym(process, "_nw_privacy_context_default_context")
+            ?.reinterpret<COpaquePointerVar>()
+            ?.pointed
+            ?.value ?: return
+    val requireEncrypted =
+        dlsym(process, "nw_privacy_context_require_encrypted_name_resolution")
+            ?.reinterpret<CFunction<(COpaquePointer?, Boolean, COpaquePointer?) -> Unit>>() ?: return
+    val flushCache =
+        dlsym(process, "nw_privacy_context_flush_cache")
+            ?.reinterpret<CFunction<(COpaquePointer?) -> Unit>>() ?: return
+    val config = CFBridgingRetain(resolver)
+    requireEncrypted(context, required, config)
+    if (config != null) CFRelease(config)
+    flushCache(context)
 }
 
 internal actual fun plainEngine(): HttpClientEngineFactory<HttpClientEngineConfig> = Darwin

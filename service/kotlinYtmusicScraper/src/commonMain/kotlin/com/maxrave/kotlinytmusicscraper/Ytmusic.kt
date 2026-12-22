@@ -1158,11 +1158,28 @@ class Ytmusic {
 
     suspend fun getSwJsData() = httpClient.get("https://music.youtube.com/sw.js_data")
 
+    /**
+     * Signed only with the sign-in passed in. ytClient signs with this client's own fields, which are still empty
+     * until the startup collectors fill them, and YouTube answers such a request as signed out.
+     */
+    @OptIn(ExperimentalTime::class)
     suspend fun accountMenu(
-        customCookie: String? = null,
         client: YouTubeClient,
+        cookie: String,
+        authUser: Int,
+        pageId: String?,
     ) = httpClient.post("account/account_menu") {
-        ytClient(client, setLogin = true, customCookie = customCookie)
+        ytClient(client)
+        val cookies = parseCookieString(cookie)
+        headers {
+            set("X-Goog-Authuser", authUser.toString())
+            if (pageId == null) remove("X-Goog-Pageid") else set("X-Goog-Pageid", pageId)
+            set("Cookie", cookie)
+            (cookies["SAPISID"] ?: cookies["__Secure-3PAPISID"])?.let { sapisid ->
+                val currentTime = now().toInstant(TimeZone.currentSystemDefault()).epochSeconds / 1000
+                set("Authorization", "SAPISIDHASH ${currentTime}_${sha1("$currentTime $sapisid https://music.youtube.com")}")
+            }
+        }
         setBody(AccountMenuBody(client.toContext(locale, visitorData)))
     }
 
