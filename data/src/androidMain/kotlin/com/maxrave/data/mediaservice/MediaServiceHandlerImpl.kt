@@ -237,6 +237,7 @@ internal class MediaServiceHandlerImpl(
     private val dislikedSongs = DislikedSongs(player)
     private val pauseWhenMuted = PauseWhenMuted(player)
     private val longTrackResume = LongTrackResume(player, playbackPositionRepository)
+    private val heardTrack = HeardTrack(player)
 
     /**
      * Reads the device's media volume on every volume or mute broadcast. Not Settings.System: AudioService
@@ -1047,6 +1048,7 @@ internal class MediaServiceHandlerImpl(
                 while (true) {
                     delay(tickIntervalMs)
                     longTrackResume.onTick()
+                    heardTrack.onTick()
                     _simpleMediaState.value = SimpleMediaState.Progress(player.currentPosition)
                     sinceLastPositionSaveMs += tickIntervalMs
                     if (sinceLastPositionSaveMs >= positionPersistIntervalMs) {
@@ -2916,7 +2918,9 @@ internal class MediaServiceHandlerImpl(
         Logger.w(TAG, "Checking current state before transition ${simpleMediaState.value}")
         val lastPlayed = nowPlayingState.value.songEntity
         val currentState = simpleMediaState.value
-        if (currentState is SimpleMediaState.Progress &&
+        val listenEnded = heardTrack.onTransition(nowPlayingState.value.mediaItem.mediaId, mediaItem?.mediaId)
+        if (listenEnded &&
+            currentState is SimpleMediaState.Progress &&
             lastPlayed != null &&
             lastPlayed.durationSeconds > 0 &&
             lastPlayed.videoId != dislikedSongs.unheardVideoId

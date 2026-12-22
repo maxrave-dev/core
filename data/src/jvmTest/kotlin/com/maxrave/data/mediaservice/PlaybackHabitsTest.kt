@@ -37,18 +37,22 @@ class PlaybackHabitsTest {
     private var state = PlayerConstants.STATE_READY
     private var inRoom = false
     private var currentId = ""
+    private var repeatMode = PlayerConstants.REPEAT_MODE_OFF
+    private var queueSize = 10
 
-    /** Answers only what the two classes under test ask for. */
+    /** Fail if a playback policy asks for player behavior the tests don't model. */
     private val player =
         Proxy.newProxyInstance(
             MediaPlayerInterface::class.java.classLoader,
             arrayOf(MediaPlayerInterface::class.java),
         ) { _, method, _ ->
             when (method.name) {
-                "getPlayWhenReady" -> playing
+                "getPlayWhenReady", "isPlaying" -> playing
                 "getPlaybackState" -> state
                 "getCrossfadeSuppressed" -> inRoom
                 "getCurrentMediaItem" -> GenericMediaItem.EMPTY.copy(mediaId = currentId)
+                "getRepeatMode" -> repeatMode
+                "getMediaItemCount" -> queueSize
                 "play", "pause" -> {
                     calls += method.name
                     playing = method.name == "play"
@@ -171,6 +175,54 @@ class PlaybackHabitsTest {
         mute.onVolume(muted = false)
         mute.onVolume(muted = true)
         assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun restoredTrackDoesNotCountWithoutPlayback() {
+        val heard = HeardTrack(player)
+        playing = false
+        heard.onTick()
+        assertFalse(heard.onTransition("restored", "restored"))
+        assertFalse(heard.onTransition("restored", "next"))
+    }
+
+    @Test
+    fun eachTrackNeedsItsOwnPlaybackTick() {
+        val heard = HeardTrack(player)
+        heard.onTick()
+        assertTrue(heard.onTransition("a", "b"))
+        assertFalse(heard.onTransition("b", "c"))
+        heard.onTick()
+        assertTrue(heard.onTransition("c", "d"))
+    }
+
+    @Test
+    fun reloadingTheSameTrackKeepsTheListen() {
+        val heard = HeardTrack(player)
+        heard.onTick()
+        assertFalse(heard.onTransition("a", "a"))
+        assertTrue(heard.onTransition("a", "b"))
+    }
+
+    @Test
+    fun repeatOneCountsEachPlayOfTheSameTrack() {
+        repeatMode = PlayerConstants.REPEAT_MODE_ONE
+        val heard = HeardTrack(player)
+        heard.onTick()
+        assertTrue(heard.onTransition("a", "a"))
+        assertFalse(heard.onTransition("a", "a"))
+        heard.onTick()
+        assertTrue(heard.onTransition("a", "a"))
+    }
+
+    @Test
+    fun repeatAllCountsEachPassOnlyWhenTheQueueIsOneTrack() {
+        repeatMode = PlayerConstants.REPEAT_MODE_ALL
+        val heard = HeardTrack(player)
+        heard.onTick()
+        assertFalse(heard.onTransition("a", "a"))
+        queueSize = 1
+        assertTrue(heard.onTransition("a", "a"))
     }
 
     private fun DislikedSongs.started(

@@ -1501,7 +1501,7 @@ internal class CrossfadeExoPlayerAdapter(
 
     /** The index Next plays after [from]; [from] itself when nothing follows it. [from] defaults to the
      *  current track, and precaching walks it forward to reach the track after next. */
-    private fun getNextMediaItemIndex(from: Int = localCurrentMediaItemIndex): Int =
+    internal fun getNextMediaItemIndex(from: Int = localCurrentMediaItemIndex): Int =
         when (internalRepeatMode) {
             PlayerConstants.REPEAT_MODE_ALL -> {
                 if (internalShuffleModeEnabled && shuffleOrder.isNotEmpty()) {

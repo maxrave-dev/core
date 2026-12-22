@@ -347,6 +347,7 @@ class JvmMediaPlayerHandlerImpl(
     @Volatile
     private var systemOutputMuted = false
     private val longTrackResume = LongTrackResume(player, playbackPositionRepository)
+    private val heardTrack = HeardTrack(player)
 
     // SponsorBlock skip segments
     private val _skipSegments: MutableStateFlow<List<SponsorSkipSegments>?> = MutableStateFlow<List<SponsorSkipSegments>?>(null)
@@ -1157,6 +1158,7 @@ class JvmMediaPlayerHandlerImpl(
                     val intervalMs = if (AppOnScreen.onScreen.value) tickIntervalMs else OFF_SCREEN_TICK_MS
                     delay(intervalMs.milliseconds)
                     longTrackResume.onTick()
+                    heardTrack.onTick()
                     _simpleMediaState.value = SimpleMediaState.Progress(smoothedPosition(player.currentPosition))
                     updateMacOSElapsedTime()
                     sinceLastPositionSaveMs += intervalMs
@@ -2941,7 +2943,9 @@ class JvmMediaPlayerHandlerImpl(
         Logger.w(TAG, "Checking current state before transition ${simpleMediaState.value}")
         val lastPlayed = nowPlayingState.value.songEntity
         val currentState = simpleMediaState.value
-        if (currentState is SimpleMediaState.Progress &&
+        val listenEnded = heardTrack.onTransition(nowPlayingState.value.mediaItem.mediaId, mediaItem?.mediaId)
+        if (listenEnded &&
+            currentState is SimpleMediaState.Progress &&
             lastPlayed != null &&
             lastPlayed.durationSeconds > 0 &&
             lastPlayed.videoId != dislikedSongs.unheardVideoId
