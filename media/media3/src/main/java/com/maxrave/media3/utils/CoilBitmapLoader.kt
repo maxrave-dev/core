@@ -39,6 +39,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.guava.future
 import java.util.concurrent.ExecutionException
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 @UnstableApi
@@ -105,7 +106,8 @@ fun sizeLimitedForSession(
     loader: BitmapLoader,
 ): BitmapLoader =
     try {
-        val limit = platformArtworkLimitPx(context)
+        // A ROM that brings an artwork limit of its own gets the smaller of the two, see romArtworkLimitPx (#2560).
+        val limit = min(platformArtworkLimitPx(context), romArtworkLimitPx(context))
         // Media3 wraps this again with makeShared = true, so sharing here would copy the pixels twice.
         if (limit > 0) SizeLimitedBitmapLoader(loader, limit, /* makeShared = */ false) else loader
     } catch (e: Throwable) {
@@ -136,4 +138,26 @@ private fun platformArtworkLimitPx(context: Context): Int {
             ARTWORK_LIMIT_DP,
             resources.displayMetrics,
         ).roundToInt()
+}
+
+/**
+ * The artwork limit of a ROM that carries the "Limit Max album artwork bitmap size" framework patch,
+ * or [Int.MAX_VALUE] on every other ROM.
+ *
+ * That patch makes `MediaSession.setMetadata` compare artwork against an integer of its own,
+ * `config_maxBitmapSizePx` (480 px by default, 500 or 640 in some overlays), instead of
+ * `config_mediaMetadataBitmapMaxSize`. Its `MediaMetadata.Builder.scaleBitmap` then recycles the
+ * bitmap it was given after rescaling it. Media3 caches that bitmap and hands the same instance to the
+ * next `setMetadata`, which dies with "cannot use a recycled source in createBitmap" (#2560). A 544 px
+ * song cover sits between the two limits, so [platformArtworkLimitPx] alone never caught it.
+ */
+@SuppressLint("DiscouragedApi")
+private fun romArtworkLimitPx(context: Context): Int {
+    val resources = context.resources
+    val id = resources.getIdentifier("config_maxBitmapSizePx", "integer", "android")
+    if (id != 0) {
+        val fromRom = resources.getInteger(id)
+        if (fromRom > 0) return fromRom
+    }
+    return Int.MAX_VALUE
 }
