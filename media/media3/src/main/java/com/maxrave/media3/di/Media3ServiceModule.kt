@@ -597,7 +597,8 @@ private fun provideCacheDataSource(
             CacheDataSource
                 .Factory()
                 .setCache(playerCache)
-                .setUpstreamDataSourceFactory(provideHttpDataSourceFactory(context)),
+                .setUpstreamDataSourceFactory(provideHttpDataSourceFactory(context))
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR),
         ).setCacheWriteDataSinkFactory(null)
         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 

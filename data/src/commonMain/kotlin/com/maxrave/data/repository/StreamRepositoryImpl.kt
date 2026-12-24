@@ -573,7 +573,11 @@ internal class StreamRepositoryImpl(
             localDataSource.getNewFormat(videoId)?.let { format ->
                 Logger.d("Stream", "Invalidating cached format for $videoId")
                 localDataSource.updateNewFormat(
-                    format.copy(expiredTime = now().plusSeconds(-1)),
+                    format.copy(
+                        audioUrl = null,
+                        videoUrl = null,
+                        expiredTime = now().plusSeconds(-1),
+                    ),
                 )
             }
         }
