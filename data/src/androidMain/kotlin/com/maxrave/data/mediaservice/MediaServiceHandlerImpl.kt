@@ -113,7 +113,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -300,6 +302,7 @@ internal class MediaServiceHandlerImpl(
     private var toggleLikeJob: Job? = null
 
     private var loadJob: Job? = null
+    private var restoreJob: Job? = null
     private val restoreQueueMutex = Mutex()
 
     // Set by restoreQueueAndPlay before it contends for restoreQueueMutex, so a startup
@@ -1268,7 +1271,7 @@ internal class MediaServiceHandlerImpl(
 
     override fun resetSongAndQueue() {
         player.clearMediaItems()
-        _queueData.value = QueueData()
+        reset()
     }
 
     override fun sleepStart(minutes: Int) = sleepTimer.start(minutes)
@@ -1678,7 +1681,8 @@ internal class MediaServiceHandlerImpl(
                     }
                 }
             } else {
-                coroutineScope.launch {
+                // The load of this queue, like its first page: another queue ends it.
+                loadJob = coroutineScope.launch {
                     _queueData.update {
                         it.copy(
                             queueState = QueueData.StateSource.STATE_INITIALIZING,
@@ -1693,6 +1697,7 @@ internal class MediaServiceHandlerImpl(
                             if (list != null) {
                                 Logger.d(TAG, "Check loadMore response: ${list.size} tracks")
                                 loadMoreCatalog(list)
+                                currentCoroutineContext().ensureActive()
                                 _queueData.update {
                                     it.copy(
                                         data =
@@ -1780,37 +1785,40 @@ internal class MediaServiceHandlerImpl(
         if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) return
         // Downloaded music only: a radio comes from YouTube, so a song picked on its own plays alone.
         if (AppNetwork.current.offlineOnly) return
-        coroutineScope.launch {
-            songRepository.getRelatedData(videoId).collect { response ->
-                when (response) {
-                    is Resource.Success -> {
-                        loadMoreCatalog(response.data?.first?.toCollection(arrayListOf()) ?: arrayListOf())
-                        _queueData.update {
-                            it.copy(
-                                data =
-                                    it.data.copy(
-                                        continuation = response.data?.second,
-                                    ),
-                            )
+        loadJob?.cancel()
+        loadJob =
+            coroutineScope.launch {
+                songRepository.getRelatedData(videoId).collect { response ->
+                    when (response) {
+                        is Resource.Success -> {
+                            loadMoreCatalog(response.data?.first?.toCollection(arrayListOf()) ?: arrayListOf())
+                            currentCoroutineContext().ensureActive()
+                            _queueData.update {
+                                it.copy(
+                                    data =
+                                        it.data.copy(
+                                            continuation = response.data?.second,
+                                        ),
+                                )
+                            }
                         }
-                    }
 
-                    is Resource.Error -> {
-                        Logger.d("Check Related", "getRelated: ${response.message}")
-                        _queueData.update {
-                            it.copy(
-                                queueState = QueueData.StateSource.STATE_INITIALIZED,
-                                data =
-                                    it.data.copy(
-                                        continuation = null,
-                                    ),
-                            )
+                        is Resource.Error -> {
+                            Logger.d("Check Related", "getRelated: ${response.message}")
+                            _queueData.update {
+                                it.copy(
+                                    queueState = QueueData.StateSource.STATE_INITIALIZED,
+                                    data =
+                                        it.data.copy(
+                                            continuation = null,
+                                        ),
+                                )
+                            }
+                            reorderShuffledQueue(player.getCurrentMediaTimeLine())
                         }
-                        reorderShuffledQueue(player.getCurrentMediaTimeLine())
                     }
                 }
             }
-        }
     }
 
     override fun setQueueData(queueData: QueueData.Data) {
@@ -1886,6 +1894,10 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun reset() {
+        // Another queue starts. What still fills the one before, the saved queue coming back at start
+        // included, would go on into this one: its songs mixed in and the player moved to its place.
+        restoreJob?.cancel()
+        loadJob?.cancel()
         _queueData.value = QueueData()
     }
 
@@ -1919,6 +1931,7 @@ internal class MediaServiceHandlerImpl(
         }
         val catalogMetadata: ArrayList<Track> = arrayListOf()
         for (i in 0 until listTrack.size) {
+            currentCoroutineContext().ensureActive()
             val track = listTrack[i]
             var thumbUrl =
                 track.thumbnails?.lastOrNull()?.url
@@ -2023,6 +2036,7 @@ internal class MediaServiceHandlerImpl(
         if (!player.playWhenReady && isAddToQueue) {
             player.playWhenReady = false
         }
+        currentCoroutineContext().ensureActive()
         _queueData.update {
             it
                 .copy(
@@ -2062,6 +2076,7 @@ internal class MediaServiceHandlerImpl(
             Logger.w("SimpleMediaServiceHandler", "Catalog size: ${tempQueue.size}")
             Logger.w("SimpleMediaServiceHandler", "Skip index: $index")
             for (i in list.indices) {
+                currentCoroutineContext().ensureActive()
                 val track = list[i]
                 if (track == current) continue
                 var thumbUrl =
@@ -2236,6 +2251,7 @@ internal class MediaServiceHandlerImpl(
                     Logger.d("MusicSource", "updateCatalog: ${track.title}")
                 }
             }
+            currentCoroutineContext().ensureActive()
             _queueData.update {
                 it.addTrackList(catalogMetadata)
             }
@@ -2619,7 +2635,7 @@ internal class MediaServiceHandlerImpl(
     }
 
     override fun mayBeRestoreQueue() {
-        coroutineScope.launch { restoreSavedQueue(playWhenReady = false) }
+        restoreJob = coroutineScope.launch { restoreSavedQueue(playWhenReady = false) }
     }
 
     override suspend fun restoreQueueAndPlay(): Boolean {

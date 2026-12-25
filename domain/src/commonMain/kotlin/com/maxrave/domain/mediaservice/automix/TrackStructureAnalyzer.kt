@@ -49,6 +49,13 @@ import kotlin.math.sqrt
  *   bass stop for a beat or more; found as beats whose low band sits far under the drop's own.
  */
 object TrackStructureAnalyzer {
+    /** The samples of a track, asked for in order: a desktop reads them off a file rather than hold megabytes of them. */
+    interface Pcm {
+        val size: Int
+
+        operator fun get(index: Int): Short
+    }
+
     const val SAMPLE_RATE = 8_000
     private const val HOP = SAMPLE_RATE / 100
     private const val FPS = SAMPLE_RATE.toDouble() / HOP
@@ -67,8 +74,17 @@ object TrackStructureAnalyzer {
     private const val REST_DB = 10.0
     private const val MIN_HALF_BARS = 4
 
+    fun analyze(pcm: ShortArray): TrackStructure? =
+        analyze(
+            object : Pcm {
+                override val size = pcm.size
+
+                override fun get(index: Int) = pcm[index]
+            },
+        )
+
     /** Null when the track has under 30 s of sound or too few beats to find a bar in. */
-    fun analyze(pcm: ShortArray): TrackStructure? {
+    fun analyze(pcm: Pcm): TrackStructure? {
         val frames = pcm.size / HOP
         val full = DoubleArray(frames)
         val low = DoubleArray(frames)
@@ -148,7 +164,7 @@ object TrackStructureAnalyzer {
 
     /** Mean square per 10 ms frame, of the signal and of its band below [LOW_BAND_HZ]. */
     private fun frameEnergies(
-        pcm: ShortArray,
+        pcm: Pcm,
         full: DoubleArray,
         low: DoubleArray,
     ) {

@@ -282,6 +282,18 @@ class MpvPlayer private constructor(
             // not a failure worth warning about on every handle. Platforms using a stock libmpv
             // (Windows, macOS) do have it, and there it still gets turned off.
             optionalOption("ytdl", "no")
+            // mpv's own scripts for its window and console, which nothing here ever shows. Every
+            // handle ran six of them, each in a Lua state and a thread of its own: 7 MB and 18
+            // threads for three handles.
+            listOf(
+                "stats-overlay",
+                "console",
+                "commands",
+                "select",
+                "positioning",
+                "context-menu",
+                "auto-profiles",
+            ).forEach { optionalOption("load-$it", "no") }
             // Keep the core alive across end-of-file so one handle can be reloaded, and so EOF
             // surfaces as MPV_EVENT_END_FILE instead of MPV_EVENT_SHUTDOWN.
             option("idle", "yes")
@@ -326,7 +338,11 @@ class MpvPlayer private constructor(
             // resident memory. 32 MB covers cache-secs of audio comfortably — a 320 kbps stream
             // is 2.4 MB per minute — and mpv simply refills more often if it ever runs short.
             option("demuxer-max-bytes", (32 * 1024 * 1024).toString())
-            option("demuxer-max-back-bytes", (8 * 1024 * 1024).toString())
+            // Only for the server of the Rust app; elsewhere a seek back within them asks for nothing. Ten seconds of video
+            // stay there. What is played would also take what is left of the 32 MB: a video of a few minutes stayed whole.
+            val ofServer = !MpvVideoFrameSource.publishesFrames
+            option("demuxer-max-back-bytes", ((if (ofServer) 2 else 8) * 1024 * 1024).toString())
+            if (ofServer) option("demuxer-donate-buffer", "no")
 
             // VLC ":http-reconnect".
             //
@@ -379,6 +395,10 @@ class MpvPlayer private constructor(
                     option("vid", "no")
                     requiredOption("vo", "null")
                 } else {
+                    // Every decoder thread holds pictures of its own. Left to itself mpv starts one per core, up to
+                    // 16: 65 MB for each of the three handles a queue of videos has open. Four keep up with 1080p, the most asked for.
+                    // So does one, which decodes 470 pictures of that a second on an M4, and takes 26 MB less.
+                    option("vd-lavc-threads", if (ofServer) "1" else "4")
                     requiredOption("vo", "libmpv")
                 }
             if (!voPinned) {
@@ -453,6 +473,7 @@ class MpvPlayer private constructor(
     // ================= setup =================
 
     private fun start() {
+        lib.readNoCertificates(ctx)
         // MPV_FORMAT_NONE means "notify me, don't carry a value"; we ask for real values instead.
         observe("time-pos", MpvFormat.DOUBLE)
         observe("duration", MpvFormat.DOUBLE)
@@ -570,6 +591,14 @@ class MpvPlayer private constructor(
                 // Also fires after every seek, so it can't stand in for vlcj's playing() on its
                 // own — it only marks "output has (re)started"; the pause flag decides the rest.
                 playbackRestarted = true
+                if (!videoIsRead) videoWasRead()
+                if (lacksVideo && listener != null) {
+                    // As when the two are one source, and either of them does not open.
+                    lacksVideo = false
+                    // The sound goes on otherwise, under whatever is tried next.
+                    stop()
+                    return listener.error(this)
+                }
                 listener?.restarted(this)
                 maybeEmitPlayState()
             }
@@ -580,15 +609,21 @@ class MpvPlayer private constructor(
                 val name = prop.name?.getString(0) ?: return
                 if (name == "video-params/aspect") {
                     // Unlike the properties below, "unavailable" carries meaning here: it arrives when
-                    // the next file starts or has no video, and must clear the previous video's shape.
-                    videoFrames?.setAspectRatio(prop.data?.takeIf { prop.format == MpvFormat.DOUBLE }?.getDouble(0))
+                    // the next file starts or has no video, and must clear the previous video's shape. Not so while
+                    // the video is only suspended.
+                    val aspect = prop.data?.takeIf { prop.format == MpvFormat.DOUBLE }?.getDouble(0)
+                    if (aspect != null || !videoSuspended) {
+                        videoFrames?.setAspectRatio(aspect)
+                        if (aspect == null) videoFrames?.hasPicture = false
+                    }
                     return
                 }
                 // format == MPV_FORMAT_NONE (and data == null) means the value was unavailable.
                 val valuePtr = prop.data ?: return
                 when (name) {
+                    // The picture's, which with a file of its own may be behind the sound: [time] is asked for there.
                     "time-pos" ->
-                        if (prop.format == MpvFormat.DOUBLE) {
+                        if (prop.format == MpvFormat.DOUBLE && !hasOwnVideo) {
                             listener?.timeChanged(this, secondsToMs(valuePtr.getDouble(0)))
                         }
 
@@ -599,7 +634,7 @@ class MpvPlayer private constructor(
 
                     "pause" ->
                         if (prop.format == MpvFormat.FLAG) {
-                            pausedFlag = valuePtr.getInt(0) != 0
+                            pausedFlag = valuePtr.getInt(0) != 0 && !waitsForVideo
                             maybeEmitPlayState()
                         }
 
@@ -649,6 +684,7 @@ class MpvPlayer private constructor(
         url: String,
         startPaused: Boolean,
         startMs: Long = 0L,
+        videoUrl: String? = null,
     ) {
         if (isReleased) return
         playedSinceLoad = !startPaused
@@ -656,6 +692,13 @@ class MpvPlayer private constructor(
         // `start` is read by the next loadfile, so it rides on the handle like the options in [create]:
         // `time-pos` cannot be set yet, since nothing is loaded. AutoMix starts a track past its intro.
         if (startMs > 0) setPropertyString("start", (startMs / 1000.0).toString())
+        if (videoUrl != null) {
+            // `auto` passes over the tracks of a file beside the played one.
+            shownVideo = "1"
+            videoIsRead = false
+            command("change-list", "external-files", "append", StreamRelay.wrap(videoUrl))
+            setPropertyString("vid", shownVideo)
+        }
         // Every file mpv opens follows the app's network settings, the canvas included. A URL the
         // adapter already wrapped points at 127.0.0.1, which wrap leaves alone.
         command("loadfile", StreamRelay.wrap(url), "replace")
@@ -671,12 +714,19 @@ class MpvPlayer private constructor(
             // its graph and the orbit both stood still during the pause.
             eightDOrbit?.let { setEightD(it, fadeIn = true) }
         }
+        waitsForVideo = false
         setPropertyString("pause", "no")
     }
 
     fun pause() {
         if (isReleased) return
         setPropertyString("pause", "yes")
+        if (!waitsForVideo) return
+        // mpv was paused already, and tells nothing.
+        waitsForVideo = false
+        pausedFlag = true
+        maybeEmitPlayState()
+        eventListener?.buffering(this, 100f)
     }
 
     fun stop() {
@@ -812,7 +862,7 @@ class MpvPlayer private constructor(
 
     /**
      * Stop or resume decoding this handle's video while no window can show it. `vid=no` drops the
-     * video track outright — no decoding, no software render — while the audio plays on, and `auto`
+     * video track outright — no decoding, no software render — while the audio plays on, and [shownVideo]
      * selects it again. Simply not rendering frames would not work: vo_libmpv waits up to 200 ms
      * for each frame to be rendered (`flip_page`), which stalls video playback instead of idling it.
      *
@@ -821,8 +871,93 @@ class MpvPlayer private constructor(
      */
     fun setVideoSuspended(suspended: Boolean) {
         if (isReleased || videoFrames == null) return
-        setPropertyString("vid", if (suspended) "no" else "auto")
+        synchronized(videoLock) {
+            if (suspended == videoSuspended) return
+            videoSuspended = suspended
+            if (videoIsRead) applyVideoSuspended()
+        }
     }
+
+    /** The first time mpv is ready to play a video that is in a file of its own. */
+    private fun videoWasRead() {
+        synchronized(videoLock) {
+            videoIsRead = true
+            lacksVideo = getPropertyString("vid") == "no"
+            if (!videoSuspended) return
+            // Its change would only be told once there is no video any more.
+            videoFrames?.setAspectRatio(getPropertyDouble("video-params/aspect"))
+            applyVideoSuspended()
+        }
+    }
+
+    private fun applyVideoSuspended() {
+        setPropertyString("vid", if (videoSuspended) "no" else shownVideo)
+        if (videoSuspended) videoFrames?.hasPicture = false
+    }
+
+    // The player thread suspends, and the event pump tells when the video was read.
+    private val videoLock = Any()
+
+    @Volatile
+    private var videoSuspended = false
+
+    /** What `vid` is while the video is not suspended. */
+    @Volatile
+    private var shownVideo = "auto"
+
+    /** Whether the video is in a file beside the one that is played. */
+    private val hasOwnVideo get() = shownVideo == "1"
+
+    /**
+     * False for a video in a file of its own until mpv has read some of it. One suspended before that it would later
+     * read from its beginning up to where the song is (`demuxer_select_track`), a song of video in the worst case.
+     */
+    @Volatile
+    private var videoIsRead = true
+
+    /** The file of the video did not open, and mpv would play the sound alone. Told as an error once somebody listens. */
+    @Volatile
+    var lacksVideo = false
+        private set
+
+    /**
+     * mpv waits for the network where the file it plays runs dry, here the sound, but not where the video beside it
+     * does: the picture would fall further behind with every second. Asked again and again while the track plays, this
+     * stops the sound for as long as the picture needs, as it would with both in one source.
+     */
+    fun waitForVideo() {
+        if (isReleased || !hasOwnVideo) return
+        val now = System.nanoTime() / 1_000_000
+        if (waitsForVideo) {
+            if (now < waitTurnsAt && !videoSuspended) return
+            waitsForVideo = false
+            // It shows what has come in meanwhile as fast as it can.
+            waitTurnsAt = now + 1000
+            setPropertyString("pause", "no")
+            eventListener?.buffering(this, 100f)
+            return
+        }
+        if (pausedFlag || videoSuspended || !videoIsRead) return
+        val behind = getPropertyDouble("avsync")
+        if (behind < 0.5) waitedInVain = false
+        // One that waiting does not help is not short of data: the machine is too slow for it.
+        if (behind <= 1 || now < waitTurnsAt || waitedInVain) return
+        // The user's own pause, of which the event is still on its way.
+        if (getPropertyString("pause") == "yes") return
+        waitedInVain = true
+        waitsForVideo = true
+        waitTurnsAt = now + (behind * 3000).toLong().coerceIn(2000, 8000)
+        setPropertyString("pause", "yes")
+        eventListener?.buffering(this, 0f)
+    }
+
+    @Volatile
+    private var waitsForVideo = false
+
+    /** When the wait ends, and after it the first moment another may begin, in milliseconds. */
+    private var waitTurnsAt = 0L
+
+    private var waitedInVain = false
 
     /**
      * Send this handle's audio to the mpv device [name] — `"auto"` for the system default. mpv
@@ -1018,7 +1153,7 @@ class MpvPlayer private constructor(
                 eightDFadeIn -> EightDTransition.FADE_IN
                 else -> EightDTransition.ACTIVE
             }
-            add("@$EIGHT_D_LABEL:lavfi=[${eightDGraph(effect, orbit?.phaseRadians ?: 0.0, mode)}]")
+            add(graphEntry(EIGHT_D_LABEL, eightDGraph(effect, orbit?.phaseRadians ?: 0.0, mode)))
         }
     }
 
@@ -1090,9 +1225,7 @@ class MpvPlayer private constructor(
                         val gain = bandsDb.getOrElse(index) { 0f }
                         "equalizer=f=$hz:width_type=q:width=1.41:g=${mpvNumber(gain)}"
                     }
-                // Wrapped in [ ] for the same reason the crossfade sweep is: the graph contains
-                // `,` and `=`, which mpv's own filter-list parser would otherwise consume.
-                "@$EQ_LABEL:lavfi=[volume=${mpvNumber(preampDb)}dB,${stages.joinToString(",")}]"
+                graphEntry(EQ_LABEL, "volume=${mpvNumber(preampDb)}dB,${stages.joinToString(",")}")
             }
         return applyAudioFilters()
     }
@@ -1137,7 +1270,7 @@ class MpvPlayer private constructor(
                     Logger.w(TAG, "Reverb requested with no impulse response file; leaving the reverb out of the chain")
                     null
                 }
-                else -> effectEntry(FX_REVERB_LABEL, convolutionReverbGraph(reverbIrPath, reverb.mix))
+                else -> graphEntry(FX_REVERB_LABEL, convolutionReverbGraph(reverbIrPath, reverb.mix))
             }
 
         // A video without sound starts too, and mpv accepts any filter on it: only a handle with an audio
@@ -1145,9 +1278,9 @@ class MpvPlayer private constructor(
         val flangerReady = flangerWorks ?: (playbackRestarted && currentAudioOutputDriver() != null)
         modulationWaiting = effects.modulation != null && flangerWorks == null && !flangerReady
         val modulationEntry =
-            effects.modulation?.takeIf { flangerReady }?.let { effectEntry(FX_MODULATION_LABEL, flangerGraph(it.flanger)) }
+            effects.modulation?.takeIf { flangerReady }?.let { graphEntry(FX_MODULATION_LABEL, flangerGraph(it.flanger)) }
 
-        outputMixEntry = effects.output?.takeUnless { it.isNeutral }?.let { effectEntry(OUTPUT_MIX_LABEL, outputMixGraph(it)) }
+        outputMixEntry = effects.output?.takeUnless { it.isNeutral }?.let { graphEntry(OUTPUT_MIX_LABEL, outputMixGraph(it)) }
 
         fun install(
             withModulation: Boolean,
@@ -1156,11 +1289,11 @@ class MpvPlayer private constructor(
             fxEntries =
                 listOfNotNull(
                     modulationEntry.takeIf { withModulation },
-                    effects.distortion?.let { effectEntry(FX_DISTORTION_LABEL, distortionGraph(it)) },
-                    echoGraph?.let { effectEntry(FX_ECHO_LABEL, it) },
+                    effects.distortion?.let { graphEntry(FX_DISTORTION_LABEL, distortionGraph(it)) },
+                    echoGraph?.let { graphEntry(FX_ECHO_LABEL, it) },
                     reverbEntry.takeIf { withReverb },
-                    effects.crossfeed?.let { effectEntry(FX_CROSSFEED_LABEL, crossfeedGraph(it)) },
-                    effects.night?.let { effectEntry(FX_NIGHT_LABEL, nightGraph(it)) },
+                    effects.crossfeed?.let { graphEntry(FX_CROSSFEED_LABEL, crossfeedGraph(it)) },
+                    effects.night?.let { graphEntry(FX_NIGHT_LABEL, nightGraph(it)) },
                 )
             return applyAudioFilters()
         }
@@ -1195,11 +1328,17 @@ class MpvPlayer private constructor(
         return false
     }
 
-    /** Wrapped in [ ] because a graph contains `,` and `=`, which mpv's own filter-list parser would consume. */
-    private fun effectEntry(
+    /**
+     * Wrapped in [ ] because a graph contains `,` and `=`, which mpv's own filter-list parser would consume.
+     *
+     * `threads=1`: left to itself FFmpeg starts one thread per core, up to 15, for every graph of every handle.
+     * Three effects on the playing track and the two precached ones made 135 of them on a 20-core machine, all
+     * woken for each frame of audio that one thread handles in no time.
+     */
+    private fun graphEntry(
         label: String,
         graph: String,
-    ): String = "@$label:lavfi=[$graph]"
+    ): String = "@$label:lavfi=[$graph]:o=[threads=1]"
 
     /**
      * Retune the live wet/dry balance to [mix] without rebuilding the chain.
@@ -1230,7 +1369,7 @@ class MpvPlayer private constructor(
             // be eaten by mpv's own filter-list parser — v0.37.0 vf.rst:380
             // ``--vf=lavfi=[gradfun=20:30,vflip]`` … *"The filter graph string is quoted with
             // ``[`` and ``]``"*, and af.rst:243 repeats the requirement for the audio lavfi.
-            entries += "@$SWEEP_LABEL:lavfi=[$stage,$stage]"
+            entries += graphEntry(SWEEP_LABEL, "$stage,$stage")
         }
         if (pitchShift) {
             // v0.37.0 af.rst:196 ``pitch-scale=<amount>`` — *"Sets the pitch scaling factor.
@@ -1315,12 +1454,18 @@ class MpvPlayer private constructor(
         // The seek's reset rebuilds the 8D graph from its string with n = 0 (see [syncEightD]).
         // Writing the live phase first makes that rebuild start on it, before any audio refills.
         if (eightDInstalled && eightDOrbit != null && eightDFadeOutEffect == null) applyAudioFilters()
+        // Until it has read some of the video there, mpv would not find its way back to one that is suspended.
+        synchronized(videoLock) { if (hasOwnVideo && !videoSuspended) videoIsRead = false }
+        waitTurnsAt = 0
         setPropertyDouble("time-pos", timeMs / 1000.0)
     }
 
     /** Current position in milliseconds, or 0. Mirrors `VlcPlayer.time`. */
     val time: Long
-        get() = if (isReleased) 0L else secondsToMs(getPropertyDouble("time-pos"))
+        get() = if (isReleased) 0L else secondsToMs(soundTime() ?: getPropertyDouble("time-pos"))
+
+    /** Where the sound is, which a video in a file of its own can fall behind on a slow network. `time-pos` is the picture's. */
+    private fun soundTime(): Double? = if (hasOwnVideo) getPropertyDouble("audio-pts").takeIf { it > 0 } else null
 
     /** Duration in milliseconds, or 0. Mirrors `VlcPlayer.length`. */
     val length: Long

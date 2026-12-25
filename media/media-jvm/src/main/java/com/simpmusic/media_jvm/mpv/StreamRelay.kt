@@ -45,6 +45,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -82,6 +83,10 @@ internal object StreamRelay {
         OkHttpClient
             .Builder()
             .applyAppNetwork()
+            // Over HTTP/2 OkHttp takes up to 16 MB of a stream before mpv has asked for it, and mpv
+            // stops asking once it is a few seconds ahead: the rest of every song that was playing
+            // or ready to play lay in the Java heap. Over HTTP/1.1 it stays with the server.
+            .protocols(listOf(Protocol.HTTP_1_1))
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .build()
