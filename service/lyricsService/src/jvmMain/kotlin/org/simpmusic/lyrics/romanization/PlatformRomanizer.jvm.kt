@@ -26,12 +26,14 @@ import net.sourceforge.pinyin4j.format.HanyuPinyinCaseType
 import net.sourceforge.pinyin4j.format.HanyuPinyinOutputFormat
 import net.sourceforge.pinyin4j.format.HanyuPinyinToneType
 import net.sourceforge.pinyin4j.format.HanyuPinyinVCharType
+import java.lang.ref.SoftReference
 
 private const val TAG = "PlatformRomanizer"
 
 /**
- * Japanese and Chinese romanization on the JVM — shared verbatim by the Android and desktop
- * targets, because both libraries are ordinary Java with no platform code.
+ * Japanese and Chinese romanization on the JVM — the same on the Android and desktop
+ * targets, because both libraries are ordinary Java with no platform code. Only the headless
+ * desktop server lets go of the Japanese dictionary again.
  *
  * The file is duplicated rather than shared through an intermediate source set: this module
  * declares its targets one by one with no android/jvm group, and inventing that hierarchy is a
@@ -39,19 +41,36 @@ private const val TAG = "PlatformRomanizer"
  * cheaper mistake.
  */
 internal actual object PlatformRomanizer {
-    // Loading the ipadic dictionary costs real time and memory, so it happens once, on first use —
-    // never at startup, since most listeners never play a Japanese track. Null, logged once, when the
+    // Loading the ipadic dictionary costs real time and memory, so it happens on first use —
+    // never at startup, since most listeners never play a Japanese track. It is 45 MB of heap, so
+    // where the property below is set the garbage collector may take it back some minutes after the
+    // last Japanese line, and it is read once more when the next one comes. An app that reads lines
+    // on its UI thread leaves the property alone, or its window would stall again. Null, logged once, when the
     // dictionary cannot be read: the classpath does not change while the app runs, so trying again on
     // every line would only repeat the failure. A release build whose ProGuard renamed kuromoji
     // failed here without a word (see proguard-desktop-rules.pro).
-    private val tokenizer: Tokenizer? by lazy {
-        runCatching { Tokenizer() }
-            .onFailure { Logger.w(TAG, "Japanese dictionary could not be loaded: $it") }
-            .getOrNull()
+    private val mayLeave = System.getProperty("simpmusic.japanese-dictionary-may-leave") == "true"
+    private var loaded = SoftReference<Tokenizer>(null)
+    private var held: Tokenizer? = null
+    private var unreadable = false
+
+    @Synchronized
+    private fun tokenizer(): Tokenizer? {
+        if (unreadable) return null
+        // `held` has to be read: ProGuard leaves out a field that is only written, and the reference with it.
+        return held ?: loaded.get() ?: runCatching { Tokenizer() }
+            .onSuccess {
+                loaded = SoftReference(it)
+                if (!mayLeave) held = it
+            }
+            .onFailure {
+                unreadable = true
+                Logger.w(TAG, "Japanese dictionary could not be loaded: $it")
+            }.getOrNull()
     }
 
     actual fun japanese(line: String): String? {
-        val tokenizer = tokenizer ?: return null
+        val tokenizer = tokenizer() ?: return null
         return runCatching {
             val reading =
                 buildString {

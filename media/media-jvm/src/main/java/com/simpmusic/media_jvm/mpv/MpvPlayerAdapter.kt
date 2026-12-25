@@ -62,6 +62,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.serialization.json.Json
@@ -122,6 +123,12 @@ class MpvPlayerAdapter(
     }
 
     private fun InternalState.isInReadyState(): Boolean = this == InternalState.READY || this == InternalState.PLAYING || this == InternalState.PAUSED
+
+    /**
+     * Whether anything shows the video of the playing track, told by a process that draws none itself (the server of the
+     * Rust app). A handle takes some 40 MB to decode one. Null for a process that does, where nobody tells.
+     */
+    val videoShown = MutableStateFlow(if (MpvVideoFrameSource.publishesFrames) null else false)
 
     init {
         if (MpvLibrary.INSTANCE == null) {
@@ -189,14 +196,14 @@ class MpvPlayerAdapter(
             }
         }
 
-        // No window on screen: stop decoding video on every handle that has it, and pick it back up
-        // when a window returns. Handles created meanwhile get the same in applyPlaybackLevels().
+        // No window on screen, or none that shows a video: stop decoding it on the handles that need not, and pick it
+        // back up when that changes. Handles created meanwhile get the same in applyPlaybackLevels().
         // drop(1): the current value needs nothing done, and acting on it here could run before the
         // handle collections below are initialised.
         coroutineScope.launch {
-            AppOnScreen.onScreen.drop(1).collect { onScreen ->
-                forEachLiveHandle { it.setVideoSuspended(!onScreen) }
-            }
+            combine(AppOnScreen.onScreen, videoShown) { onScreen, shown -> onScreen to shown }
+                .drop(1)
+                .collect { updateVideoDecoding() }
         }
     }
 
@@ -272,6 +279,9 @@ class MpvPlayerAdapter(
     )
 
     private val precachedPlayers = ConcurrentHashMap<String, PrecachedPlayer>()
+
+    /** The track Next plays, as of the last precache. */
+    private var nextUpId: String? = null
     private var precacheEnabled = true
     private val maxPrecacheCount = 2
     private var precacheJob: Job? = null
@@ -395,7 +405,9 @@ class MpvPlayerAdapter(
         val audioSlaveUrl: String? = null, // For merging: audio URL, becomes a second edl:// stream
         // A live broadcast's HLS playlist; its handle is opened differently (MpvPlayer.create).
         val isLive: Boolean = false,
-    )
+    ) {
+        fun hasSound() = !isVideo || isLive || audioSlaveUrl != null
+    }
 
     // ========== Playback Control ==========
 
@@ -1288,6 +1300,29 @@ class MpvPlayerAdapter(
     }
 
     /**
+     * Whether a handle decodes video now: the playing one, or one loaded ahead for [aheadId]. Where [videoShown] is
+     * told, of those ahead only the next one does, and only while a video is shown: so its picture is there with its
+     * first sound. The playing one goes on unseen, as it would take seconds to bring its picture back.
+     */
+    private fun decodesVideo(
+        aheadId: String? = null,
+        source: PlayableSource? = null,
+    ): Boolean =
+        AppOnScreen.onScreen.value &&
+            when (videoShown.value) {
+                null -> true
+                // One that has nothing but the video would end at once without it, and the queue with it.
+                false -> aheadId == null || source?.hasSound() == false
+                true -> aheadId == null || aheadId == nextUpId || source?.hasSound() == false
+            }
+
+    private fun updateVideoDecoding() {
+        currentPlayer?.setVideoSuspended(!decodesVideo())
+        secondaryPlayer?.setVideoSuspended(!decodesVideo())
+        precachedPlayers.forEach { (id, cached) -> cached.player.setVideoSuspended(!decodesVideo(id, cached.source)) }
+    }
+
+    /**
      * Push the playback-wide settings onto a handle that is about to become audible.
      *
      * A fresh mpv handle starts at 100/100 volume and 1.0x speed, so anything already in force has
@@ -1298,7 +1333,10 @@ class MpvPlayerAdapter(
      * full-volume master onto the shared `ao-volume` before the fade is applied, which every other
      * handle hears.
      */
-    private fun MpvPlayer.applyPlaybackLevels() {
+    private fun MpvPlayer.applyPlaybackLevels(
+        aheadId: String? = null,
+        source: PlayableSource? = null,
+    ) {
         setVolumeLevels(
             master = (internalVolume * 100).toInt(),
             sleep = (internalSleepFadeFactor * 100).toInt(),
@@ -1313,7 +1351,7 @@ class MpvPlayerAdapter(
         }
         // Same reasoning for the effects tier, and the same handle to miss: an empty chain means a
         // track started mid-session would play dry while the switches still read "on".
-        val effects = internalAudioEffects
+        val effects = if (aheadId != null) internalAudioEffects.withoutReverb() else internalAudioEffects
         if (effects != AudioEffects.NONE) {
             setAudioEffects(effects, ensureReverbIr(effects))
         }
@@ -1324,8 +1362,14 @@ class MpvPlayerAdapter(
         // would quietly leave the device the user picked.
         preferredAudioDevice?.let { setAudioDevice(it) }
         // A track that starts while no window is on screen starts without video, like the others.
-        if (!AppOnScreen.onScreen.value) setVideoSuspended(true)
+        setVideoSuspended(!decodesVideo(aheadId, source))
     }
+
+    /**
+     * What a track loaded ahead gets: FFmpeg's convolution takes 21 MB per handle, and nobody hears it yet.
+     * [applyPlaybackLevels] runs again when the track's turn comes and brings the reverb.
+     */
+    private fun AudioEffects.withoutReverb() = copy(reverb = null)
 
     /**
      * Put the user's pitch shift on this handle, if pitch is available at all right now.
@@ -1399,7 +1443,7 @@ class MpvPlayerAdapter(
         coroutineScope.launch {
             val mix = effects.reverb?.mix
             if (mix != null && reverbEntryLive && isReverbMixOnlyChange(previous, effects)) {
-                forEachLiveHandle { it.setReverbMix(mix) }
+                listOfNotNull(currentPlayer, secondaryPlayer).forEach { it.setReverbMix(mix) }
                 return@launch
             }
             // Resolved before any handle is touched: generating the impulse response is file I/O,
@@ -1412,7 +1456,8 @@ class MpvPlayerAdapter(
             // so the call cannot be short-circuited away once one handle has already said yes.
             var installedOnAny = false
             forEachLiveHandle { handle ->
-                val accepted = handle.setAudioEffects(effects, irPath)
+                val ahead = precachedPlayers.values.any { it.player === handle }
+                val accepted = handle.setAudioEffects(if (ahead) effects.withoutReverb() else effects, irPath)
                 installedOnAny = installedOnAny || accepted
             }
             reverbEntryLive = irPath != null && installedOnAny
@@ -1915,7 +1960,10 @@ class MpvPlayerAdapter(
                     stopPositionUpdates()
 
                     // Extract URL on IO thread (network), mpv native calls stay on service thread
-                    val cachedPrecache = precachedPlayers.remove(videoId)
+                    val cachedPrecache =
+                        precachedPlayers.remove(videoId)?.takeUnless { cached ->
+                            cached.player.lacksVideo.also { if (it) cleanupPlayerInternal(cached.player) }
+                        }
                     var resolvedSource: PlayableSource? = null
                     val player =
                         if (cachedPrecache?.player != null) {
@@ -1963,7 +2011,7 @@ class MpvPlayerAdapter(
                     } else {
                         val source = resolvedSource
                         if (source != null) {
-                            player.loadFile(buildPlaybackUrl(source), startPaused = !shouldPlay)
+                            player.load(source, startPaused = !shouldPlay)
                         } else {
                             Logger.e(TAG, "resolvedSource is null — should not happen")
                             transitionToState(InternalState.ERROR)
@@ -2022,6 +2070,23 @@ class MpvPlayerAdapter(
         val url = StreamRelay.wrap(source.url)
         val audioSlave = source.audioSlaveUrl?.let { StreamRelay.wrap(it) }
         return if (audioSlave != null) buildEdlUrl(url, audioSlave) else url
+    }
+
+    /**
+     * Load [source], its two streams merged into one, or the video beside the audio where [videoShown] is told and the
+     * video comes and goes: merged, mpv reads both anew each time it does, and the sound stops for a third of a second.
+     */
+    private fun MpvPlayer.load(
+        source: PlayableSource,
+        startPaused: Boolean,
+        startMs: Long = 0L,
+    ) {
+        val audio = source.audioSlaveUrl
+        if (audio != null && videoShown.value != null) {
+            loadFile(audio, startPaused, startMs, videoUrl = source.url)
+        } else {
+            loadFile(buildPlaybackUrl(source), startPaused, startMs)
+        }
     }
 
     /**
@@ -2423,7 +2488,7 @@ class MpvPlayerAdapter(
                                 null
                             } else {
                                 createMediaPlayerInternal(nextSource)?.also { newPlayer ->
-                                    newPlayer.loadFile(buildPlaybackUrl(nextSource), startPaused = true, startMs = incomingStartMs)
+                                    newPlayer.load(nextSource, startPaused = true, startMs = incomingStartMs)
                                 }
                             }
                         }
@@ -3300,6 +3365,7 @@ class MpvPlayerAdapter(
                             } else {
                                 val player = currentPlayer
                                 if (player != null) {
+                                    player.waitForVideo()
                                     val pos = player.time
                                     val dur = player.length
                                     if (pos > 0) cachedPosition = pos
@@ -3412,6 +3478,8 @@ class MpvPlayerAdapter(
                         if (stale) cleanupPlayerInternal(cached.player)
                         stale
                     }
+                    nextUpId = targets.firstOrNull()?.mediaId
+                    updateVideoDecoding()
 
                     for (mediaItem in targets) {
                         if (!isActive) break
@@ -3436,8 +3504,8 @@ class MpvPlayerAdapter(
                                 if (player == null) {
                                     Logger.w(TAG, "Precaching skipped for ${mediaItem.mediaId}: could not create mpv player")
                                 } else {
-                                    player.applyPlaybackLevels()
-                                    player.loadFile(buildPlaybackUrl(source), startPaused = true)
+                                    player.applyPlaybackLevels(aheadId = mediaItem.mediaId, source = source)
+                                    player.load(source, startPaused = true)
                                     precachedPlayers[mediaItem.mediaId] =
                                         PrecachedPlayer(player, mediaItem, source)
                                     Logger.d(TAG, "Precached player for ${mediaItem.mediaId}")

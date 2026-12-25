@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.awt.image.BufferedImage
 import java.awt.image.DataBufferInt
+import java.nio.ByteBuffer
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
@@ -64,6 +65,57 @@ private const val TAG = "MpvVideoFrameSource"
  * function other than `mpv_render_*`. Consumers only ever see finished snapshots via [frames].
  */
 class MpvVideoFrameSource {
+    /**
+     * Takes the frames as mpv drew them, for a process that hands them on and has no use for an image of its own: every
+     * image is new on the Java heap, 8 MB of it at 1080p, and is garbage by the next frame.
+     */
+    interface Reader {
+        /**
+         * A finished frame: [height] rows of [width] pixels in the format of [frames], each [stride] bytes after the one
+         * before. Called on the render thread; [pixels] is only good for as long as the call lasts.
+         */
+        fun frame(
+            pixels: ByteBuffer,
+            width: Int,
+            height: Int,
+            stride: Int,
+        )
+
+        /** The player is gone, and its last frame with it. */
+        fun ended()
+    }
+
+    companion object {
+        /** Whether [frames] is filled. A process that only has [Reader]s turns it off before it makes a player. */
+        @Volatile
+        var publishesFrames = true
+    }
+
+    /** Held while the readers are called, so one that has stopped reading is not called any more. */
+    private val readerLock = Any()
+    private val readers = mutableListOf<Reader>()
+
+    /** Set for a reader that has just come: a video that stands still draws no frame of its own accord. */
+    @Volatile
+    private var redraw = false
+
+    /**
+     * Whether what mpv draws is the video. Before it has decoded some of it, and while the video is suspended, it draws
+     * black, which would take the place of the artwork at a [Reader].
+     */
+    @Volatile
+    internal var hasPicture = false
+
+    fun read(reader: Reader) {
+        synchronized(readerLock) { readers += reader }
+        redraw = true
+        frameSignal.release()
+    }
+
+    fun stopReading(reader: Reader) {
+        synchronized(readerLock) { readers -= reader }
+    }
+
     /**
      * mpv's SW pixel format, chosen to match `BufferedImage.TYPE_INT_RGB` with no per-pixel
      * swizzle.
@@ -186,14 +238,16 @@ class MpvVideoFrameSource {
         val width: Int,
         val height: Int,
         val bufferWidth: Int,
-        /** Kept for logging/diagnostics; the value mpv reads lives in [strideMem]. */
-        @Suppress("unused") val strideBytes: Long,
+        /** The value mpv reads lives in [strideMem]. */
+        val strideBytes: Long,
         /** 64-byte-aligned view into [backing]; `Memory.share` hands back a plain [Pointer]. */
         val pixelBuffer: Pointer,
         /** Held only to keep the allocation that [pixelBuffer] points into alive. */
         @Suppress("unused") val backing: Memory,
-        /** Stride-wide staging row buffer the native frame is bulk-read into. */
-        val pixels: IntArray,
+        /** [pixelBuffer] as [Reader]s get it. Null where [frames] is filled. */
+        val bytes: ByteBuffer?,
+        /** Stride-wide staging row buffer the native frame is bulk-read into. Null where only [Reader]s take frames. */
+        val pixels: IntArray?,
         // DO NOT DELETE sizeMem / strideMem because they look unused. [renderParams] stores raw
         // pointers INTO these two allocations, which mpv dereferences on every render call.
         // Dropping the references would let JNA free them out from under native code.
@@ -203,7 +257,15 @@ class MpvVideoFrameSource {
         @Suppress("unused") val strideMem: Memory,
         /** The packed, `type == 0`-terminated parameter array handed to `mpv_render_context_render`. */
         val renderParams: Memory,
-    )
+    ) {
+        /**
+         * Gives the frame's memory back at once where only [Reader]s have seen it, and only while they were called. Left
+         * to the collector it would stay: with no image on the heap for each frame there is next to nothing to collect.
+         */
+        fun release() {
+            if (bytes != null) backing.close()
+        }
+    }
 
     /**
      * Report the size the video should be rendered at, in physical pixels. Replaces the Swing
@@ -299,11 +361,14 @@ class MpvVideoFrameSource {
                 Logger.w(TAG, "Error freeing render context: ${e.message}")
             }
         }
-        synchronized(surfaceLock) { surface = null }
+        val last = synchronized(surfaceLock) { surface.also { surface = null } }
+        // The join above gives up after a second, and mpv may still be drawing into it then.
+        if (thread?.isAlive != true) last?.release()
         // Clear the last frame so collectors fall back to the artwork instead of holding a
         // stale image from a player that no longer exists.
         _frames.value = null
         _aspectRatio.value = null
+        synchronized(readerLock) { readers.forEach(Reader::ended) }
     }
 
     // ================= render thread =================
@@ -326,13 +391,23 @@ class MpvVideoFrameSource {
                 // Only render when mpv actually has a new frame, or when a resize invalidated the
                 // buffer — SW rendering is CPU-bound, so don't run it more often than needed.
                 val hasFrame = (library.mpv_render_context_update(ctx) and MpvRenderUpdateFlag.FRAME.toLong()) != 0L
-                if (!hasFrame && !resized) continue
+                val wanted = redraw
+                redraw = false
+                if (!hasFrame && !resized && !wanted) continue
+                if (hasFrame) hasPicture = true
 
                 val rc = library.mpv_render_context_render(ctx, target.renderParams)
                 if (rc < 0) {
                     Logger.w(TAG, "mpv_render_context_render failed: ${library.mpv_error_string(rc)}")
                     continue
                 }
+
+                synchronized(readerLock) {
+                    target.bytes?.takeIf { hasPicture }?.let { bytes ->
+                        readers.forEach { it.frame(bytes, target.width, target.height, target.strideBytes.toInt()) }
+                    }
+                }
+                val staged = target.pixels ?: continue
 
                 // Single bulk copy out of native memory into the staging buffer — the frame is
                 // contiguous because the buffer is stride-wide. Native ints are read in platform
@@ -341,7 +416,7 @@ class MpvVideoFrameSource {
                 val copied =
                     synchronized(surfaceLock) {
                         if (surface === target) {
-                            target.pixelBuffer.read(0L, target.pixels, 0, target.pixels.size)
+                            target.pixelBuffer.read(0L, staged, 0, staged.size)
                             true
                         } else {
                             false
@@ -358,7 +433,7 @@ class MpvVideoFrameSource {
                 val snapshotPixels = (snapshot.raster.dataBuffer as DataBufferInt).data
                 for (y in 0 until target.height) {
                     System.arraycopy(
-                        target.pixels,
+                        staged,
                         y * target.bufferWidth,
                         snapshotPixels,
                         y * target.width,
@@ -402,7 +477,8 @@ class MpvVideoFrameSource {
         val offset = (alignment - (Pointer.nativeValue(backing) % alignment)) % alignment
         val pixelBuffer = backing.share(offset, needed)
 
-        val pixels = IntArray(bufferWidth * h)
+        val pixels = if (publishesFrames) IntArray(bufferWidth * h) else null
+        val bytes = if (publishesFrames) null else pixelBuffer.getByteBuffer(0L, needed)
 
         val sizeMem =
             Memory(8).apply {
@@ -433,12 +509,14 @@ class MpvVideoFrameSource {
                 strideBytes = strideBytes,
                 pixelBuffer = pixelBuffer,
                 backing = backing,
+                bytes = bytes,
                 pixels = pixels,
                 sizeMem = sizeMem,
                 strideMem = strideMem,
                 renderParams = renderParams,
             )
         synchronized(surfaceLock) { surface = next }
+        existing?.release()
         Logger.d(TAG, "Render surface allocated: ${w}x$h (stride=$strideBytes, bufferWidth=$bufferWidth)")
         return true
     }

@@ -100,7 +100,9 @@ internal class HomeRepositoryImpl(
                     .customQuery(browseId = "FEmusic_home", params = params)
                     .onSuccess { result ->
                         val list: ArrayList<HomeItem> = arrayListOf()
-                        if (result.contents
+                        // The first shelf of Home itself names the account. Under a mood it may be "Similar to" an artist.
+                        if (params == null &&
+                            result.contents
                                 ?.singleColumnBrowseResultsRenderer
                                 ?.tabs
                                 ?.get(

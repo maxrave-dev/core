@@ -705,6 +705,23 @@ internal fun buildEdlUrl(
     }
 
 /**
+ * FFmpeg reads all the certificates of the system for every handle that opens an https link, 5 MB of them in small
+ * pieces, also while mpv checks none, as it does by default up to 0.41. A file that holds none keeps it from that. Not
+ * on Windows, which has no such file: a TLS library that insists on reading it would open no link at all.
+ */
+internal fun MpvLibrary.readNoCertificates(ctx: Pointer) {
+    if (com.sun.jna.Platform.isWindows()) return
+    val verify = mpv_get_property_string(ctx, "tls-verify") ?: return
+    val checksNone =
+        try {
+            verify.getString(0, "UTF-8") == "no"
+        } finally {
+            mpv_free(verify)
+        }
+    if (checksNone) mpv_set_property_string(ctx, "tls-ca-file", "/dev/null")
+}
+
+/**
  * Length-prefixed EDL quoting: `%<len>%<value>`.
  *
  * Mandatory for googlevideo URLs — `DOCS/edl-mpv.rst` reserves `,` `;` `\n` `!` inside parameter
