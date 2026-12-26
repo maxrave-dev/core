@@ -332,7 +332,17 @@ internal class StreamRepositoryImpl(
                         if (format == null) { emit(null); return@onSuccess }
                     }
                     if (format == null) {
-                        format = formatList.lastOrNull { it.url.isNullOrEmpty().not() }
+                        format =
+                            if (isVideo || muxed) {
+                                formatList.lastOrNull { it.url.isNullOrEmpty().not() }
+                            } else {
+                                // The adaptive rest is picture only here: played as the song it is silent (#3168).
+                                response.streamingData?.formats?.lastOrNull { it.url.isNullOrEmpty().not() }
+                            }
+                        if (format == null && !isVideo && !muxed) {
+                            emit(null)
+                            return@onSuccess
+                        }
                     }
                     if (muxed) {
                         format = formatList
