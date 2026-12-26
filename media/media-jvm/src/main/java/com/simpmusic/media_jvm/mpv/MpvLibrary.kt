@@ -438,9 +438,14 @@ interface MpvLibrary : Library {
                         )
                     val version = lib.mpv_client_api_version()
                     // Log the file that was ACTUALLY opened, not just the name we asked for.
-                    // CRITICAL: Pass the same openOptions map so JNA reuses the RTLD_LOCAL handle
-                    // instead of calling dlopen(..., RTLD_GLOBAL) a second time and leaking libmujs
-                    // symbols (js_malloc/js_free) into QuickJS!
+                    // On a dev machine with libmpv installed system-wide both a working bundle
+                    // and a broken one load fine — the only way to tell them apart is to see
+                    // whether this points inside the app or at /usr/lib.
+                    //
+                    // Keep openOptions here: JNA opens the library a second time for this lookup,
+                    // and its default flags would make every symbol of libmpv's closure global.
+                    // A distro's libmpv pulls in libmujs, whose js_malloc then replaces QuickJS's
+                    // own and crashes the process.
                     val resolved =
                         runCatching {
                             com.sun.jna.NativeLibrary.getInstance(name, openOptions).file?.absolutePath
