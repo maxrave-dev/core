@@ -676,12 +676,13 @@ class Ytmusic {
         playlistId: String?,
         cpn: String?,
         signatureTimestamp: Int? = null,
+        hl: String? = null,
     ) = httpClient.post("player") {
         ytClient(client, setLogin = true)
         setBody(
             PlayerBody(
                 context =
-                    client.toContext(locale, visitorData).let {
+                    client.toContext(if (hl == null) locale else locale.copy(hl = hl), visitorData).let {
                         if (client == TVHTML5) {
                             it.copy(
                                 thirdParty =

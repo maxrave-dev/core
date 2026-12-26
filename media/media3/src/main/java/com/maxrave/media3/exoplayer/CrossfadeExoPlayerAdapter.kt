@@ -56,6 +56,7 @@ import com.maxrave.domain.mediaservice.automix.TransitionPlan
 import com.maxrave.domain.mediaservice.automix.TransitionPlanner
 import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.data.player.PlayerError
+import com.maxrave.domain.data.player.UnavailableVideoRegistry
 import com.maxrave.domain.extension.isVideo
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
@@ -74,6 +75,7 @@ import com.maxrave.media3.audio.SleepFadeAudioProcessor
 import com.maxrave.media3.audio.StereoEffectsAudioProcessor
 import com.maxrave.media3.lancast.RemoteRendererPlayer
 import com.maxrave.media3.service.mediasourcefactory.isLiveStreamDetected
+import com.maxrave.media3.service.mediasourcefactory.isVideoUnavailable
 import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter.Companion.SPEED_PITCH_STEP
 import com.maxrave.media3.service.mediasourcefactory.MergingMediaSourceFactory
 import kotlinx.coroutines.CancellationException
@@ -86,6 +88,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -521,6 +524,11 @@ internal class CrossfadeExoPlayerAdapter(
     private var retryCount = 0
     private var retryVideoId: String? = null
     private val maxRetryCount = 2
+
+    // Unavailable tracks skipped in a row (#3027). The cap only guards against a wrong answer
+    // running through the whole queue; it resets once a track plays or playback stops on an error.
+    private var unavailableSkips = 0
+    private val maxUnavailableSkips = 5
 
     // ========== AutoMix Metadata Cache ==========
     // videoId -> audio analysis data from Tidal (populated externally when 320kbps stream is fetched)
@@ -1742,6 +1750,7 @@ internal class CrossfadeExoPlayerAdapter(
      * State transition helper - mirrors GstreamerPlayerAdapter.transitionToState()
      */
     private fun propagatePlayerError(error: PlaybackException) {
+        unavailableSkips = 0
         val genericError =
             PlayerError(
                 errorCode =
@@ -2059,6 +2068,9 @@ internal class CrossfadeExoPlayerAdapter(
                         return
                     }
                     if (isPlaying) {
+                        // A track is playing, so the run of unavailable ones is over. Not reset on
+                        // STATE_READY: a precached player is ready before it becomes current.
+                        unavailableSkips = 0
                         if (internalState != InternalState.PLAYING) {
                             transitionToState(InternalState.PLAYING)
                             notifyEqualizerIntent(true)
@@ -2100,6 +2112,27 @@ internal class CrossfadeExoPlayerAdapter(
                         coroutineScope.launch {
                             precachedPlayers.remove(currentVideoId)?.player?.release()
                             loadAndPlayTrackInternal(localCurrentMediaItemIndex, 0L, shouldPlay = true)
+                        }
+                        return
+                    }
+                    // YouTube answered that this track cannot be played, for example because it was
+                    // removed. It never will be, so move on instead of stopping the queue (#3027).
+                    if (error.isVideoUnavailable() && unavailableSkips < maxUnavailableSkips) {
+                        unavailableSkips++
+                        Logger.w(TAG, "$currentVideoId is unavailable on YouTube; skipping it ($unavailableSkips in a row)")
+                        if (hasNextMediaItem()) {
+                            seekToNext()
+                        } else {
+                            // Opened on its own, the track can fail before the radio behind it has
+                            // loaded, so wait a little for a next track before giving up.
+                            coroutineScope.launch {
+                                withTimeoutOrNull(NEXT_TRACK_WAIT_MS) { while (!hasNextMediaItem()) delay(250) }
+                                when {
+                                    playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId != currentVideoId -> Unit
+                                    hasNextMediaItem() -> seekToNext()
+                                    else -> propagatePlayerError(error)
+                                }
+                            }
                         }
                         return
                     }
@@ -2316,6 +2349,13 @@ internal class CrossfadeExoPlayerAdapter(
     private fun isNextTrackLive(): Boolean = playlist.getOrNull(getNextMediaItemIndex())?.mediaId?.let(LiveStreamRegistry::isLive) == true
 
     /**
+     * Precache already learned that YouTube will not play the next track. A fade into it would play
+     * nothing, so the transition takes the normal path, whose load error skips the track (#3027).
+     */
+    private fun isNextTrackUnavailable(): Boolean =
+        playlist.getOrNull(getNextMediaItemIndex())?.mediaId?.let(UnavailableVideoRegistry::isUnavailable) == true
+
+    /**
      * Crossfade needs a track long enough that both sides of the blend are still worth hearing. At
      * the default 5s fade a 20s track would spend half its length fading in or out, and a longer
      * fade setting swallows it whole — so the bar scales with the fade rather than being fixed.
@@ -2375,6 +2415,7 @@ internal class CrossfadeExoPlayerAdapter(
                 !isNextTrackVideo() &&
                 !isCurrentTrackLive() &&
                 !isNextTrackLive() &&
+                !isNextTrackUnavailable() &&
                 !isCurrentTrackTooShortForCrossfade() &&
                 !isWithinAlbum()
 
@@ -3214,6 +3255,9 @@ internal class CrossfadeExoPlayerAdapter(
         /** Floor for the shortest track worth crossfading, in ms. */
         private const val MIN_CROSSFADE_TRACK_MS = 20_000L
 
+        /** How long an unavailable last track waits for its radio to load a next one (#3027). */
+        private const val NEXT_TRACK_WAIT_MS = 10_000L
+
         // DJ crossfade sigmoid steepness (higher = sharper S-curve transition)
         private const val DJ_FILTER_SIGMOID_K = 6f
 
@@ -3356,6 +3400,7 @@ internal class CrossfadeExoPlayerAdapter(
                                     !isNextTrackVideo() &&
                                     !isCurrentTrackLive() &&
                                     !isNextTrackLive() &&
+                                    !isNextTrackUnavailable() &&
                                     !isCurrentTrackTooShortForCrossfade() &&
                                     !isWithinAlbum()
                                 ) {

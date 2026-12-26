@@ -24,10 +24,12 @@ import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
 import com.maxrave.logger.Logger
 import dev.maxrave.pipepipe.extractor.NewPipe
 import dev.maxrave.pipepipe.extractor.ServiceList
+import dev.maxrave.pipepipe.extractor.exceptions.ContentNotAvailableException
 import dev.maxrave.pipepipe.extractor.services.youtube.YoutubeApiDecoder
 import dev.maxrave.pipepipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.NewPipe as BraveNewPipe
 import org.schabi.newpipe.extractor.ServiceList as BraveServiceList
+import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException as BraveContentNotAvailableException
 import org.schabi.newpipe.extractor.stream.StreamInfo as BraveStreamInfo
 
 private const val TAG = "Extractor"
@@ -61,8 +63,9 @@ actual class Extractor {
         // Re-registered every time: PipePipe drops the local decoder for good the first time it
         // throws, and the getter is package-private so its state cannot be read from here. Setting
         // it again turns "disabled forever" into "skipped for one track".
+        val failures = mutableListOf<Throwable>()
         YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
-        pipePipeStreams(videoId, LOCAL_TIER)?.let { return it }
+        pipePipeStreams(videoId, LOCAL_TIER, failures)?.let { return it }
 
         // Tier 2 — same extractor with no local decoder at all, so every challenge is solved at
         // api.pipepipe.dev. This is the tier a 403 from tier 1 must reach.
@@ -73,11 +76,24 @@ actual class Extractor {
         // PipePipe's own `disableLocalDecoder` does exactly this but is private, which is why it
         // cannot simply be called from here.
         YoutubeApiDecoder.setLocalDecoder(null)
-        pipePipeStreams(videoId, REMOTE_TIER)?.let { return it }
+        pipePipeStreams(videoId, REMOTE_TIER, failures)?.let { return it }
 
         // Tier 3 — a different extractor entirely.
-        return braveStreams(videoId)
+        return braveStreams(videoId, failures).ifEmpty {
+            // All three were told by YouTube that the video is unavailable. A bot check or a
+            // network error throws a different exception, so it never counts here (#3027).
+            if (failures.size == 3 && failures.all { it.isVideoGone() }) {
+                throw VideoUnavailableException(videoId, failures.last().message)
+            }
+            emptyList()
+        }
     }
+
+    // The exact class only: its subclasses mean an age, region, payment or sign-in limit, which
+    // does not say the video is gone for everyone.
+    private fun Throwable.isVideoGone(): Boolean =
+        (javaClass == ContentNotAvailableException::class.java || javaClass == BraveContentNotAvailableException::class.java) &&
+            namesVideoAsGone(message)
 
     actual fun liveHlsUrl(videoId: String): String? {
         // The same three tiers as newPipePlayer, in the same order and for the same reasons.
@@ -122,6 +138,7 @@ actual class Extractor {
     private fun pipePipeStreams(
         videoId: String,
         tier: String,
+        failures: MutableList<Throwable>,
     ): List<Pair<Int, String>>? {
         try {
             val streamInfo =
@@ -153,11 +170,15 @@ actual class Extractor {
             return pipeResult
         } catch (e: Throwable) {
             Logger.w(TAG, "PipePipe[$tier] extractor failed for $videoId: ${e.message}")
+            failures += e
             return null
         }
     }
 
-    private fun braveStreams(videoId: String): List<Pair<Int, String>> =
+    private fun braveStreams(
+        videoId: String,
+        failures: MutableList<Throwable>,
+    ): List<Pair<Int, String>> =
         runCatching {
             val streamInfo =
                 BraveStreamInfo.getInfo(BraveServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
@@ -174,6 +195,7 @@ actual class Extractor {
             temp.toList()
         }.onFailure {
             Logger.w(TAG, "BravePipe extractor failed for $videoId: ${it.message}")
+            failures += it
         }.getOrElse { emptyList() }
 
     actual fun mergeAudioVideoDownload(filePath: String): DownloadProgress = DownloadProgress.failed("Not supported on JVM")
