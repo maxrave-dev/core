@@ -20,6 +20,7 @@
 package com.maxrave.data.aitools
 
 import com.maxrave.common.LOCAL_PLAYLIST_ID
+import com.maxrave.domain.data.model.aitools.AiLibraryList
 import com.maxrave.domain.utils.REPLAY_MIX_PLAYLIST_ID
 
 /** What a tool names a thing by: `song:<id>`. The kind says what the id may be, so no other list can hide behind it. */
@@ -33,6 +34,9 @@ internal data class AiItemId(val kind: Kind, val value: String) {
         PODCAST("podcast", Regex("MPSPPL[A-Za-z0-9_-]+")),
         PLAYLIST("playlist", Regex("(?!MPRE|MPSP|UC|FE)[A-Za-z0-9_-]+")),
         MY_PLAYLIST("my_playlist", Regex("[0-9]{1,18}")),
+
+        /** A list the Library makes itself, by its [AiLibraryList]. */
+        LIBRARY("library", Regex(AiLibraryList.entries.joinToString("|") { it.word })),
         ;
 
         fun of(value: String): AiItemId? {
@@ -87,10 +91,10 @@ internal data class AiItemId(val kind: Kind, val value: String) {
         /** What a card on one of YouTube's pages leads to, by the only id it has. */
         fun ofCard(id: String): AiItemId? = Kind.ALBUM.of(id) ?: Kind.PODCAST.of(id) ?: Kind.ARTIST.of(id) ?: Kind.PLAYLIST.of(id)
 
-        /** The list a queue plays from, null when no tool can open it, like the Replay Mix made on this device. */
+        /** The list a queue plays from, null when no tool can open it. */
         fun ofQueue(playlistId: String): AiItemId? =
             when {
-                playlistId == REPLAY_MIX_PLAYLIST_ID -> null
+                playlistId == REPLAY_MIX_PLAYLIST_ID -> Kind.LIBRARY.of(AiLibraryList.REPLAY_MIX.word)
                 playlistId.startsWith(LOCAL_PLAYLIST_ID) -> Kind.MY_PLAYLIST.of(playlistId.removePrefix(LOCAL_PLAYLIST_ID))
                 else -> Kind.ALBUM.of(playlistId) ?: Kind.PODCAST.of(playlistId) ?: Kind.PLAYLIST.of(playlistId)
             }

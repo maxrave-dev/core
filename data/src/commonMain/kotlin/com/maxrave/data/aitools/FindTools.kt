@@ -146,9 +146,9 @@ internal class FindTools(
                     readOnly = true,
                     takes =
                         mapOf(
-                            "id" to takesText("A song:, album:, artist:, playlist:, podcast: or my_playlist: id"),
+                            "id" to takesText("A song:, album:, artist:, playlist:, podcast:, my_playlist: or library: id"),
                             "limit" to takesWhole(1..100, "How many songs at most. 50 when left out"),
-                            "offset" to takesWhole(0..100_000, "my_playlist: how many songs to pass over. 0 when left out"),
+                            "offset" to takesWhole(0..100_000, "my_playlist:, library: how many songs to pass over. 0 when left out"),
                         ),
                     required = listOf("id"),
                 ),
@@ -346,7 +346,9 @@ internal class FindTools(
         val asked = call.arguments.id("id").required("id")
         val limit = call.arguments.whole("limit", 1..100) ?: 50
         val offset = call.arguments.whole("offset", 0..100_000)
-        if (offset != null && asked.kind != AiItemId.Kind.MY_PLAYLIST) fail("offset goes with a my_playlist: id")
+        if (offset != null && asked.kind != AiItemId.Kind.MY_PLAYLIST && asked.kind != AiItemId.Kind.LIBRARY) {
+            fail("offset goes with a my_playlist: or library: id")
+        }
         val id = catalog.settled(call, asked)
         catalog.admit(call, id)
         return when (id.kind) {
@@ -364,11 +366,22 @@ internal class FindTools(
                     put("total", rows.size)
                 }
             }
+            AiItemId.Kind.LIBRARY -> {
+                val which = catalog.libraryList(id)
+                val tracks = catalog.songsOf(which)
+                val shown = tracks.drop(offset ?: 0).take(limit)
+                catalog.tell(shown)
+                itemsJson(shown.map { it.toJson() }, more = tracks.size > (offset ?: 0) + limit) {
+                    put("title", which.title)
+                    put("total", tracks.size)
+                }
+            }
             else -> {
                 val list = listed(id, limit)
                 val shown = list.tracks.take(limit)
                 catalog.tell(shown)
                 itemsJson(shown.map { it.toJson() }, more = list.tracks.size > limit || !list.continuation.isNullOrEmpty()) {
+                    put("id", id.toString())
                     put("title", list.title)
                     if (!list.by.isNullOrBlank()) put("by", list.by)
                     list.total?.let { put("total", it) }

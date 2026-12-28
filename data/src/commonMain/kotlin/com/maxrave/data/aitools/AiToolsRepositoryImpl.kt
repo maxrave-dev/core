@@ -29,6 +29,7 @@ import com.maxrave.data.mediaservice.OutputChoice
 import com.maxrave.data.mediaservice.QueueStarter
 import com.maxrave.data.search.SongFinder
 import com.maxrave.domain.data.model.aitools.AiTool
+import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.aitools.AiToolAnswer
 import com.maxrave.domain.data.model.aitools.AiToolUse
 import com.maxrave.domain.data.model.aitools.AiToolView
@@ -129,7 +130,7 @@ internal class AiToolsRepositoryImpl(
 
     private val entries: Map<String, ToolEntry> =
         run {
-            val catalog = Catalog(songs, streams, albums, playlists, localPlaylists, podcasts, artists)
+            val catalog = Catalog(songs, streams, albums, playlists, localPlaylists, podcasts, artists, analytics)
             val find = FindTools(catalog, finder, songs, streams, search, home, common, dataStoreManager)
             // Two turns, so that a long list being added never holds up a pause.
             val playing = Turn(scope)
@@ -165,13 +166,14 @@ internal class AiToolsRepositoryImpl(
         arguments: JsonObject,
         caller: String,
         stillOpen: () -> Boolean,
+        granted: Set<AiToolAccess>,
     ): AiToolAnswer {
         val entry = entries[name] ?: return AiToolAnswer("SimpMusic has no tool of that name", isError = true)
         val label = caller.filterNot { it.isISOControl() }.trim().take(LONGEST_NAME).ifEmpty { "An AI app" }
         val start = TimeSource.Monotonic.markNow()
         var end = "done"
         return try {
-            val call = ToolCall(ToolArguments(arguments), label, entry.tool.access, settings, stillOpen, told = { _uses.tryEmit(it) })
+            val call = ToolCall(ToolArguments(arguments), label, entry.tool.access, settings, stillOpen, told = { _uses.tryEmit(it) }, granted)
             val answer =
                 try {
                     call.check()

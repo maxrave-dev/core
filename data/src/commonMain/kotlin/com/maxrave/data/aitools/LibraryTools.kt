@@ -33,6 +33,7 @@ import com.maxrave.domain.data.entities.LocalPlaylistEntity
 import com.maxrave.domain.data.entities.PlaylistEntity
 import com.maxrave.domain.data.entities.PodcastsEntity
 import com.maxrave.domain.data.entities.SongEntity
+import com.maxrave.domain.data.model.aitools.AiLibraryList
 import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.aitools.AiToolChange
 import com.maxrave.domain.data.model.browse.album.Track
@@ -73,8 +74,9 @@ private const val PLAYLIST_CHANGED = "The playlist has changed. Open it again fo
 
 private val LIBRARY_KINDS =
     listOf(
-        "liked_songs", "my_playlists", "saved_playlists", "youtube_playlists", "saved_albums", "artists", "podcasts", "downloaded_songs", "recent",
+        "liked_songs", "my_playlists", "saved_playlists", "youtube_playlists", "saved_albums", "artists", "podcasts", "downloaded_songs", "most_played", "replay_mix", "recent",
     )
+private val LISTS = AiLibraryList.entries.map { it.word }
 private val PLAYLIST_EDITS = listOf("create", "add", "remove", "rename", "move", "order", "delete")
 private val ORDERS = listOf("title", "artist", "album", "length", "newest", "oldest", "shuffle")
 
@@ -115,7 +117,8 @@ internal class LibraryTools(
                                 takesWord(
                                     LIBRARY_KINDS,
                                     "What to list. my_playlists are made in SimpMusic and can be changed with edit_playlist, " +
-                                        "youtube_playlists are the account's, recent is what was played, opened or added last",
+                                        "youtube_playlists are the account's, most_played is what was played most of all, replay_mix what was played most lately, " +
+                                        "recent is what was played, opened or added last",
                                 ),
                             "query" to takesText("Only what has all these words in its title, artist or album"),
                             "offset" to takesWhole(0..100_000, "How many to pass over. 0 when left out"),
@@ -183,9 +186,11 @@ internal class LibraryTools(
             return itemsJson(items, more = all.size > offset + limit) { put("total", all.size) }
         }
         return when (kind) {
-            "liked_songs" -> page(songs.getLikedSongs().first().sortedByDescending { it.favoriteAt ?: LONG_AGO }) { it.toTrack().toJson() }
-            "downloaded_songs" ->
-                page(songs.getDownloadedSongs().first().orEmpty().sortedByDescending { it.downloadedAt ?: LONG_AGO }) { it.toTrack().toJson() }
+            in LISTS -> {
+                val id = AiItemId(AiItemId.Kind.LIBRARY, kind)
+                catalog.admit(call, id)
+                page(catalog.songsOf(catalog.libraryList(id))) { it.toJson() }
+            }
             "my_playlists" ->
                 page(localPlaylists.getAllLocalPlaylists().first().sortedByDescending { it.inLibrary }) { playlist ->
                     itemJson(AiItemId.Kind.MY_PLAYLIST, playlist.id.toString(), playlist.title) { put("total", playlist.tracks.orEmpty().size) }
@@ -267,7 +272,7 @@ internal class LibraryTools(
             AiItemId.Kind.PLAYLIST -> playlists.getPlaylist(id.value).firstOrNull()?.liked == true
             AiItemId.Kind.PODCAST -> podcasts.getPodcast(id.value).firstOrNull()?.isFavorite == true
             AiItemId.Kind.ARTIST -> artists.getArtistById(id.value).firstOrNull()?.followed == true
-            AiItemId.Kind.MY_PLAYLIST -> true
+            AiItemId.Kind.MY_PLAYLIST, AiItemId.Kind.LIBRARY -> true
         }
 
     /** Something that can be saved. [save] tells whether YouTube took it over, null when it was not asked to. */
@@ -325,7 +330,7 @@ internal class LibraryTools(
                     artists.updateFollowedStatus(id.value, if (followed) 1 else 0)
                 }
             }
-            AiItemId.Kind.MY_PLAYLIST -> fail("An own playlist is always in the library")
+            AiItemId.Kind.MY_PLAYLIST, AiItemId.Kind.LIBRARY -> fail("An own playlist is always in the library")
         }
 
     /** The row a playlist's page would store. A radio has one too, and is liked like any other. */

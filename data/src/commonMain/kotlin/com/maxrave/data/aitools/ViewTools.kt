@@ -58,7 +58,7 @@ internal class ViewTools(
                     readOnly = false,
                     takes =
                         mapOf(
-                            "id" to takesText("An album:, artist:, playlist:, podcast: or my_playlist: id. $IDS_FROM"),
+                            "id" to takesText("An album:, artist:, playlist:, podcast:, my_playlist: or library: id. $IDS_FROM"),
                             "page" to
                                 takesWord(
                                     PAGES.keys.toList(),
@@ -91,6 +91,7 @@ internal class ViewTools(
                 AiItemId.Kind.ARTIST -> AiToolViewKind.ARTIST
                 AiItemId.Kind.PLAYLIST -> AiToolViewKind.PLAYLIST
                 AiItemId.Kind.PODCAST -> AiToolViewKind.PODCAST
+                AiItemId.Kind.LIBRARY -> AiToolViewKind.LIBRARY
                 AiItemId.Kind.MY_PLAYLIST -> AiToolViewKind.MY_PLAYLIST.also { catalog.myPlaylist(id.value.toLong()) }
             }
         return AiToolView(kind, id.value)

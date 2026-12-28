@@ -20,6 +20,7 @@
 package com.maxrave.domain.repository
 
 import com.maxrave.domain.data.model.aitools.AiTool
+import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.aitools.AiToolAnswer
 import com.maxrave.domain.data.model.aitools.AiToolUse
 import com.maxrave.domain.data.model.aitools.AiToolView
@@ -53,11 +54,15 @@ interface AiToolsRepository {
      * Never throws but for its own cancellation. What the call needs is asked of the switches as it begins, right
      * before it changes anything, and before the answer goes out; so is [stillOpen], which says whether the way the
      * call came by is still there.
+     *
+     * [granted] counts beside the switches, while the main one is on. It is for the app's own code alone, where the user has
+     * asked for this very thing in person, and never for a caller from outside.
      */
     suspend fun call(
         name: String,
         arguments: JsonObject,
         caller: String,
         stillOpen: () -> Boolean = { true },
+        granted: Set<AiToolAccess> = emptySet(),
     ): AiToolAnswer
 }

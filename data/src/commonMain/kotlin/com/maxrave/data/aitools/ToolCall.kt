@@ -45,6 +45,9 @@ import kotlinx.serialization.json.intOrNull
 /** Why a tool did nothing, or no more than it did, in words for the AI. */
 internal class ToolFailure(message: String) : Exception(message)
 
+/** How a refusal by the switches begins. */
+internal const val NOT_ALLOWED = "Not allowed"
+
 internal fun fail(message: String): Nothing = throw ToolFailure(message)
 
 internal class ToolEntry(val tool: AiTool, val run: suspend (ToolCall) -> JsonObject)
@@ -57,21 +60,24 @@ internal class ToolCall(
     private val settings: Flow<AiToolsSettings>,
     private val stillOpen: () -> Boolean,
     private val told: (AiToolUse) -> Unit,
+    private val granted: Set<AiToolAccess> = emptySet(),
 ) {
     private val needed = mutableSetOf(access)
+
+    private fun AiToolsSettings.lets(access: AiToolAccess) = allows(access) || enabled && access in granted
 
     /** Asked as the call begins, right before it changes anything, and before the answer goes out. */
     suspend fun check() {
         if (!stillOpen()) fail("SimpMusic no longer takes calls this way. Connect again")
         val now = settings.first()
-        val refused = needed.firstOrNull { !now.allows(it) } ?: return
+        val refused = needed.firstOrNull { !now.lets(it) } ?: return
         val switch =
             when {
                 !now.enabled || refused == AiToolAccess.LISTEN -> "Let AI apps control SimpMusic"
                 refused == AiToolAccess.LIBRARY -> "Change my library"
                 else -> "Read my listening history"
             }
-        fail("Not allowed. The user can turn on \"$switch\" in SimpMusic: Settings, AI apps")
+        fail("$NOT_ALLOWED. The user can turn on \"$switch\" in SimpMusic: Settings, AI apps")
     }
 
     suspend fun need(access: AiToolAccess) {
@@ -86,7 +92,7 @@ internal class ToolCall(
     fun tell(change: AiToolChange, count: Int = 0, name: String? = null) = told(AiToolUse(caller, change, count, name))
 
     /** Whether the answer may also tell of [access]. One that does is refused when that ends before it goes out. */
-    suspend fun sees(access: AiToolAccess): Boolean = settings.first().allows(access).also { if (it) needed += access }
+    suspend fun sees(access: AiToolAccess): Boolean = settings.first().lets(access).also { if (it) needed += access }
 }
 
 /** The arguments of a call. Whatever is not as the tool's schema says ends the call with a sentence that names it. */

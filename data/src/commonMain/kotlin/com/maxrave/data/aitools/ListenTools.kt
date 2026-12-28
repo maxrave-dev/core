@@ -26,6 +26,7 @@ import com.maxrave.data.lyrics.SourceLyrics
 import com.maxrave.data.mediaservice.ListStart
 import com.maxrave.data.mediaservice.QueueStarter
 import com.maxrave.domain.data.entities.DownloadState
+import com.maxrave.domain.data.model.aitools.AiLibraryList
 import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.aitools.AiToolChange
 import com.maxrave.domain.data.model.browse.album.Track
@@ -50,6 +51,7 @@ import com.maxrave.domain.repository.LyricsCanvasRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.utils.FilterState
 import com.maxrave.domain.utils.MusicVideoType
+import com.maxrave.domain.utils.REPLAY_MIX_PLAYLIST_ID
 import com.maxrave.domain.utils.connectArtists
 import com.maxrave.domain.utils.isLive
 import com.maxrave.domain.utils.toListName
@@ -92,6 +94,9 @@ private val QUEUE_EDITS = listOf("add", "add_next", "remove", "move", "play", "c
 private val TASTES = listOf("familiar", "blend", "discover")
 private val REPEATS = mapOf("off" to PlayerConstants.REPEAT_MODE_OFF, "all" to PlayerConstants.REPEAT_MODE_ALL, "one" to PlayerConstants.REPEAT_MODE_ONE)
 
+internal const val NOTHING_PLAYING = "Nothing is playing"
+internal const val NO_SONGS = "There are no songs in it"
+internal const val ROOM_GUEST = "SimpMusic is a guest in a Listen Together room, where only the host decides what plays"
 private const val QUEUE_CHANGED = "The queue has changed. Ask now_playing for the rows it has now"
 
 /** What plays, and the queue. */
@@ -144,7 +149,8 @@ internal class ListenTools(
                     "play",
                     "Play music",
                     "Play something now, in the place of what is playing. One song goes on with songs like it, an artist plays their radio, " +
-                        "an album, playlist or podcast plays from its start, and several songs play as a list. $IDS_FROM.",
+                        "an album, playlist or podcast plays from its start, and several songs play as a list. The user's own lists have fixed ids: " +
+                        "${AiLibraryList.entries.joinToString { "library:${it.word}" }}. Other ids come from the answers of the other tools.",
                     AiToolAccess.LISTEN,
                     readOnly = false,
                     takes =
@@ -551,6 +557,14 @@ internal class ListenTools(
                 val tracks = if (shuffle) episodes.shuffled() else episodes
                 list(ListStart(tracks, 0, id.value, podcast.title, ListStart.Kind.PLAYLIST, null), begins)
             }
+            AiItemId.Kind.LIBRARY -> {
+                val which = catalog.libraryList(id)
+                val all = catalog.songsOf(which).notEmpty()
+                val queueId = REPLAY_MIX_PLAYLIST_ID.takeIf { which == AiLibraryList.REPLAY_MIX }
+                // Shuffled here: YouTube knows none of these lists.
+                val tracks = if (shuffle) all.shuffled() else all
+                list(ListStart(tracks, 0, queueId, which.title, ListStart.Kind.RADIO, null), begins)
+            }
             AiItemId.Kind.MY_PLAYLIST -> {
                 val number = id.value.toLong()
                 val playlist = catalog.myPlaylist(number)
@@ -560,7 +574,7 @@ internal class ListenTools(
         }
     }
 
-    private fun List<Track>.notEmpty(): List<Track> = ifEmpty { fail("There are no songs in it") }
+    private fun List<Track>.notEmpty(): List<Track> = ifEmpty { fail(NO_SONGS) }
 
     /** In the order its page shows and plays them. */
     private suspend fun songsOf(playlist: Long): List<Track> {
@@ -587,7 +601,7 @@ internal class ListenTools(
     }
 
     private fun refuseGuest() {
-        if (room.room.value.run { inRoom && !isHost }) fail("SimpMusic is a guest in a Listen Together room, where only the host decides what plays")
+        if (room.room.value.run { inRoom && !isHost }) fail(ROOM_GUEST)
     }
 
     private suspend fun control(call: ToolCall): JsonObject {
@@ -596,7 +610,7 @@ internal class ListenTools(
         turn.take(call) {
             withContext(Dispatchers.Main) {
                 if (action in setOf("next", "previous", "seek", "shuffle", "repeat")) refuseGuest()
-                if (action in setOf("play", "pause", "next", "previous", "seek") && playingId() == null) fail("Nothing is playing")
+                if (action in setOf("play", "pause", "next", "previous", "seek") && playingId() == null) fail(NOTHING_PLAYING)
                 act()
             }
         }

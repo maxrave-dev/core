@@ -1200,6 +1200,8 @@ class AvPlayerAdapter internal constructor(
         if (backend == Backend.NONE && loadJob?.isActive != true) prepare()
     }
     override fun pause() {
+        // Paused by the user while something else has the sound, as "Pause" said to Siri is: it stays paused after that.
+        resumeAfterInterruption = false
         playWhenReady = false
         // The sleep timer expects its attenuation to clear only after playback has paused.
         mutate { sleepFadeFactor = 1f }

@@ -20,6 +20,7 @@
 package com.maxrave.data.di.loader
 
 import com.maxrave.common.Config.SERVICE_SCOPE
+import com.maxrave.data.aitools.SiriRepositoryImpl
 import com.maxrave.data.player.AvPlayerAdapter
 import com.maxrave.data.player.IosAudioCache
 import com.maxrave.domain.manager.DataStoreManager
@@ -37,6 +38,7 @@ import com.maxrave.data.loginsync.LoginSyncStore
 import com.maxrave.domain.repository.LibrarySyncPhoneRepository
 import com.maxrave.domain.repository.LibrarySyncRepository
 import com.maxrave.domain.repository.LoginSyncSenderRepository
+import com.maxrave.domain.repository.SiriRepository
 import org.simpmusic.loginsync.LoginSyncClient
 import org.simpmusic.loginsync.PairedSyncClient
 import kotlinx.coroutines.CoroutineScope
@@ -59,6 +61,7 @@ actual fun loadMediaService() {
         single { IosDownloads(get(), get(), get(), get()) }
         single<DownloadHandler> { get<IosDownloads>() }
         single<CacheRepository> { get<IosDownloads>() }
+        single<SiriRepository> { SiriRepositoryImpl(get(), get(), get()) }
     })
 }
 

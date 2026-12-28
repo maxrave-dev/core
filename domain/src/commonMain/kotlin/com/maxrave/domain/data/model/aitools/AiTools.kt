@@ -98,7 +98,7 @@ data class AiToolUse(
     val name: String? = null,
 )
 
-/** What the app's window can be asked to show. Those up to [MY_PLAYLIST] go with an id. */
+/** What the app's window can be asked to show. Those up to [MY_PLAYLIST] go with an id, [LIBRARY] can go with an [AiLibraryList]. */
 enum class AiToolViewKind {
     ALBUM,
     ARTIST,
@@ -122,3 +122,14 @@ data class AiToolView(
     val kind: AiToolViewKind,
     val id: String? = null,
 )
+
+/** A list the Library makes itself. [word] is what the tools call it, [title] what its queue is called. */
+enum class AiLibraryList(
+    val word: String,
+    val title: String,
+) {
+    LIKED_SONGS("liked_songs", "Favorite"),
+    DOWNLOADED_SONGS("downloaded_songs", "Downloaded"),
+    MOST_PLAYED("most_played", "Most Played"),
+    REPLAY_MIX("replay_mix", "Replay Mix"),
+}

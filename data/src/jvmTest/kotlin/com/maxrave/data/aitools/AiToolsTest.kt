@@ -37,6 +37,8 @@ import com.maxrave.domain.data.entities.PairSongLocalPlaylist
 import com.maxrave.domain.data.entities.PodcastsEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.entities.analytics.query.SongPlaySample
+import com.maxrave.domain.data.entities.analytics.query.TopPlayedTracks
+import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.aitools.AiToolChange
 import com.maxrave.domain.data.model.aitools.AiToolUse
 import com.maxrave.domain.data.model.aitools.AiToolView
@@ -97,6 +99,7 @@ import com.maxrave.domain.repository.SearchRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.LocalResource
+import com.maxrave.domain.utils.REPLAY_MIX_PLAYLIST_ID
 import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.toSongEntity
 import java.lang.reflect.Proxy
@@ -160,6 +163,9 @@ class AiToolsTest {
 
     /** Null while nothing is kept of what is played. */
     private var plays: List<SongPlaySample>? = null
+
+    /** The songs played lately, which Replay Mix is made of. */
+    private var mix = emptyList<String>()
     private var homeShelves = emptyList<HomeItem>()
     private var moodShelves = emptyList<Item>()
     private val moods = listOf(MoodItem("Buồn ngủ", "sleep", 0), MoodItem("Ngủ", "night", 0))
@@ -264,6 +270,8 @@ class AiToolsTest {
                 "getSongById" -> flowOf(rows[args[0]])
                 "getSongsByListVideoId" -> flowOf((args[0] as List<*>).mapNotNull { rows[it] })
                 "getLikedSongs" -> flowOf(rows.values.filter { it.liked })
+                "getDownloadedSongs" -> flowOf(null)
+                "getMostPlayedSongs" -> flowOf(rows.values.filter { it.totalPlayTime > 0 })
                 "getSongInfo" -> flowOf(null)
                 "getRelatedData" -> flowOf(Resource.Success(listOf(two, three) to null))
                 "insertSong" -> {
@@ -412,7 +420,14 @@ class AiToolsTest {
                     if (name == "getPodcast") flowOf(openedPodcast?.takeIf { it.podcastId == args[0] }) else unexpected(name)
                 },
             lyrics = lyrics,
-            analytics = fake<AnalyticsRepository> { name, _ -> if (name == "getPlays") plays.orEmpty() else unexpected(name) },
+            analytics =
+                fake<AnalyticsRepository> { name, _ ->
+                    when (name) {
+                        "getPlays" -> plays.orEmpty()
+                        "queryTopPlayedSongsInRange" -> flowOf(mix.map { TopPlayedTracks(it, 1, 60) })
+                        else -> unexpected(name)
+                    }
+                },
             listenTogether = listenTogether,
             home =
                 fake<HomeRepository> { name, args ->
@@ -748,6 +763,7 @@ class AiToolsTest {
             storedAlbum = albumRow()
             val opened = told("open_item", """{"id":"album:MPREb_1"}""")
             assertEquals("Stored", opened.text("title"))
+            assertEquals("album:MPREb_1", opened.text("id"))
             assertEquals("song:aaaaaaaaaaa", (opened["items"] as JsonArray).single().jsonObject.text("id"))
             assertEquals(emptyList<String>(), calls.toList())
         }
@@ -825,7 +841,8 @@ class AiToolsTest {
         assertEquals("PL1", AiItemId.of("playlist:VLPL1")?.value)
         assertEquals("my_playlist:7", AiItemId.ofQueue(LOCAL_PLAYLIST_ID + "7").toString())
         assertNull(AiItemId.ofQueue(LOCAL_PLAYLIST_ID + "_LIKED"))
-        for (wrong in listOf("album:VLLM", "artist:PL1", "podcast:MPSPSE", "playlist:MPREb_1", "song:short", "my_playlist:x", "LM", "")) {
+        assertEquals("library:replay_mix", AiItemId.ofQueue(REPLAY_MIX_PLAYLIST_ID).toString())
+        for (wrong in listOf("album:VLLM", "artist:PL1", "podcast:MPSPSE", "playlist:MPREb_1", "song:short", "my_playlist:x", "library:recent", "LM", "")) {
             assertNull(AiItemId.of(wrong), wrong)
         }
     }
@@ -978,6 +995,33 @@ class AiToolsTest {
             val found = told("library", """{"kind":"liked_songs","query":"SOMEONE loi bai"}""")
             assertEquals("1", found.text("total"))
             assertEquals("song:aaaaaaaaaaa", (found["items"] as JsonArray).single().jsonObject.text("id"))
+        }
+
+    @Test
+    fun theListsOfTheLibraryPlayAsTheirPagesDo() =
+        with(LIBRARY) {
+            rows[one.videoId] = one.toSongEntity().copy(liked = true, favoriteAt = LocalDateTime(2026, 12, 1, 9, 0))
+            rows[two.videoId] = two.toSongEntity().copy(liked = true, favoriteAt = LocalDateTime(2026, 12, 2, 9, 0))
+            told("play", """{"ids":["library:liked_songs"]}""")
+            val favorites = queue.value!!.data
+            assertEquals(listOf(two.videoId, one.videoId), favorites.listTracks.map { it.videoId })
+            assertEquals("Favorite", favorites.playlistName)
+            assertNull(favorites.playlistId)
+            val opened = told("open_item", """{"id":"library:liked_songs","limit":1,"offset":1}""")
+            assertEquals("song:aaaaaaaaaaa", (opened["items"] as JsonArray).single().jsonObject.text("id"))
+            assertEquals("2", opened.text("total"))
+            assertTrue("no songs" in refusal("play", """{"ids":["library:downloaded_songs"]}"""))
+
+            // What was played most lately is the history's to tell, unless the user has asked for it in person.
+            mix = listOf(two.videoId)
+            for (call in listOf("play" to """{"ids":["library:replay_mix"]}""", "library" to """{"kind":"replay_mix"}""", "library" to """{"kind":"most_played"}""")) {
+                assertTrue("Read my listening history" in refusal(call.first, call.second), call.second)
+            }
+            val inPerson = Json.parseToJsonElement("""{"ids":["library:replay_mix"],"shuffle":true}""").jsonObject
+            assertFalse(tools.call("play", inPerson, "Siri", granted = setOf(AiToolAccess.HISTORY)).isError)
+            assertEquals(REPLAY_MIX_PLAYLIST_ID, queue.value!!.data.playlistId)
+            tools.update(AiToolsSettings())
+            assertTrue(tools.call("play", inPerson, "Siri", granted = AiToolAccess.entries.toSet()).isError)
         }
 
     @Test
@@ -1205,9 +1249,15 @@ class AiToolsTest {
             assertEquals("true", early.await().text("sent"))
             told("show_in_app", """{"page":"home"}""")
             told("show_in_app", """{"id":"https://music.youtube.com/channel/UC1"}""")
+            told("show_in_app", """{"id":"library:liked_songs"}""")
             delay(100)
             assertEquals(
-                listOf(AiToolView(AiToolViewKind.MY_PLAYLIST, "7"), AiToolView(AiToolViewKind.HOME), AiToolView(AiToolViewKind.ARTIST, "UC1")),
+                listOf(
+                    AiToolView(AiToolViewKind.MY_PLAYLIST, "7"),
+                    AiToolView(AiToolViewKind.HOME),
+                    AiToolView(AiToolViewKind.ARTIST, "UC1"),
+                    AiToolView(AiToolViewKind.LIBRARY, "liked_songs"),
+                ),
                 shown.toList(),
             )
             first.cancelAndJoin()
@@ -1218,7 +1268,7 @@ class AiToolsTest {
             val second = window()
             assertTrue("Change my library" in late.await())
             delay(100)
-            assertEquals(3, shown.size)
+            assertEquals(4, shown.size)
             second.cancelAndJoin()
         }
 
