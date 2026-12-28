@@ -336,8 +336,11 @@ internal class StreamRepositoryImpl(
                             if (isVideo || muxed) {
                                 formatList.lastOrNull { it.url.isNullOrEmpty().not() }
                             } else {
-                                // The adaptive rest is picture only here: played as the song it is silent (#3168).
-                                response.streamingData?.formats?.lastOrNull { it.url.isNullOrEmpty().not() }
+                                // Many music videos have no 256 kbps sound: step down to the best there is. A stream with
+                                // sound and picture (HLS among them) only when no sound file is left, and never a
+                                // picture-only one, which is silent as a song (#3168).
+                                formatList.filter { it.isAudio }.maxByOrNull { it.bitrate }
+                                    ?: response.streamingData?.formats?.lastOrNull { it.url.isNullOrEmpty().not() }
                             }
                         if (format == null && !isVideo && !muxed) {
                             emit(null)
