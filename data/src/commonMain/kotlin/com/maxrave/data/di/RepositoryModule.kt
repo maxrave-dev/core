@@ -44,6 +44,7 @@ import com.maxrave.data.repository.PodcastRepositoryImpl
 import com.maxrave.data.repository.CarRepositoryImpl
 import com.maxrave.data.repository.RecognitionHistoryRepositoryImpl
 import com.maxrave.data.repository.SearchRepositoryImpl
+import com.maxrave.data.repository.SpotifyLibraryRepositoryImpl
 import com.maxrave.data.repository.SongRepositoryImpl
 import com.maxrave.data.repository.StreamRepositoryImpl
 import com.maxrave.data.repository.TasteRepositoryImpl
@@ -70,6 +71,7 @@ import com.maxrave.domain.repository.PodcastRepository
 import com.maxrave.domain.repository.CarRepository
 import com.maxrave.domain.repository.RecognitionHistoryRepository
 import com.maxrave.domain.repository.SearchRepository
+import com.maxrave.domain.repository.SpotifyLibraryRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.repository.TasteRepository
@@ -124,6 +126,10 @@ val repositoryModule =
 
         single<ImportRepository>(createdAtStart = true) {
             ImportRepositoryImpl(get(), get())
+        }
+
+        single<SpotifyLibraryRepository> {
+            SpotifyLibraryRepositoryImpl(get(), get())
         }
 
         single<LocalPlaylistRepository>(createdAtStart = true) {
