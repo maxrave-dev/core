@@ -19,6 +19,10 @@
 
 package com.maxrave.domain.data.player
 
+import com.maxrave.domain.data.model.browse.album.Track
+import com.maxrave.domain.data.model.mediaService.QueueSource
+import kotlin.random.Random
+
 /**
  * Generic media item wrapper (no Media3 dependencies)
  */
@@ -27,7 +31,20 @@ data class GenericMediaItem(
     val uri: String?,
     val metadata: GenericMediaMetadata,
     val customCacheKey: String? = null,
+    val rowId: Long = Random.nextLong(1, Long.MAX_VALUE),
+    val track: Track? = null,
 ) {
+    val queueSource: QueueSource get() = track?.queueSource ?: QueueSource.CONTEXT
+
+    fun asRow(
+        track: Track,
+        source: QueueSource,
+        rowId: Long = this.rowId,
+    ): GenericMediaItem = copy(rowId = rowId, track = track.copy(queueSource = source, rowId = rowId))
+
+    fun withSource(source: QueueSource): GenericMediaItem =
+        if (track == null || track.queueSource == source) this else asRow(track, source)
+
     companion object {
         val EMPTY =
             GenericMediaItem(

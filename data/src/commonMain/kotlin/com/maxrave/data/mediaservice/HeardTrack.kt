@@ -45,6 +45,7 @@ internal class HeardTrack(
     fun onTransition(
         fromMediaId: String,
         toMediaId: String?,
+        anotherCopy: Boolean = false,
     ): Boolean {
         val startsOver =
             when (player.repeatMode) {
@@ -52,7 +53,7 @@ internal class HeardTrack(
                 PlayerConstants.REPEAT_MODE_ALL -> player.mediaItemCount == 1
                 else -> false
             }
-        if (toMediaId == fromMediaId && !startsOver) return false
+        if (toMediaId == fromMediaId && !anotherCopy && !startsOver) return false
         return heard.also { heard = false }
     }
 }

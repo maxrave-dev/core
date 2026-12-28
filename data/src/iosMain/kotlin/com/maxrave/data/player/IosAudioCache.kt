@@ -30,6 +30,7 @@ import com.maxrave.data.player.engine.FileByteSource
 import com.maxrave.domain.mediaservice.automix.TrackStructure
 import com.maxrave.domain.mediaservice.automix.TrackStructureAnalyzer
 import com.maxrave.domain.mediaservice.player.BassEnvelope
+import com.maxrave.domain.mediaservice.player.MusicLevels
 import com.maxrave.domain.mediaservice.player.WAVEFORM_BARS_PER_SECOND
 import com.maxrave.logger.Logger
 import kotlinx.cinterop.addressOf
@@ -75,6 +76,7 @@ import kotlin.math.sqrt
 internal class TrackAnalysis(
     val waveform: FloatArray,
     val bass: BassEnvelope,
+    val levels: MusicLevels,
     val structure: TrackStructure?,
     /** Silent stretches long enough to skip, as start/end pairs in ms. */
     val silences: LongArray,
@@ -497,8 +499,12 @@ internal class IosAudioCache(
         for (i in bars.indices) bars[i] = bars[i] / loudest
 
         val bass = BassEnvelope()
+        val levels = MusicLevels()
         val microsPerSample = 1_000_000L / rate
-        for (i in pcm.indices) bass.add(i * microsPerSample, pcm[i] / 32768f, rate)
+        for (i in pcm.indices) {
+            bass.add(i * microsPerSample, pcm[i] / 32768f, rate)
+            levels.add(i * microsPerSample, pcm[i] / 32768f, rate)
+        }
 
         // Silence: 20 ms frames under -40 dBFS, kept when a run lasts long enough to be worth a seek.
         val frame = rate / 50
@@ -529,7 +535,7 @@ internal class IosAudioCache(
             } catch (error: Exception) {
                 null
             }
-        return TrackAnalysis(bars, bass, structure, silences.toLongArray())
+        return TrackAnalysis(bars, bass, levels, structure, silences.toLongArray())
     }
 
     private fun addSilence(

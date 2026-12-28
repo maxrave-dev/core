@@ -133,10 +133,12 @@ interface DataStoreManager {
 
     val recentMediaId: Flow<String>
     val recentPosition: Flow<String>
+    val recentRowId: Flow<Long>
 
     suspend fun saveRecentSong(
         mediaId: String,
         position: Long,
+        rowId: Long,
     )
 
     val playlistFromSaved: Flow<String>

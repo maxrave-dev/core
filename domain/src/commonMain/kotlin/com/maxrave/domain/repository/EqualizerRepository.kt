@@ -31,6 +31,9 @@ interface EqualizerRepository {
     /** Newest first. */
     val presets: Flow<List<EqualizerPresetEntity>>
 
+    /** The curve [target] plays: its own, or the shared one while it has none. Null is the shared one itself. */
+    suspend fun curveOf(target: String?): EqualizerSettings
+
     /**
      * Changes the curve stored for [target], the [EqualizerSettings.target] the user was looking at when
      * the edit began: the output may have changed meanwhile, and the edit must not follow it.

@@ -401,15 +401,22 @@ internal class DataStoreManagerImpl(
             preferences[RECENT_SONG_POSITION_KEY] ?: "0"
         }
 
+    override val recentRowId =
+        settingsDataStore.data.map { preferences ->
+            preferences[RECENT_ROW_ID_KEY] ?: 0L
+        }
+
     override suspend fun saveRecentSong(
         mediaId: String,
         position: Long,
+        rowId: Long,
     ) {
         Logger.d("saveRecentSong", "$mediaId $position")
         withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
                 settings[RECENT_SONG_MEDIA_ID_KEY] = mediaId
                 settings[RECENT_SONG_POSITION_KEY] = position.toString()
+                settings[RECENT_ROW_ID_KEY] = rowId
             }
         }
     }
@@ -2236,6 +2243,7 @@ internal class DataStoreManagerImpl(
         val SAVE_RECENT_SONG = stringPreferencesKey("save_recent_song")
         val RECENT_SONG_MEDIA_ID_KEY = stringPreferencesKey("recent_song_media_id")
         val RECENT_SONG_POSITION_KEY = stringPreferencesKey("recent_song_position")
+        val RECENT_ROW_ID_KEY = longPreferencesKey("recent_row_id")
         val SHUFFLE_KEY = stringPreferencesKey("shuffle_key")
         val REPEAT_KEY = stringPreferencesKey("repeat_key")
         val SEND_BACK_TO_GOOGLE = stringPreferencesKey("send_back_to_google")

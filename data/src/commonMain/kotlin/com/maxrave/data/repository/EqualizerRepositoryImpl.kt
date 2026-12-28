@@ -65,6 +65,8 @@ internal class EqualizerRepositoryImpl(
 
     override val presets: Flow<List<EqualizerPresetEntity>> = localDataSource.getEqualizerPresets().flowOn(Dispatchers.IO)
 
+    override suspend fun curveOf(target: String?): EqualizerSettings = withContext(Dispatchers.IO) { curves.stored(target) }
+
     override suspend fun update(
         target: String?,
         change: (EqualizerSettings) -> EqualizerSettings,
@@ -134,12 +136,13 @@ internal class EqualizerCurves(
             combine(ownCurve(output.key), shared) { own, all -> (own ?: all).copy(output = output, perOutput = true) }
         }
 
+    suspend fun stored(target: String?): EqualizerSettings = target?.let { ownCurve(it).first() } ?: shared.first()
+
     suspend fun update(
         target: String?,
         change: (EqualizerSettings) -> EqualizerSettings,
     ) = writeLock.withLock {
-        val current = target?.let { ownCurve(it).first() } ?: shared.first()
-        val next = change(current)
+        val next = change(stored(target))
         if (target == null) saveShared(next) else saveOwn(target, next)
     }
 }

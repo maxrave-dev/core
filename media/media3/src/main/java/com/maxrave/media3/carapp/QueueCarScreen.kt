@@ -30,6 +30,7 @@ import androidx.car.app.model.Template
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
+import com.maxrave.domain.mediaservice.handler.playFromQueue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -73,9 +74,9 @@ internal class QueueCarScreen(
         val nowPlayingId = handler.nowPlaying.value?.mediaId
         val maxRows = carContext.listContentLimit()
 
-        val currentIndex = tracks.indexOfFirst { it.videoId == nowPlayingId }.coerceAtLeast(0)
+        val currentIndex = queue?.playingIndex?.takeIf { it >= 0 } ?: tracks.indexOfFirst { it.videoId == nowPlayingId }
         // Window the list around the playing track when the queue exceeds the host row limit
-        val start = if (tracks.size <= maxRows) 0 else minOf(currentIndex, tracks.size - maxRows)
+        val start = if (tracks.size <= maxRows) 0 else minOf(currentIndex.coerceAtLeast(0), tracks.size - maxRows)
         val visibleTracks = tracks.subList(start, minOf(tracks.size, start + maxRows))
 
         val itemListBuilder =
@@ -84,7 +85,7 @@ internal class QueueCarScreen(
                 .setNoItemsMessage("Queue is empty")
         visibleTracks.forEachIndexed { offset, track ->
             val index = start + offset
-            val isPlaying = index == currentIndex && track.videoId == nowPlayingId
+            val isPlaying = index == currentIndex
             itemListBuilder.addItem(
                 Row
                     .Builder()
@@ -97,7 +98,7 @@ internal class QueueCarScreen(
                             addText(artists)
                         }
                     }.setOnClickListener {
-                        handler.playMediaItemInMediaSource(index)
+                        handler.playFromQueue(track, index)
                     }.build(),
             )
         }

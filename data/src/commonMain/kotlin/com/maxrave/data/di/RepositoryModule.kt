@@ -20,10 +20,16 @@
 package com.maxrave.data.di
 
 import com.maxrave.data.mediaservice.LanCastManager
+import com.maxrave.data.search.SongFinder
 import com.maxrave.domain.mediaservice.player.OutputSwitcher
 import com.maxrave.common.AppIdentity
 import com.maxrave.common.Config.SERVICE_SCOPE
 import com.maxrave.data.io.fileDir
+import com.maxrave.data.aitools.AiToolsRepositoryImpl
+import com.maxrave.data.library.LibraryEdits
+import com.maxrave.data.lyrics.SourceLyrics
+import com.maxrave.data.mediaservice.OutputChoice
+import com.maxrave.data.mediaservice.QueueStarter
 import com.maxrave.data.repository.AccountRepositoryImpl
 import com.maxrave.data.repository.AlbumRepositoryImpl
 import com.maxrave.data.repository.AnalyticsRepositoryImpl
@@ -51,6 +57,7 @@ import com.maxrave.data.repository.UpdateRepositoryImpl
 import com.maxrave.data.repository.UsageStatisticsRepositoryImpl
 import com.maxrave.data.dataStore.createLocalDataStore
 import com.maxrave.domain.repository.AccountRepository
+import com.maxrave.domain.repository.AiToolsRepository
 import com.maxrave.domain.repository.AlbumRepository
 import com.maxrave.domain.repository.AnalyticsRepository
 import com.maxrave.domain.repository.ArtistRepository
@@ -122,6 +129,10 @@ val repositoryModule =
             HomeRepositoryImpl(get(), get(), get())
         }
 
+        single<SongFinder> {
+            SongFinder(youTube = get())
+        }
+
         single<ImportRepository>(createdAtStart = true) {
             ImportRepositoryImpl(get(), get())
         }
@@ -151,6 +162,7 @@ val repositoryModule =
         }
 
         single<OutputSwitcher> { LanCastManager(get(), get(), get()) }
+        single<OutputChoice> { OutputChoice(get(), get()) }
         single<StreamRepository>(createdAtStart = true) {
             StreamRepositoryImpl(get(), get())
         }
@@ -166,6 +178,26 @@ val repositoryModule =
         // Lazy: only the taste card in Library asks for it.
         single<TasteRepository> {
             TasteRepositoryImpl(get(), get())
+        }
+
+        single<QueueStarter> {
+            QueueStarter(get(), get(), get(), get())
+        }
+
+        single<LibraryEdits> {
+            LibraryEdits(get(), get(), get())
+        }
+
+        single<SourceLyrics> {
+            SourceLyrics(get(), get())
+        }
+
+        single<AiToolsRepository> {
+            AiToolsRepositoryImpl(
+                createLocalDataStore("ai_tools"),
+                get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(),
+                get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(),
+            )
         }
 
         single<UsageStatisticsRepository> {

@@ -23,6 +23,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import com.maxrave.domain.mediaservice.player.BassEnvelope
+import com.maxrave.domain.mediaservice.player.MusicLevels
 import com.maxrave.domain.mediaservice.player.WAVEFORM_BARS_PER_SECOND
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -50,6 +51,7 @@ internal class PlaybackWaveforms(
 
         // The lyrics background's pulse, from the same PCM and under the same lock.
         val bass = BassEnvelope()
+        val levels = MusicLevels()
     }
 
     private val tracks = LinkedHashMap<String, Track>(8, 0.75f, true)
@@ -91,6 +93,13 @@ internal class PlaybackWaveforms(
         mediaId: String,
         positionMs: Long,
     ): Float = tracks[mediaId]?.bass?.pulseAt(positionMs) ?: 0f
+
+    /** See [MusicLevels.at]; null for a track this store has not heard. */
+    @Synchronized
+    fun musicLevels(
+        mediaId: String,
+        positionMs: Long,
+    ): FloatArray? = tracks[mediaId]?.levels?.at(positionMs)
 
     /** Does not change the caller's PCM bytes, position or limit. Zero slots mean not decoded yet. */
     @Synchronized
@@ -140,6 +149,7 @@ internal class PlaybackWaveforms(
                 mono += sample
             }
             track.bass.add(timeUs, (mono / channels).toFloat(), sampleRate)
+            track.levels.add(timeUs, (mono / channels).toFloat(), sampleRate)
             track.sums[bar] += squares / channels
             track.counts[bar]++
             track.lastBar = maxOf(track.lastBar, bar)

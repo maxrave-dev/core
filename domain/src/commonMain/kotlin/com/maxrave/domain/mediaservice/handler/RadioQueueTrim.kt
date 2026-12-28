@@ -78,24 +78,4 @@ object RadioQueueTrim {
         if (queueSize <= KEEP_HISTORY || currentIndex >= queueSize) return 0
         return (currentIndex - KEEP_HISTORY).coerceAtMost(queueSize - 1)
     }
-
-    /**
-     * [queue] once the player has removed [removedIds] from the front of its own list, or null when
-     * those are not the tracks leading [queue].
-     *
-     * Null means the queue changed while the removal was on its way, and cutting it anyway would
-     * shift every row against the player — the "tap a row, play another song" bug. Ids repeat in a
-     * radio, which is why the match is positional and not a set lookup.
-     */
-    fun <T> afterFrontRemoved(
-        queue: List<T>,
-        removedIds: List<String>,
-        idOf: (T) -> String,
-    ): List<T>? {
-        if (removedIds.size > queue.size) return null
-        for (i in removedIds.indices) {
-            if (idOf(queue[i]) != removedIds[i]) return null
-        }
-        return queue.drop(removedIds.size)
-    }
 }

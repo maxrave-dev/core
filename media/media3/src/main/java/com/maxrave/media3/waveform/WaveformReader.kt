@@ -86,6 +86,11 @@ internal class WaveformReader(
         positionMs: Long,
     ): Float = playbackWaveforms.bassPulse(mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO), positionMs)
 
+    fun musicLevels(
+        mediaId: String,
+        positionMs: Long,
+    ): FloatArray? = playbackWaveforms.musicLevels(mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO), positionMs)
+
     fun playbackSink(delegate: AudioSink, mediaId: String?): AudioSink =
         if (mediaId.isNullOrBlank()) {
             delegate

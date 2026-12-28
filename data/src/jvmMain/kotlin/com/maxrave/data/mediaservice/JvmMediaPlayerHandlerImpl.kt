@@ -19,8 +19,6 @@
 
 package com.maxrave.data.mediaservice
 
-import com.maxrave.common.ASC
-import com.maxrave.common.CUSTOM_ORDER
 import com.maxrave.common.Config.ALBUM_CLICK
 import com.maxrave.common.Config.PLAYLIST_CLICK
 import com.maxrave.common.Config.RADIO_CLICK
@@ -28,15 +26,12 @@ import com.maxrave.common.Config.RECOVER_TRACK_QUEUE
 import com.maxrave.common.Config.SHARE
 import com.maxrave.common.Config.SONG_CLICK
 import com.maxrave.common.Config.VIDEO_CLICK
-import com.maxrave.common.DESC
 import com.maxrave.common.LOCAL_PLAYLIST_ID
 import com.maxrave.common.LOCAL_PLAYLIST_ID_SAVED_QUEUE
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.common.SPONSOR_BLOCK_MIN_SEGMENT_SECONDS
 import com.maxrave.common.SPONSOR_BLOCK_SKIP_MARGIN_MS
 import com.maxrave.common.SponsorBlockType
-import com.maxrave.common.TITLE
-import com.maxrave.data.db.Converters
 import com.maxrave.data.mediaservice.mac.MacOSMediaIntegration
 import com.maxrave.data.mediaservice.mac.MacOSRemoteCommandListener
 import com.maxrave.data.mediaservice.mac.NowPlayingInfo
@@ -44,8 +39,11 @@ import com.maxrave.data.scrobble.Scrobbler
 import com.maxrave.domain.data.entities.NewFormatEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.browse.album.Track
+import com.maxrave.domain.data.model.mediaService.QueueSource
+import com.maxrave.domain.data.model.mediaService.QueueSource.CONTEXT
+import com.maxrave.domain.data.model.mediaService.QueueSource.QUEUED
+import com.maxrave.domain.data.model.mediaService.QueueSource.RECOMMENDED
 import com.maxrave.domain.data.model.mediaService.SponsorSkipSegments
-import com.maxrave.domain.data.model.searchResult.songs.Artist
 import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint
 import com.maxrave.domain.data.player.AppOnScreen
 import com.maxrave.domain.data.player.DelayEffect
@@ -54,7 +52,6 @@ import com.maxrave.domain.data.player.EightDEffect
 import com.maxrave.domain.data.player.GenericCastState
 import com.maxrave.domain.data.player.GenericCommandButton
 import com.maxrave.domain.data.player.GenericMediaItem
-import com.maxrave.domain.data.player.GenericMediaMetadata
 import com.maxrave.domain.data.player.GenericPlaybackParameters
 import com.maxrave.domain.data.player.GenericTracks
 import com.maxrave.domain.data.player.PlayerConstants
@@ -69,6 +66,7 @@ import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.manager.DataStoreManager.Values.FALSE
 import com.maxrave.domain.manager.DataStoreManager.Values.TRUE
 import com.maxrave.domain.mediaservice.handler.ControlState
+import com.maxrave.domain.mediaservice.handler.EndlessExtension
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.maxrave.domain.mediaservice.handler.NowPlayingTrackState
 import com.maxrave.domain.mediaservice.handler.PlayerEvent
@@ -88,14 +86,11 @@ import com.maxrave.domain.repository.LocalPlaylistRepository
 import com.maxrave.domain.repository.PlaybackPositionRepository
 import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.repository.StreamRepository
-import com.maxrave.domain.utils.FilterState
 import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.domain.utils.REPLAY_MIX_PLAYLIST_ID
 import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.connectArtists
-import com.maxrave.domain.utils.isEndlessQueueId
 import com.maxrave.domain.utils.toArrayListTrack
-import com.maxrave.domain.utils.toListName
 import com.maxrave.domain.utils.toSongEntity
 import com.maxrave.domain.utils.toTrack
 import com.maxrave.logger.Logger
@@ -116,12 +111,12 @@ import kotlinx.coroutines.flow.cancellable
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.single
 import kotlinx.coroutines.flow.singleOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -296,6 +291,12 @@ class JvmMediaPlayerHandlerImpl(
             ),
         )
     override val queueData = _queueData.asStateFlow()
+    private val queue = QueueEditor(player, coroutineScope, _queueData, songRepository) {
+        updateNextPreviousTrackAvailability()
+        loadMoreNearTheEnd()
+    }
+    private var loadSource: List<Track> = emptyList()
+    private var continuationSource = CONTEXT
 
     private val _controlState =
         MutableStateFlow<ControlState>(
@@ -453,6 +454,9 @@ class JvmMediaPlayerHandlerImpl(
     init {
         player.addListener(this)
         observeOfflineOnly()
+        coroutineScope.launch {
+            dataStoreManager.endlessQueue.distinctUntilChanged().drop(1).collect { syncRecommended() }
+        }
         progressJob = Job()
         bufferedJob = Job()
         volumeNormalizationJob = Job()
@@ -789,9 +793,7 @@ class JvmMediaPlayerHandlerImpl(
             } else {
                 mediaItem.mediaId
             }
-        val track =
-            queueData.value.data.listTracks
-                ?.find { it.videoId == videoId }
+        val track = mediaItem.track ?: queueData.value.data.listTracks.find { it.videoId == videoId }
         _nowPlayingState.update {
             it.copy(
                 mediaItem = mediaItem,
@@ -897,7 +899,7 @@ class JvmMediaPlayerHandlerImpl(
                                 return@collectLatest
                             }
                             if (AppNetwork.current.offlineOnly && songEntity.downloadState != DownloadState.STATE_DOWNLOADED) {
-                                passOverNotDownloaded(songEntity.videoId)
+                                passOverNotDownloaded(songEntity.videoId, mediaItem.rowId)
                                 return@collectLatest
                             }
                             passedOver = null
@@ -1056,7 +1058,7 @@ class JvmMediaPlayerHandlerImpl(
                         !(
                             player.repeatMode == PlayerConstants.REPEAT_MODE_ALL &&
                                 currentOrderIndex() == 0 &&
-                                queueData.value.data.playlistId?.isEndlessQueueId() == true
+                                queueData.value.data.neverEnds
                         ),
             )
         coroutineScope.launch {
@@ -1071,24 +1073,24 @@ class JvmMediaPlayerHandlerImpl(
 
     private fun addMediaItemNotSet(
         mediaItem: GenericMediaItem,
-        index: Int? = null,
-    ) {
-        index?.let {
-            player.addMediaItem(it, mediaItem)
-        } ?: player.addMediaItem(mediaItem)
-        if (player.mediaItemCount == 1) {
+        track: Track,
+        source: QueueSource,
+    ): Long {
+        val rowId = track.rowId.takeIf { it != 0L } ?: mediaItem.rowId
+        appendMediaItem(
+            if (mediaItem.track === track && mediaItem.rowId == rowId && mediaItem.queueSource == source) mediaItem
+            else mediaItem.asRow(track, source, rowId),
+        )
+        return rowId
+    }
+
+    private fun appendMediaItem(mediaItem: GenericMediaItem) {
+        val wasEmpty = player.mediaItemCount == 0
+        player.addMediaItem(mediaItem)
+        if (wasEmpty) {
             player.prepare()
             player.playWhenReady = true
         }
-        updateNextPreviousTrackAvailability()
-    }
-
-    private fun moveMediaItem(
-        fromIndex: Int,
-        newIndex: Int,
-    ) {
-        player.moveMediaItem(fromIndex, newIndex)
-        _currentSongIndex.value = player.currentMediaItemIndex
     }
 
     private fun skipSegment(position: Long) {
@@ -1286,13 +1288,10 @@ class JvmMediaPlayerHandlerImpl(
             }
 
             PlayerEvent.Shuffle -> {
-                if (player.shuffleModeEnabled) {
-                    player.shuffleModeEnabled = false
-                    _controlState.value = _controlState.value.copy(isShuffle = false)
-                } else {
-                    player.shuffleModeEnabled = true
-                    _controlState.value = _controlState.value.copy(isShuffle = true)
-                }
+                // Not asked of the player: it switches on its own thread, and a second tap may come first.
+                val isShuffle = !_controlState.value.isShuffle
+                player.shuffleModeEnabled = isShuffle
+                _controlState.value = _controlState.value.copy(isShuffle = isShuffle)
             }
 
             PlayerEvent.Repeat -> {
@@ -1353,6 +1352,7 @@ class JvmMediaPlayerHandlerImpl(
                     val data = res.data
                     when (res) {
                         is Resource.Success if (data != null && data.first.isNotEmpty()) -> {
+                            songRepository.updateDurationSeconds(currentSong.durationSeconds, currentSong.videoId)
                             setQueueData(
                                 QueueData.Data(
                                     listTracks = data.first,
@@ -1363,10 +1363,6 @@ class JvmMediaPlayerHandlerImpl(
                                     continuation = data.second,
                                 ),
                             )
-                            clearMediaItems()
-                            currentSong.durationSeconds.let {
-                                songRepository.updateDurationSeconds(it, currentSong.videoId)
-                            }
                             addMediaItem(currentSong.toGenericMediaItem(), playWhenReady = true)
                             loadPlaylistOrAlbum(0)
                         }
@@ -1401,8 +1397,9 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun resetSongAndQueue() {
-        player.clearMediaItems()
         reset()
+        player.clearMediaItems()
+        queue.forget()
     }
 
     override fun sleepStart(minutes: Int) = sleepTimer.start(minutes)
@@ -1462,32 +1459,27 @@ class JvmMediaPlayerHandlerImpl(
         longTrackResume.save(song, position, backgroundScope)
     }
 
-    override fun removeMediaItem(position: Int) {
-        // A position handed in from the queue screen can be stale: a radio trims its played history
-        // off the front while that screen is open. Check it against the queue as it is now, and
-        // apply the removal to the current list rather than to a copy taken before.
-        if (position !in queueData.value.data.listTracks.indices) return
-        // The queue shows the shuffled order while shuffle is on, the player removes by playlist
-        // position; the same translation playMediaItemInMediaSource makes when a row is tapped.
-        player.removeMediaItem(if (player.shuffleModeEnabled) player.getUnshuffledIndex(position) else position)
-        _queueData.update {
-            val list = it.data.listTracks.toMutableList()
-            if (position !in list.indices) return@update it
-            list.removeAt(position)
-            it.copy(
-                data =
-                    it.data.copy(
-                        listTracks = list,
-                    ),
-            )
-        }
-        _currentSongIndex.value = player.currentMediaItemIndex
-    }
+    override suspend fun removeFromQueue(rowIds: Set<Long>, canUndo: Boolean, all: Boolean): Boolean = queue.remove(rowIds, canUndo, all)
+
+    override suspend fun clearQueued(): Boolean = queue.clearQueued()
+
+    override fun undoQueueRemoval() = queue.undo()
+
+    override suspend fun moveQueueRowsUp(rowIds: Set<Long>): Boolean = queue.moveUp(rowIds)
+
+    override suspend fun moveQueueRow(rowId: Long, afterRowId: Long): Boolean = queue.moveAfter(rowId, afterRowId)
+
+    override fun reshuffleQueue() = queue.reshuffle()
 
     override fun addMediaItem(
         mediaItem: GenericMediaItem,
         playWhenReady: Boolean,
     ) {
+        queue.carry()
+        startMediaItem(mediaItem.withSource(CONTEXT), playWhenReady)
+    }
+
+    private fun startMediaItem(mediaItem: GenericMediaItem, playWhenReady: Boolean) {
         player.clearMediaItems()
         player.setMediaItem(mediaItem)
         player.prepare()
@@ -1495,12 +1487,33 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun clearMediaItems() {
+        queue.carry()
+        loadJob?.cancel()
         player.clearMediaItems()
     }
 
     override fun addMediaItemList(mediaItemList: List<GenericMediaItem>) {
-        for (mediaItem in mediaItemList) {
-            addMediaItemNotSet(mediaItem)
+        // Room rows are appended after the posted carry, clear and first row.
+        coroutineScope.launch {
+            for (mediaItem in mediaItemList) {
+                appendMediaItem(mediaItem)
+            }
+            updateNextPreviousTrackAvailability()
+        }
+    }
+
+    override fun playQueueRow(rowId: Long) {
+        coroutineScope.launch {
+            val tracks = queueData.value.data.listTracks
+            if (queue.isRoom()) {
+                val index = tracks.indexOfFirst { it.rowId == rowId }
+                if (index >= 0) playMediaItemInMediaSource(index)
+                return@launch
+            }
+            val item = player.getCurrentMediaTimeLine().firstOrNull { it.rowId == rowId } ?: return@launch
+            scrobbler.onSkipped()
+            dislikedSongs.onChosen(item.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO))
+            queue.play(rowId)
         }
     }
 
@@ -1519,30 +1532,6 @@ class JvmMediaPlayerHandlerImpl(
 
     override fun currentSongIndex(): Int = player.currentMediaItemIndex
 
-    override fun currentOrderIndex(): Int =
-        if (player.shuffleModeEnabled) {
-            queueData.value.data.listTracks.indexOfLast {
-                it.videoId == player.currentMediaItem?.mediaId
-            }
-        } else {
-            currentSongIndex()
-        }
-
-    override suspend fun swap(
-        from: Int,
-        to: Int,
-    ) {
-        if (from < to) {
-            for (i in from until to) {
-                moveItemDown(i)
-            }
-        } else {
-            for (i in from downTo to + 1) {
-                moveItemUp(i)
-            }
-        }
-    }
-
     override fun resetCrossfade() {
         _controlState.update {
             it.copy(
@@ -1554,62 +1543,57 @@ class JvmMediaPlayerHandlerImpl(
     override fun shufflePlaylist(firstRowId: Int) {
         val playlistId = _queueData.value.data.playlistId ?: return
         val firstPlayedTrack = _queueData.value.data.firstPlayedTrack ?: return
-        coroutineScope.launch {
-            if (playlistId.startsWith(LOCAL_PLAYLIST_ID)) {
-                songRepository.insertSong(firstPlayedTrack.toSongEntity()).collect {
-                    Logger.w(TAG, "Inserted song: ${firstPlayedTrack.title}")
-                }
-                clearMediaItems()
-                firstPlayedTrack.durationSeconds?.let {
-                    songRepository.updateDurationSeconds(it, firstPlayedTrack.videoId)
-                }
-                addMediaItem(firstPlayedTrack.toGenericMediaItem(), playWhenReady = true)
-                val longId = playlistId.replace(LOCAL_PLAYLIST_ID, "").toLong()
-                // The playlist's real rows, one per copy of a song, minus the one already playing.
-                // Not positions: they keep a gap after a removal and stop matching `tracks` after a
-                // move, so a list of positions left songs out or played the first one twice.
-                val rowIds =
-                    localPlaylistRepository.getPlaylistRows(longId).map { it.id }.toMutableList().apply {
-                        remove(firstRowId)
-                    }
-                Logger.d(TAG, "shufflePlaylist: ${rowIds.size} rows left to shuffle")
-                if (rowIds.isEmpty()) return@launch
-                rowIds.shuffle()
-                _queueData.update {
-                    it.copy(
-                        // After the prefix: the batch offset, then the shuffled row ids
-                        data =
-                            it.data.copy(
-                                continuation = "SHUFFLE0_${fromListIntToString(rowIds)}",
-                            ),
-                    )
-                }
-                loadMore()
+        if (!playlistId.startsWith(LOCAL_PLAYLIST_ID)) return
+        loadJob?.cancel()
+        loadJob = coroutineScope.launch {
+            songRepository.insertSong(firstPlayedTrack.toSongEntity()).collect {
+                Logger.w(TAG, "Inserted song: ${firstPlayedTrack.title}")
             }
+            firstPlayedTrack.durationSeconds?.let {
+                songRepository.updateDurationSeconds(it, firstPlayedTrack.videoId)
+            }
+            addMediaItem(firstPlayedTrack.toGenericMediaItem(), playWhenReady = true)
+            queue.placeCarried()
+            val longId = playlistId.replace(LOCAL_PLAYLIST_ID, "").toLong()
+            // The playlist's real rows, one per copy of a song, minus the one already playing.
+            // Not positions: they keep a gap after a removal and stop matching `tracks` after a
+            // move, so a list of positions left songs out or played the first one twice.
+            val rowIds =
+                localPlaylistRepository.getPlaylistRows(longId).map { it.id }.toMutableList().apply {
+                    remove(firstRowId)
+                }
+            ensureActive()
+            Logger.d(TAG, "shufflePlaylist: ${rowIds.size} rows left to shuffle")
+            rowIds.shuffle()
+            _queueData.update {
+                it.copy(
+                    // After the prefix: the batch offset, then the shuffled row ids
+                    data =
+                        it.data.copy(
+                            continuation = if (rowIds.isEmpty()) null else "SHUFFLE0_${fromListIntToString(rowIds)}",
+                        ),
+                )
+            }
+            finishQueueLoad()
+            if (rowIds.isNotEmpty()) loadMore()
         }
     }
 
     override fun loadMore() {
-        if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) return
-        // Separate local and remote data
-        // Local Add Prefix to PlaylistID to differentiate between local and remote
-        // Local: LC-PlaylistID
-        // A list the app builds itself (Your top tracks, Favorites, Downloaded, Most played…) has no id:
-        // it has no next page, but Endless queue still carries it on with the radio of its last track.
-        val playlistId = _queueData.value.data.playlistId
-        Logger.w("Check loadMore", playlistId.toString())
-        val continuation = _queueData.value.data.continuation
-        // Downloaded music only: nothing more can come from YouTube. A local playlist still pages from the database.
+        coroutineScope.launch { loadMoreOnPlayer() }
+    }
+
+    private fun loadMoreOnPlayer() {
+        val snapshot = queueData.value
+        if (snapshot.queueState != QueueData.StateSource.STATE_INITIALIZED || queue.filling > 0 || queue.isRoom()) return
+        val playlistId = snapshot.data.playlistId
+        val continuation = snapshot.data.continuation
+        // Downloaded music only: a local playlist still pages from the database.
         if (AppNetwork.current.offlineOnly && !(continuation != null && playlistId?.startsWith(LOCAL_PLAYLIST_ID) == true)) return
-        Logger.w("Check loadMore", continuation.toString())
         if (continuation != null && playlistId != null) {
             if (playlistId.startsWith(LOCAL_PLAYLIST_ID)) {
-                coroutineScope.launch {
-                    _queueData.update {
-                        it.copy(
-                            queueState = QueueData.StateSource.STATE_INITIALIZING,
-                        )
-                    }
+                _queueData.update { it.copy(queueState = QueueData.StateSource.STATE_INITIALIZING) }
+                loadJob = coroutineScope.launch {
                     val longId =
                         try {
                             playlistId.replace(LOCAL_PLAYLIST_ID, "").toLong()
@@ -1634,6 +1618,7 @@ class JvmMediaPlayerHandlerImpl(
                                     if (songs.isNotEmpty()) {
                                         delay(300)
                                         loadMoreCatalog(songs.toArrayListTrack())
+                                        ensureActive()
                                         offset++
                                         _queueData.update {
                                             it.copy(
@@ -1651,864 +1636,235 @@ class JvmMediaPlayerHandlerImpl(
                                     }
                                 }
                             }
-                    } else if (
-                        continuation.startsWith(ASC) ||
-                        continuation.startsWith(DESC) ||
-                        continuation.startsWith(CUSTOM_ORDER) ||
-                        continuation.startsWith(TITLE)
-                    ) {
-                        val filter =
-                            if (continuation.startsWith(ASC)) {
-                                FilterState.OlderFirst
-                            } else if (continuation.startsWith(DESC)) {
-                                FilterState.NewerFirst
-                            } else if (continuation.startsWith(CUSTOM_ORDER)) {
-                                FilterState.CustomOrder
-                            } else {
-                                FilterState.Title
-                            }
-                        val converters = Converters()
-
-                        when (filter) {
-                            FilterState.NewerFirst, FilterState.OlderFirst -> {
-                                val localDateTime =
-                                    try {
-                                        val timestampString =
-                                            if (filter == FilterState.OlderFirst) {
-                                                continuation.removePrefix(ASC)
-                                            } else {
-                                                continuation.removePrefix(DESC)
-                                            }
-                                        val timestamp = timestampString.toLong()
-                                        converters.fromTimestamp(timestamp)
-                                            ?: return@launch
-                                    } catch (e: Exception) {
-                                        Logger.e(TAG, "loadMore: Failed to parse timestamp", e)
-                                        return@launch
-                                    }
-                                localPlaylistRepository
-                                    .getPlaylistPairSongByTime(
-                                        longId,
-                                        filter,
-                                        localDateTime,
-                                    ).lastOrNull()
-                                    ?.let { pair ->
-                                        Logger.w("Check loadMore response", pair.size.toString())
-                                        songRepository.getSongsByListVideoId(pair.map { it.songId }).single().let { songs ->
-                                            if (songs.isNotEmpty()) {
-                                                delay(300)
-                                                loadMoreCatalog(songs.toArrayListTrack())
-                                                _queueData.update {
-                                                    it.copy(
-                                                        data =
-                                                            it.data.copy(
-                                                                continuation =
-                                                                    if (filter ==
-                                                                        FilterState.OlderFirst
-                                                                    ) {
-                                                                        ASC +
-                                                                            pair.lastOrNull()?.inPlaylist?.let { inPlaylist ->
-                                                                                converters.dateToTimestamp(inPlaylist)
-                                                                            }
-                                                                    } else {
-                                                                        DESC +
-                                                                            pair.lastOrNull()?.inPlaylist?.let { inPlaylist ->
-                                                                                converters.dateToTimestamp(inPlaylist)
-                                                                            }
-                                                                    },
-                                                            ),
-                                                    )
-                                                }
-                                            } else {
-                                                _queueData.update {
-                                                    it.copy(
-                                                        queueState = QueueData.StateSource.STATE_INITIALIZED,
-                                                    )
-                                                }
-                                                reorderShuffledQueue(player.getCurrentMediaTimeLine())
-                                            }
-                                        }
-                                    }
-                            }
-
-                            FilterState.Title, FilterState.CustomOrder -> {
-                                val offset =
-                                    if (filter == FilterState.CustomOrder) {
-                                        continuation.removePrefix(CUSTOM_ORDER).toInt()
-                                    } else {
-                                        continuation.removePrefix(TITLE).toInt()
-                                    }
-                                localPlaylistRepository
-                                    .getPlaylistPairSongByOffset(
-                                        longId,
-                                        offset,
-                                        filter,
-                                    ).lastOrNull()
-                                    ?.let { pair ->
-                                        Logger.w("Check loadMore response", pair.size.toString())
-                                        songRepository.getSongsByListVideoId(pair.map { it.songId }).single().let { songs ->
-                                            if (songs.isNotEmpty()) {
-                                                delay(300)
-                                                loadMoreCatalog(songs.toArrayListTrack())
-                                                _queueData.update {
-                                                    it.copy(
-                                                        data =
-                                                            it.data.copy(
-                                                                continuation =
-                                                                    if (filter ==
-                                                                        FilterState.CustomOrder
-                                                                    ) {
-                                                                        CUSTOM_ORDER + (offset + 1)
-                                                                    } else {
-                                                                        TITLE + (offset + 1).toString()
-                                                                    },
-                                                            ),
-                                                    )
-                                                }
-                                            } else {
-                                                _queueData.update {
-                                                    it.copy(
-                                                        queueState = QueueData.StateSource.STATE_INITIALIZED,
-                                                    )
-                                                }
-                                                reorderShuffledQueue(player.getCurrentMediaTimeLine())
-                                            }
-                                        }
-                                    }
-                            }
-                        }
                     }
                 }
             } else {
-                // The load of this queue, like its first page: another queue ends it.
+                _queueData.update { it.copy(queueState = QueueData.StateSource.STATE_INITIALIZING) }
                 loadJob = coroutineScope.launch {
-                    _queueData.update {
-                        it.copy(
-                            queueState = QueueData.StateSource.STATE_INITIALIZING,
-                        )
+                    val response = songRepository.getContinueTrack(playlistId, continuation).lastOrNull()
+                    ensureActive()
+                    val tracks = response?.first
+                    if (response != null && tracks != null) {
+                        loadMoreCatalog(tracks)
+                        ensureActive()
+                        _queueData.update { it.copy(data = it.data.copy(continuation = response.second)) }
+                    } else {
+                        _queueData.update { it.copy(data = it.data.copy(continuation = null)) }
+                        if (!extendQueue(afterFailedPage = true)) finishQueueLoad()
                     }
-                    Logger.w(TAG, "Check loadMore continuation $continuation")
-                    songRepository
-                        .getContinueTrack(playlistId, continuation)
-                        .lastOrNull()
-                        .let { response ->
-                            val list = response?.first
-                            if (list != null) {
-                                Logger.d(TAG, "Check loadMore response: ${list.size} tracks")
-                                loadMoreCatalog(list)
-                                currentCoroutineContext().ensureActive()
-                                _queueData.update {
-                                    it.copy(
-                                        data =
-                                            it.data.copy(
-                                                continuation = response.second,
-                                            ),
-                                    )
-                                }
-                            } else {
-                                _queueData.update {
-                                    it.copy(
-                                        data =
-                                            it.data.copy(
-                                                continuation = null,
-                                            ),
-                                    )
-                                }
-                                if (sleepTimerState.value.atQueueEnd) {
-                                    // The sleep timer stops at the end of the list, so no radio after it.
-                                    _queueData.update {
-                                        it.copy(queueState = QueueData.StateSource.STATE_INITIALIZED)
-                                    }
-                                } else if (runBlocking { dataStoreManager.endlessQueue.first() } == TRUE) {
-                                    Logger.w(TAG, "loadMore: Endless Queue")
-                                    val lastTrack =
-                                        queueData.value.data.listTracks
-                                            .lastOrNull() ?: return@launch
-                                    val radioId = "RDAMVM${lastTrack.videoId}"
-                                    if (radioId == queueData.value.data.playlistId) {
-                                        Logger.w(TAG, "loadMore: Already in radio mode")
-                                        return@launch
-                                    }
-                                    _queueData.update {
-                                        it.copy(
-                                            data =
-                                                it.data.copy(
-                                                    playlistId = radioId,
-                                                    // Past the list the user picked: a radio from
-                                                    // here on, like the other Endless branch below.
-                                                    playlistType = PlaylistType.RADIO,
-                                                ),
-                                            queueState = QueueData.StateSource.STATE_INITIALIZED,
-                                        )
-                                    }
-                                    reorderShuffledQueue(player.getCurrentMediaTimeLine())
-                                    Logger.d("Check loadMore", "queueData: ${queueData.value}")
-                                    getRelated(lastTrack.videoId)
-                                }
-                            }
-                        }
                 }
             }
-        } else if (
-            // The sleep timer stops at the end of the list, so no radio after it.
-            !sleepTimerState.value.atQueueEnd &&
-            (playlistId == REPLAY_MIX_PLAYLIST_ID || runBlocking { dataStoreManager.endlessQueue.first() } == TRUE)
-        ) {
-            // Replay Mix is a radio: once its list runs out it goes on with the radio of its last
-            // track, whether or not Endless queue is on.
-            Logger.w(TAG, "loadMore: Endless Queue")
-            val lastTrack =
-                queueData.value.data.listTracks
-                    .lastOrNull() ?: return
-            _queueData.update {
-                it.copy(
-                    queueState = QueueData.StateSource.STATE_INITIALIZED,
-                    data =
-                        it.data.copy(
-                            playlistId = "RDAMVM${lastTrack.videoId}",
-                            // Past the end of what the user picked, this queue IS a radio: from here
-                            // on it is extended by the radio of its last track and grows without end.
-                            // Saying so keeps the type honest and lets the history trim apply, while
-                            // the album snapshot for the crossfade rule was already taken at load.
-                            playlistType = PlaylistType.RADIO,
-                        ),
-                )
+        } else {
+            _queueData.update { it.copy(queueState = QueueData.StateSource.STATE_INITIALIZING) }
+            loadJob = coroutineScope.launch {
+                if (!extendQueue()) finishQueueLoad()
             }
-            reorderShuffledQueue(player.getCurrentMediaTimeLine())
-            Logger.d("Check loadMore", "queueData: ${queueData.value}")
-            getRelated(lastTrack.videoId)
         }
+    }
+
+    private suspend fun extendQueue(afterFailedPage: Boolean = false): Boolean {
+        val data = queueData.value.data
+        if (sleepTimerState.value.atQueueEnd || AppNetwork.current.offlineOnly || queue.isRoom()) return false
+        if (data.playlistId != REPLAY_MIX_PLAYLIST_ID && dataStoreManager.endlessQueue.first() != TRUE) return false
+        currentCoroutineContext().ensureActive()
+        if (!data.isRadio && player.repeatMode == PlayerConstants.REPEAT_MODE_ALL) return false
+        val lastTrack = queueData.value.data.listTracks.lastOrNull { it.queueSource != QUEUED } ?: return false
+        val radioId = "RDAMVM${lastTrack.videoId}"
+        if (afterFailedPage && radioId == data.playlistId) return false
+        _queueData.update {
+            it.copy(
+                data = it.data.copy(
+                    playlistId = radioId,
+                    playlistType = PlaylistType.RADIO,
+                    extension = if (data.isRadio) null else EndlessExtension.RUNNING,
+                ),
+            )
+        }
+        loadRelated(lastTrack.videoId, if (data.isRadio) continuationSource else RECOMMENDED)
+        return true
     }
 
     override fun getRelated(videoId: String) {
-        if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) return
-        // Downloaded music only: a radio comes from YouTube, so a song picked on its own plays alone.
-        if (AppNetwork.current.offlineOnly) return
         loadJob?.cancel()
-        loadJob =
-            coroutineScope.launch {
-                songRepository.getRelatedData(videoId).collect { response ->
-                    when (response) {
-                        is Resource.Success -> {
-                            loadMoreCatalog(response.data?.first?.toCollection(arrayListOf()) ?: arrayListOf())
-                            currentCoroutineContext().ensureActive()
-                            _queueData.update {
-                                it.copy(
-                                    data =
-                                        it.data.copy(
-                                            continuation = response.data?.second,
-                                        ),
-                                )
-                            }
-                        }
+        _queueData.update { it.copy(queueState = QueueData.StateSource.STATE_INITIALIZING) }
+        loadJob = coroutineScope.launch {
+            queue.placeCarried()
+            if (AppNetwork.current.offlineOnly) {
+                finishQueueLoad()
+            } else {
+                loadRelated(videoId, RECOMMENDED)
+            }
+        }
+    }
 
-                        is Resource.Error -> {
-                            Logger.d("Check Related", "getRelated: ${response.message}")
-                            _queueData.update {
-                                it.copy(
-                                    queueState = QueueData.StateSource.STATE_INITIALIZED,
-                                    data =
-                                        it.data.copy(
-                                            continuation = null,
-                                        ),
-                                )
-                            }
-                            reorderShuffledQueue(player.getCurrentMediaTimeLine())
-                        }
-                    }
+    private suspend fun loadRelated(videoId: String, source: QueueSource) {
+        continuationSource = source
+        songRepository.getRelatedData(videoId).collect { response ->
+            currentCoroutineContext().ensureActive()
+            when (response) {
+                is Resource.Success -> {
+                    loadMoreCatalog(response.data?.first.orEmpty(), source)
+                    currentCoroutineContext().ensureActive()
+                    _queueData.update { it.copy(data = it.data.copy(continuation = response.data?.second)) }
+                }
+
+                is Resource.Error -> {
+                    Logger.d(TAG, "getRelated: ${response.message}")
+                    _queueData.update { it.copy(data = it.data.copy(continuation = null)) }
+                    finishQueueLoad()
                 }
             }
+        }
     }
 
     override fun setQueueData(queueData: QueueData.Data) {
+        fun Track.asContext(): Track =
+            if (queueSource == CONTEXT && rowId == 0L) this else copy(queueSource = CONTEXT, rowId = 0L)
+
+        setLoadSource(
+            queueData.copy(
+                listTracks = if (queueData.listTracks.any { it.queueSource != CONTEXT || it.rowId != 0L }) {
+                    queueData.listTracks.map { it.asContext() }
+                } else {
+                    queueData.listTracks
+                },
+                firstPlayedTrack = queueData.firstPlayedTrack?.asContext(),
+            ),
+        )
+    }
+
+    private fun setLoadSource(data: QueueData.Data) {
+        loadJob?.cancel()
+        loadSource = data.listTracks
+        continuationSource = CONTEXT
         _queueData.update {
             it.copy(
-                data = queueData,
+                queueState = QueueData.StateSource.STATE_CREATED,
+                data = data.copy(
+                    listTracks = it.data.listTracks,
+                    playingRowId = it.data.playingRowId,
+                    undoCount = it.data.undoCount,
+                ),
             )
         }
-        // Snapshot which tracks came from the album, for the crossfade rule. Taken at load time
-        // because endless queue appends to this same queue afterwards, and those additions are not
-        // album tracks — that boundary is exactly where crossfade should resume.
+        // A continuation must not join the album snapshot used by crossfade.
         player.albumTrackIds =
-            if (queueData.playlistType == PlaylistType.ALBUM) {
-                queueData.listTracks.map { it.videoId }.toSet()
-            } else {
-                emptySet()
-            }
-        Logger.d(TAG, "setQueueData: ${queueData.listTracks.size} tracks")
+            if (data.playlistType == PlaylistType.ALBUM) data.listTracks.mapTo(HashSet()) { it.videoId } else emptySet()
+        Logger.d(TAG, "setQueueData: ${data.listTracks.size} tracks")
     }
 
     override fun getCurrentMediaItem(): GenericMediaItem? = player.currentMediaItem
-
-    override suspend fun moveItemUp(position: Int) = moveQueueItem(position, position - 1)
-
-    override suspend fun moveItemDown(position: Int) = moveQueueItem(position, position + 1)
-
-    override suspend fun moveItemToPlayNext(position: Int) {
-        val current = currentOrderIndex()
-        // Already playing, or already next: nothing to move.
-        if (current < 0 || position == current || position == current + 1) return
-        // Once the track leaves its slot, everything after that slot shifts up by one: the slot
-        // right after the current track is `current` for a track coming from behind it.
-        moveQueueItem(position, if (position < current) current else current + 1)
-    }
-
-    /**
-     * Moves the queue track at [from] to [to], in the player and in queueData alike.
-     *
-     * The positions are the ones the queue shows, and with shuffle on that is the shuffled order:
-     * the move then goes to the player's shuffle order. Moving the playlist instead touched a
-     * different track than the one picked, and rebuilt the whole shuffle on top.
-     */
-    private fun moveQueueItem(
-        from: Int,
-        to: Int,
-    ) {
-        val tracks = queueData.value.data.listTracks
-        // Checked against the queue as it is now, for the reason in removeMediaItem.
-        if (from !in tracks.indices || to !in tracks.indices || from == to) return
-        val movedId = tracks[from].videoId
-        if (player.shuffleModeEnabled) player.moveShuffledItem(from, to) else moveMediaItem(from, to)
-        _queueData.update {
-            val list = it.data.listTracks.toMutableList()
-            // The player reports the move from its own thread, and its timeline event rebuilds the
-            // queue in the moved order. If that got here first, the track is no longer at `from`,
-            // and moving again would move it twice.
-            if (list.getOrNull(from)?.videoId != movedId || to !in list.indices) return@update it
-            list.add(to, list.removeAt(from))
-            it.copy(
-                data = it.data.copy(listTracks = list),
-            )
-        }
-        _currentSongIndex.value = player.currentMediaItemIndex
-    }
-
-    override fun addFirstMediaItemToIndex(
-        mediaItem: GenericMediaItem?,
-        index: Int,
-    ) {
-        if (mediaItem != null) {
-            Logger.d("MusicSource", "addFirstMediaItem: ${mediaItem.mediaId}")
-            moveMediaItem(0, index)
-        }
-    }
 
     override fun reset() {
         // Another queue starts. What still fills the one before, the saved queue coming back at start
         // included, would go on into this one: its songs mixed in and the player moved to its place.
         restoreJob?.cancel()
         loadJob?.cancel()
+        loadSource = emptyList()
+        continuationSource = CONTEXT
         _queueData.value = QueueData()
     }
 
-    override suspend fun load(
-        downloaded: Int,
-        index: Int?,
-    ) {
-        updateCatalog(downloaded, index).let {
-            if (index != 0 && index != null) {
-                moveMediaItem(0, index)
-            }
-            updateNextPreviousTrackAvailability()
-            _queueData.update {
-                it.copy(
-                    queueState = QueueData.StateSource.STATE_INITIALIZED,
-                )
-            }
-            reorderShuffledQueue(player.getCurrentMediaTimeLine())
-        }
-    }
-
-    override suspend fun loadMoreCatalog(
-        listTrack: ArrayList<Track>,
-        isAddToQueue: Boolean,
-    ) {
-        Logger.d("Queue", listTrack.map { it.title }.toString())
-        _queueData.update {
-            it.copy(
-                queueState = QueueData.StateSource.STATE_INITIALIZING,
-            )
-        }
-        val catalogMetadata: ArrayList<Track> = arrayListOf()
-        for (i in 0 until listTrack.size) {
+    private suspend fun load(index: Int?) {
+        queue.filling++
+        _queueData.update { it.copy(queueState = QueueData.StateSource.STATE_INITIALIZING) }
+        try {
+            queue.placeCarried()
+            val front = updateCatalog(index)
             currentCoroutineContext().ensureActive()
-            val track = listTrack[i]
-            var thumbUrl =
-                track.thumbnails?.lastOrNull()?.url
-                    ?: "http://i.ytimg.com/vi/${track.videoId}/maxresdefault.jpg"
-            if (thumbUrl.contains("w120")) {
-                thumbUrl = Regex("([wh])120").replace(thumbUrl, "$1544")
-            }
-            val artistName: String = track.artists.toListName().connectArtists()
-            val isSong =
-                (
-                    track.thumbnails?.lastOrNull()?.height != 0 &&
-                        track.thumbnails?.lastOrNull()?.height == track.thumbnails?.lastOrNull()?.width &&
-                        track.thumbnails?.lastOrNull()?.height != null
-                ) &&
-                    (
-                        !thumbUrl
-                            .contains("hq720") &&
-                            !thumbUrl
-                                .contains("maxresdefault") &&
-                            !thumbUrl.contains("sddefault")
-                    )
-            if (track.artists.isNullOrEmpty()) {
-                songRepository
-                    .getSongInfo(track.videoId)
-                    .lastOrNull()
-                    .let { songInfo ->
-                        if (songInfo != null) {
-                            catalogMetadata.add(
-                                track.copy(
-                                    artists =
-                                        listOf(
-                                            Artist(
-                                                songInfo.authorId,
-                                                songInfo.author ?: "",
-                                            ),
-                                        ),
-                                ),
-                            )
-                            addMediaItemNotSet(
-                                GenericMediaItem(
-                                    mediaId = track.videoId,
-                                    uri = track.videoId,
-                                    metadata =
-                                        GenericMediaMetadata(
-                                            title = track.title,
-                                            artist = songInfo.author ?: "",
-                                            albumTitle = track.album?.name,
-                                            artworkUri = thumbUrl,
-                                            description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
-                                        ),
-                                    customCacheKey = track.videoId,
-                                ),
-                            )
-                        } else {
-                            val mediaItem =
-                                GenericMediaItem(
-                                    mediaId = track.videoId,
-                                    uri = track.videoId,
-                                    metadata =
-                                        GenericMediaMetadata(
-                                            title = track.title,
-                                            artist = "Various Artists",
-                                            albumTitle = track.album?.name,
-                                            artworkUri = thumbUrl,
-                                            description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
-                                        ),
-                                    customCacheKey = track.videoId,
-                                )
-                            addMediaItemNotSet(mediaItem)
-                            catalogMetadata.add(
-                                track.copy(
-                                    artists = listOf(Artist("", "Various Artists")),
-                                ),
-                            )
-                        }
-                    }
-            } else {
-                addMediaItemNotSet(
-                    GenericMediaItem(
-                        mediaId = track.videoId,
-                        uri = track.videoId,
-                        metadata =
-                            GenericMediaMetadata(
-                                title = track.title,
-                                artist = artistName,
-                                albumTitle = track.album?.name,
-                                artworkUri = thumbUrl,
-                                description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
-                            ),
-                        customCacheKey = track.videoId,
-                    ),
-                )
-                catalogMetadata.add(track)
-            }
-            Logger.d(
-                "MusicSource",
-                "updateCatalog: ${track.title}, ${catalogMetadata.size}",
-            )
-            Logger.d("MusicSource", "updateCatalog: ${track.title}")
-        }
-        // Intent, not observed: isPlaying is also false while paused OR while the next track
-        // is still preparing, so reading it here let a background queue append strip a live
-        // play-intent mid-load and the incoming track came up silent.
-        if (!player.playWhenReady && isAddToQueue) {
-            player.playWhenReady = false
+            queue.landed(front)
+            finishQueueLoad()
+        } finally {
+            queue.filling--
         }
         currentCoroutineContext().ensureActive()
-        _queueData.update {
-            it
-                .copy(
-                    queueState = QueueData.StateSource.STATE_INITIALIZED,
-                ).addTrackList(catalogMetadata)
-        }
-        // Right after a batch is the only moment the queue grows, and the moment both lists are
-        // known to be aligned again.
-        trimRadioHistoryIfNeeded()
-        reorderShuffledQueue(player.getCurrentMediaTimeLine())
+        syncRecommended(loadMore = false)
     }
 
-    override suspend fun updateCatalog(
-        downloaded: Int,
-        index: Int?,
-    ): Boolean {
-        _queueData.update {
-            it.copy(
-                queueState = QueueData.StateSource.STATE_INITIALIZING,
-            )
-        }
-        val tempQueue: ArrayList<Track> = arrayListOf()
-        tempQueue.addAll(queueData.value.data.listTracks)
-        val chunkedList = tempQueue.chunked(100)
-        // Reset queue
-        _queueData.update {
-            it.copy(
-                data =
-                    it.data.copy(
-                        listTracks = arrayListOf(),
-                    ),
-            )
-        }
-        val current = if (index != null) tempQueue.getOrNull(index) else null
-        chunkedList.forEach { list ->
-            val catalogMetadata: ArrayList<Track> = arrayListOf()
-            Logger.w("SimpleMediaServiceHandler", "Catalog size: ${tempQueue.size}")
-            Logger.w("SimpleMediaServiceHandler", "Skip index: $index")
-            for (i in list.indices) {
+    private fun finishQueueLoad() {
+        _queueData.update { it.copy(queueState = QueueData.StateSource.STATE_INITIALIZED) }
+        queue.publish()
+        updateNextPreviousTrackAvailability()
+    }
+
+    private suspend fun loadMoreCatalog(listTrack: List<Track>, source: QueueSource = continuationSource) {
+        queue.loading++
+        try {
+            for (track in listTrack) {
                 currentCoroutineContext().ensureActive()
-                val track = list[i]
-                if (track == current) continue
-                var thumbUrl =
-                    track.thumbnails?.lastOrNull()?.url
-                        ?: "http://i.ytimg.com/vi/${track.videoId}/maxresdefault.jpg"
-                if (thumbUrl.contains("w120")) {
-                    thumbUrl = Regex("([wh])120").replace(thumbUrl, "$1544")
-                }
-                val isSong =
-                    (
-                        track.thumbnails?.lastOrNull()?.height != 0 &&
-                            track.thumbnails?.lastOrNull()?.height == track.thumbnails?.lastOrNull()?.width &&
-                            track.thumbnails?.lastOrNull()?.height != null
-                    ) &&
-                        (
-                            !thumbUrl
-                                .contains("hq720") &&
-                                !thumbUrl
-                                    .contains("maxresdefault") &&
-                                !thumbUrl.contains("sddefault")
-                        )
-                if (downloaded == 1) {
-                    if (track.artists.isNullOrEmpty()) {
-                        songRepository.getSongInfo(track.videoId).lastOrNull().let { songInfo ->
-                            if (songInfo != null) {
-                                val mediaItem =
-                                    GenericMediaItem(
-                                        mediaId = track.videoId,
-                                        uri = track.videoId,
-                                        metadata =
-                                            GenericMediaMetadata(
-                                                title = track.title,
-                                                artist = songInfo.author ?: "",
-                                                albumTitle = track.album?.name,
-                                                artworkUri = thumbUrl,
-                                                description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
-                                            ),
-                                        customCacheKey = track.videoId,
-                                    )
-                                addMediaItemNotSet(mediaItem)
-                                catalogMetadata.add(
-                                    track.copy(
-                                        artists =
-                                            listOf(
-                                                Artist(
-                                                    songInfo.authorId,
-                                                    songInfo.author ?: "",
-                                                ),
-                                            ),
-                                    ),
-                                )
-                            } else {
-                                val mediaItem =
-                                    GenericMediaItem(
-                                        mediaId = track.videoId,
-                                        uri = track.videoId,
-                                        metadata =
-                                            GenericMediaMetadata(
-                                                title = track.title,
-                                                artist = "Various Artists",
-                                                albumTitle = track.album?.name,
-                                                artworkUri = thumbUrl,
-                                                description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
-                                            ),
-                                        customCacheKey = track.videoId,
-                                    )
-                                addMediaItemNotSet(mediaItem)
-                                catalogMetadata.add(
-                                    track.copy(
-                                        artists = listOf(Artist("", "Various Artists")),
-                                    ),
-                                )
-                            }
-                        }
-                    } else {
-                        val mediaItem =
-                            GenericMediaItem(
-                                mediaId = track.videoId,
-                                uri = track.videoId,
-                                metadata =
-                                    GenericMediaMetadata(
-                                        title = track.title,
-                                        artist = track.artists.toListName().connectArtists(),
-                                        albumTitle = track.album?.name,
-                                        artworkUri = thumbUrl,
-                                        description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
-                                    ),
-                                customCacheKey = track.videoId,
-                            )
-                        addMediaItemNotSet(mediaItem)
-                        catalogMetadata.add(track)
-                    }
-                    Logger.d("MusicSource", "updateCatalog: ${track.title}, ${catalogMetadata.size}")
-                } else {
-                    val artistName: String = track.artists.toListName().connectArtists()
-                    if (track.artists.isNullOrEmpty()) {
-                        songRepository
-                            .getSongInfo(track.videoId)
-                            .cancellable()
-                            .lastOrNull()
-                            .let { songInfo ->
-                                if (songInfo != null) {
-                                    catalogMetadata.add(
-                                        track.copy(
-                                            artists =
-                                                listOf(
-                                                    Artist(
-                                                        songInfo.authorId,
-                                                        songInfo.author ?: "",
-                                                    ),
-                                                ),
-                                        ),
-                                    )
-                                    addMediaItemNotSet(
-                                        GenericMediaItem(
-                                            mediaId = track.videoId,
-                                            uri = track.videoId,
-                                            metadata =
-                                                GenericMediaMetadata(
-                                                    title = track.title,
-                                                    artist = songInfo.author ?: "",
-                                                    albumTitle = track.album?.name,
-                                                    artworkUri = thumbUrl,
-                                                    description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
-                                                ),
-                                            customCacheKey = track.videoId,
-                                        ),
-                                    )
-                                } else {
-                                    val mediaItem =
-                                        GenericMediaItem(
-                                            mediaId = track.videoId,
-                                            uri = track.videoId,
-                                            metadata =
-                                                GenericMediaMetadata(
-                                                    title = track.title,
-                                                    artist = "Various Artists",
-                                                    albumTitle = track.album?.name,
-                                                    artworkUri = thumbUrl,
-                                                    description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
-                                                ),
-                                            customCacheKey = track.videoId,
-                                        )
-                                    addMediaItemNotSet(mediaItem)
-                                    catalogMetadata.add(
-                                        track.copy(
-                                            artists = listOf(Artist("", "Various Artists")),
-                                        ),
-                                    )
-                                }
-                            }
-                    } else {
-                        addMediaItemNotSet(
-                            GenericMediaItem(
-                                mediaId = track.videoId,
-                                uri = track.videoId,
-                                metadata =
-                                    GenericMediaMetadata(
-                                        title = track.title,
-                                        artist = artistName,
-                                        albumTitle = track.album?.name,
-                                        artworkUri = thumbUrl,
-                                        description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
-                                    ),
-                                customCacheKey = track.videoId,
-                            ),
-                        )
-                        catalogMetadata.add(track)
-                    }
-                    Logger.d(
-                        "MusicSource",
-                        "updateCatalog: ${track.title}, ${catalogMetadata.size}",
-                    )
-                    Logger.d("MusicSource", "updateCatalog: ${track.title}")
-                }
+                val item = queue.itemFor(track, source, keepRowId = false)
+                currentCoroutineContext().ensureActive()
+                appendMediaItem(item)
             }
-            currentCoroutineContext().ensureActive()
-            _queueData.update {
-                it.addTrackList(catalogMetadata)
-            }
-            delay(200)
+        } finally {
+            queue.loading--
         }
-        if (current != null && index != null) {
-            _queueData.update {
-                it.addToIndex(current, index)
-            }
-        }
-        Logger.w("SimpleMediaServiceHandler", "current queue: ${player.mediaItemCount}")
-        return true
+        finishQueueLoad()
+        trimRadioHistoryIfNeeded()
     }
 
-    override fun addQueueToPlayer() {
-        loadJob?.cancel()
-        loadJob =
-            coroutineScope.launch {
-                load()
+    private suspend fun updateCatalog(index: Int?): Set<Long> {
+        val source = loadSource
+        val current = index?.let { source.getOrNull(it) }
+        val front = HashSet<Long>()
+        queue.loading++
+        try {
+            for ((position, track) in source.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                if (track !== current || position != index) {
+                    val item = queue.itemFor(track, track.queueSource)
+                    currentCoroutineContext().ensureActive()
+                    val rowId = addMediaItemNotSet(item, track = item.track ?: track, source = track.queueSource)
+                    if (index != null && position < index) front.add(rowId)
+                }
+                if ((position + 1) % 100 == 0 && position != source.lastIndex) {
+                    queue.publish()
+                    updateNextPreviousTrackAvailability()
+                    delay(200)
+                }
             }
+        } finally {
+            queue.loading--
+        }
+        queue.publish()
+        return front
     }
 
     override fun loadPlaylistOrAlbum(index: Int?) {
         loadJob?.cancel()
-        loadJob =
-            coroutineScope.launch {
-                load(index = index)
+        loadJob = coroutineScope.launch { load(index) }
+    }
+
+    override fun currentOrderIndex(): Int {
+        val data = queueData.value.data
+        val index = data.playingIndex
+        if (index >= 0) return index
+        return if (player.shuffleModeEnabled) {
+            data.listTracks.indexOfLast {
+                it.videoId == player.currentMediaItem?.mediaId
             }
+        } else {
+            currentSongIndex()
+        }
     }
 
     override fun setCurrentSongIndex(index: Int) {
         _currentSongIndex.value = index
     }
 
-    override suspend fun playNext(track: Track) {
-        _queueData.update {
-            it.copy(
-                queueState = QueueData.StateSource.STATE_INITIALIZING,
-            )
-        }
-        // Only the insertion is recorded, never a copy of the whole queue: getSongInfo below can
-        // suspend, and a radio may trim its played history meanwhile. Writing an older copy back
-        // would undo that trim in queueData but not in the player, leaving the two offset for good.
-        var inserted: Pair<Int, Track>? = null
-        var thumbUrl =
-            track.thumbnails?.lastOrNull()?.url
-                ?: "http://i.ytimg.com/vi/${track.videoId}/maxresdefault.jpg"
-        thumbUrl = Regex("=w\\d+-h\\d+").replace(thumbUrl, "=w544-h544")
-        val artistName: String = track.artists.toListName().connectArtists()
-        val isSong =
-            (
-                track.thumbnails?.lastOrNull()?.height != 0 &&
-                    track.thumbnails?.lastOrNull()?.height == track.thumbnails?.lastOrNull()?.width &&
-                    track.thumbnails?.lastOrNull()?.height != null
-            ) &&
-                (
-                    !thumbUrl
-                        .contains("hq720") &&
-                        !thumbUrl
-                            .contains("maxresdefault") &&
-                        !thumbUrl.contains("sddefault")
-                )
-        if ((player.currentMediaItemIndex + 1 in 0..queueData.value.data.listTracks.size)) {
-            if (track.artists.isNullOrEmpty()) {
-                songRepository.getSongInfo(track.videoId).cancellable().lastOrNull().let { songInfo ->
-                    if (songInfo != null) {
-                        val withArtist =
-                            track.copy(
-                                artists =
-                                    listOf(
-                                        Artist(
-                                            songInfo.authorId,
-                                            songInfo.author ?: "",
-                                        ),
-                                    ),
-                            )
-                        inserted = (player.currentMediaItemIndex + 1) to withArtist
-                        addMediaItemNotSet(
-                            GenericMediaItem(
-                                mediaId = track.videoId,
-                                uri = track.videoId,
-                                metadata =
-                                    GenericMediaMetadata(
-                                        title = track.title,
-                                        artist = songInfo.author ?: "",
-                                        albumTitle = track.album?.name,
-                                        artworkUri = thumbUrl,
-                                        description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
-                                    ),
-                                customCacheKey = track.videoId,
-                            ),
-                            player.currentMediaItemIndex + 1,
-                        )
-                    } else {
-                        val mediaItem =
-                            GenericMediaItem(
-                                mediaId = track.videoId,
-                                uri = track.videoId,
-                                metadata =
-                                    GenericMediaMetadata(
-                                        title = track.title,
-                                        artist = "Various Artists",
-                                        albumTitle = track.album?.name,
-                                        artworkUri = thumbUrl,
-                                        description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
-                                    ),
-                                customCacheKey = track.videoId,
-                            )
-                        addMediaItemNotSet(mediaItem, player.currentMediaItemIndex + 1)
-                        val withArtist = track.copy(artists = listOf(Artist("", "Various Artists")))
-                        inserted = (player.currentMediaItemIndex + 1) to withArtist
-                    }
-                }
+    override suspend fun addToQueue(tracks: List<Track>, next: Boolean): Boolean {
+        if (tracks.isEmpty()) return false
+        var added = false
+        coroutineScope.launch {
+            if (player.mediaItemCount == 0) {
+                loadMoreCatalog(listOf(tracks.first()), CONTEXT)
+                added = player.mediaItemCount > 0
+                queue.add(tracks.subList(1, tracks.size), next)
             } else {
-                addMediaItemNotSet(
-                    GenericMediaItem(
-                        mediaId = track.videoId,
-                        uri = track.videoId,
-                        metadata =
-                            GenericMediaMetadata(
-                                title = track.title,
-                                artist = artistName,
-                                albumTitle = track.album?.name,
-                                artworkUri = thumbUrl,
-                                description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
-                            ),
-                        customCacheKey = track.videoId,
-                    ),
-                    player.currentMediaItemIndex + 1,
-                )
-                inserted = (player.currentMediaItemIndex + 1) to track
+                added = queue.add(tracks, next)
             }
-            Logger.d(
-                "MusicSource",
-                "updateCatalog: ${track.title}, at ${inserted?.first}",
-            )
-            Logger.d("MusicSource", "updateCatalog: ${track.title}")
-        }
-        _queueData.update {
-            val tracks = it.data.listTracks
-            it
-                .copy(
-                    data =
-                        it.data.copy(
-                            listTracks =
-                                inserted?.let { (at, next) ->
-                                    tracks.toMutableList().apply { add(at.coerceIn(0, size), next) }
-                                } ?: tracks,
-                        ),
-                    queueState = QueueData.StateSource.STATE_INITIALIZED,
-                )
-        }
-        reorderShuffledQueue(player.getCurrentMediaTimeLine())
+        }.join()
+        return added
     }
 
     override suspend fun <T> loadMediaItem(
@@ -2523,8 +1879,9 @@ class JvmMediaPlayerHandlerImpl(
                 is SongEntity -> anyTrack.toTrack()
                 else -> return
             }
-        if (track.isExplicit && runBlocking { dataStoreManager.explicitContentEnabled.first() } == FALSE) {
+        if (track.isExplicit && dataStoreManager.explicitContentEnabled.first() == FALSE) {
             showToast(ToastType.ExplicitContent)
+            queue.publish()
             return
         }
         // Downloaded music only: a song picked on its own plays only if it is downloaded. A playlist or
@@ -2534,12 +1891,12 @@ class JvmMediaPlayerHandlerImpl(
             songRepository.getSongById(track.videoId).first()?.downloadState != DownloadState.STATE_DOWNLOADED
         ) {
             showToast(ToastType.NotDownloaded)
+            queue.publish()
             return
         }
         songRepository.insertSong(track.toSongEntity()).singleOrNull()?.let {
             Logger.d(TAG, "Inserted song: ${track.title}")
         }
-        clearMediaItems()
         dislikedSongs.onChosen(track.videoId)
         track.durationSeconds?.let {
             songRepository.updateDurationSeconds(it, track.videoId)
@@ -2562,55 +1919,51 @@ class JvmMediaPlayerHandlerImpl(
 
     /**
      * The queue in the playlist's own order, for saving. With shuffle on, listTracks follows the
-     * shuffled order (reorderShuffledQueue), and saving it that way froze one shuffle: the next launch
-     * restored the queue with shuffle off (shuffle is only remembered with Save playback state on) and
-     * played that shuffle again, in the same order every day (#2814). Kept as it is whenever a track
-     * is not the one the player holds at its unshuffled position: right after shuffle is toggled or a
-     * row is moved, listTracks and the player's order are briefly out of step.
+     * shuffled order, and saving it that way froze one shuffle: the next launch restored the queue with
+     * shuffle off and played that shuffle again, in the same order every day (#2814). Kept as it is
+     * whenever a row is not the one the player holds there: the two are briefly out of step.
+     *
+     * A queued song the current fade is leaving is not saved: it would come back as the next song.
      */
     private fun inPlaylistOrder(tracks: List<Track>): List<Track> {
-        if (!player.shuffleModeEnabled || tracks.size != player.mediaItemCount) return tracks
+        fun kept(rows: List<Track>) = rows.filterNot { it.queueSource == QUEUED && it.rowId == queue.leftRowId }
+
+        if (!player.shuffleModeEnabled || tracks.size != player.mediaItemCount) return kept(tracks)
         val original = arrayOfNulls<Track>(tracks.size)
         try {
             tracks.forEachIndexed { shuffled, track ->
                 val index = player.getUnshuffledIndex(shuffled)
-                if (index !in original.indices || original[index] != null) return tracks
-                if (player.getMediaItemAt(index)?.mediaId != track.videoId) return tracks
+                if (index !in original.indices || original[index] != null) return kept(tracks)
+                if (player.getMediaItemAt(index)?.rowId != track.rowId) return kept(tracks)
                 original[index] = track
             }
         } catch (e: IndexOutOfBoundsException) {
-            // Desktop reads the player's lists from another thread; one changing mid-read is "out of step" too.
-            return tracks
+            return kept(tracks)
         }
-        return original.filterNotNull()
+        return original.filterNotNull().let(::kept)
     }
 
-    override fun mayBeSaveRecentSong(runBlocking: Boolean) {
+    override fun mayBeSaveRecentSong(runBlocking: Boolean) = saveRecentSong(runBlocking)
+
+    /** [startsNow]: the row has just come on, and the player can still report the position of the one before. */
+    private fun saveRecentSong(
+        runBlocking: Boolean = false,
+        startsNow: Boolean = false,
+    ) {
         val unit =
             suspend {
-                // Skip while the playing song is unknown or the queue is mid-rebuild:
-                // updateCatalog clears listTracks and re-inserts the current track only at
-                // the end, so saving in that window persists a queue missing the current
-                // track (plus a blank media id), which desyncs the next restore.
-                val videoId = nowPlayingState.value.songEntity?.videoId
-                if (videoId != null && queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZED) {
-                    dataStoreManager.saveRecentSong(
-                        videoId,
-                        player.contentPosition,
-                    )
-                    dataStoreManager.setPlaylistFromSaved(queueData.value.data.playlistName ?: "")
-                    Logger.d(
-                        "Check saved",
-                        player.currentMediaItem
-                            ?.metadata
-                            ?.title
-                            .toString(),
-                    )
-                    val temp: ArrayList<Track> = ArrayList()
-                    temp.clear()
-                    temp.addAll(inPlaylistOrder(_queueData.value.data.listTracks))
-                    Logger.i("Check recover queue", "Saved ${temp.size} tracks for the next launch")
-                    songRepository.recoverQueue(temp)
+                // Song, row and position from the player in one go: nowPlayingState still holds the song
+                // before right after a change, and a queued one has left the list by then. Skipped while
+                // the queue is being loaded, or the next start would find half of it.
+                val current = player.currentMediaItem
+                val snapshot = queueData.value
+                if (current != null && snapshot.queueState == QueueData.StateSource.STATE_INITIALIZED) {
+                    val position = if (startsNow) 0L else player.contentPosition
+                    val tracks = inPlaylistOrder(snapshot.data.listTracks)
+                    dataStoreManager.saveRecentSong(current.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO), position, current.rowId)
+                    dataStoreManager.setPlaylistFromSaved(snapshot.data.playlistName.orEmpty())
+                    Logger.i("Check recover queue", "Saved ${tracks.size} tracks for the next launch")
+                    songRepository.recoverQueue(tracks)
                 }
             }
         if (runBlocking) {
@@ -2624,12 +1977,12 @@ class JvmMediaPlayerHandlerImpl(
      * Lightweight periodic persistence of just the playback position (#2152).
      * Unlike [mayBeSaveRecentSong] this does NOT rewrite the whole saved queue, so it is
      * cheap enough to call every few seconds while a track plays uninterrupted. The saved
-     * media id + position are what [mayBeRestoreQueue] reads to resume on next launch.
+     * media id + position are what [mayBeRestoreQueue] reads to resume after a process kill.
      */
     private fun mayBeSaveRecentPosition() {
         coroutineScope.launch {
-            val videoId = nowPlayingState.value.songEntity?.videoId ?: return@launch
-            dataStoreManager.saveRecentSong(videoId, player.contentPosition)
+            val current = player.currentMediaItem ?: return@launch
+            dataStoreManager.saveRecentSong(current.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO), player.contentPosition, current.rowId)
         }
     }
 
@@ -2739,15 +2092,14 @@ class JvmMediaPlayerHandlerImpl(
                 if (playWhenReady) player.play()
                 return@withLock true
             }
-            val currentPlayingTrack =
+            val recentTrack =
                 songRepository
                     .getSongById(dataStoreManager.recentMediaId.first())
                     .lastOrNull()
                     ?.toTrack() ?: return@withLock false
-            // Snapshot the position before touching the player: loading the queue fires
-            // onMediaItemTransition -> mayBeSaveRecentSong, which rewrites the stored
-            // position before the seek below would otherwise read it.
+            // Loading an item can save a new position before the rest of the queue is restored.
             val savedPosition = dataStoreManager.recentPosition.first().toLongOrNull() ?: 0L
+            val savedRowId = dataStoreManager.recentRowId.first()
             val savedTracks =
                 songRepository
                     .getSavedQueue()
@@ -2755,39 +2107,49 @@ class JvmMediaPlayerHandlerImpl(
                     ?.firstOrNull()
                     ?.listTrack
                     .orEmpty()
-            // The saved queue may not contain the saved track (e.g. persisted while the
-            // queue was being rebuilt). Put the track at the front then: updateCatalog
-            // skips listTracks[index] as "already in the player", so index must point at
-            // the playing track or the UI queue and the player playlist end up shifted
-            // against each other.
-            var index = savedTracks.indexOfFirst { it.videoId == currentPlayingTrack.videoId }
-            val listTracks =
-                if (index == -1) {
-                    index = 0
-                    (listOf(currentPlayingTrack) + savedTracks).toCollection(arrayListOf())
+            val savedName = dataStoreManager.playlistFromSaved.first()
+            if (player.mediaItemCount > 0) {
+                if (playWhenReady) player.play()
+                return@withLock true
+            }
+            val savedIndex = savedTracks.indexOfFirst { savedRowId != 0L && it.rowId == savedRowId && it.videoId == recentTrack.videoId }
+                .takeIf { it >= 0 } ?: savedTracks.indexOfFirst { it.videoId == recentTrack.videoId }
+            val currentPlayingTrack = savedTracks.getOrNull(savedIndex) ?: recentTrack
+            val listTracks = ArrayList<Track>(savedTracks.size)
+            val waiting = ArrayList<GenericMediaItem>()
+            var index = 0
+            if (savedIndex < 0) listTracks.add(currentPlayingTrack)
+            for ((position, track) in savedTracks.withIndex()) {
+                if (position == savedIndex) index = listTracks.size
+                if (track.queueSource == QUEUED && position != savedIndex) {
+                    val item = track.toGenericMediaItem()
+                    waiting.add(item.asRow(track, QUEUED, track.rowId.takeIf { it != 0L } ?: item.rowId))
                 } else {
-                    savedTracks.toCollection(arrayListOf())
+                    listTracks.add(track)
                 }
-            setQueueData(
+            }
+            setLoadSource(
                 QueueData.Data(
                     listTracks = listTracks,
                     firstPlayedTrack = currentPlayingTrack,
                     playlistId = LOCAL_PLAYLIST_ID_SAVED_QUEUE,
-                    playlistName = dataStoreManager.playlistFromSaved.first(),
+                    playlistName = savedName,
                     playlistType = PlaylistType.PLAYLIST,
-                    continuation = null,
+                    extension = EndlessExtension.RUNNING.takeIf {
+                        listTracks.any { it.queueSource == RECOMMENDED } && listTracks.count { it.queueSource == CONTEXT } > 1
+                    },
                 ),
             )
+            queue.hold(waiting)
+            val item = currentPlayingTrack.toGenericMediaItem()
+            val row = item.asRow(currentPlayingTrack, currentPlayingTrack.queueSource, currentPlayingTrack.rowId.takeIf { it != 0L } ?: item.rowId)
             // The listener was on this track when the app closed, so a dislike does not move it on now.
             dislikedSongs.onChosen(currentPlayingTrack.videoId)
-            // playWhenReady is the whole difference: the track starts loading (and so reaches
-            // BUFFERING) right here, before the queue behind it, and the seek below then lands
-            // it on the saved index and position.
-            addMediaItem(currentPlayingTrack.toGenericMediaItem(), playWhenReady = playWhenReady)
+            startMediaItem(row, playWhenReady = playWhenReady)
             loadPlaylistOrAlbum(index = index)
             loadJob?.join()
             resetCrossfade()
-            player.seekTo(index, savedPosition)
+            player.seekTo(player.currentMediaItemIndex, savedPosition)
             // Announce the restored position once. Nothing plays after a restore
             // (playWhenReady = false above), and startProgressUpdate only runs while
             // isPlaying — so no state is ever published and the UI sits at 0:00 on a
@@ -2955,11 +2317,13 @@ class JvmMediaPlayerHandlerImpl(
         mediaItem: GenericMediaItem?,
         reason: Int,
     ) {
+        val isAnotherRow = mediaItem?.rowId != _nowPlaying.value?.rowId
+        val anotherCopy = queue.onTransition(mediaItem)
         resetPositionSmoothing()
         Logger.w(TAG, "Checking current state before transition ${simpleMediaState.value}")
         val lastPlayed = nowPlayingState.value.songEntity
         val currentState = simpleMediaState.value
-        val listenEnded = heardTrack.onTransition(nowPlayingState.value.mediaItem.mediaId, mediaItem?.mediaId)
+        val listenEnded = heardTrack.onTransition(nowPlayingState.value.mediaItem.mediaId, mediaItem?.mediaId, anotherCopy)
         if (listenEnded &&
             currentState is SimpleMediaState.Progress &&
             lastPlayed != null &&
@@ -2972,10 +2336,10 @@ class JvmMediaPlayerHandlerImpl(
         mayBeNormalizeVolume()
         Logger.w(TAG, "REASON onMediaItemTransition: $reason")
         Logger.d(TAG, "Media Item Transition Media Item: ${mediaItem?.metadata?.title}")
-        if (mediaItem?.mediaId != _nowPlaying.value?.mediaId) {
+        if (mediaItem?.mediaId != _nowPlaying.value?.mediaId || anotherCopy) {
             _nowPlaying.value = mediaItem
         }
-        if (mediaItem?.mediaId != nowPlayingState.value.mediaItem.mediaId) {
+        if (mediaItem?.mediaId != nowPlayingState.value.mediaItem.mediaId || anotherCopy) {
             Logger.w(TAG, "onMediaItemTransition: ${mediaItem?.mediaId}")
             if (mediaItem != null) {
                 onAnotherTrack(mediaItem)
@@ -2993,26 +2357,52 @@ class JvmMediaPlayerHandlerImpl(
             nowPlayingState.value.songEntity?.let { updateDiscordRpc(it) }
             if (player.repeatMode == PlayerConstants.REPEAT_MODE_ONE) sleepTimer.onTrackChanged()
         }
-        loadMoreNearTheEnd()
+        syncRecommended()
         updateNextPreviousTrackAvailability()
         updateNotification()
         if (player.currentMediaItemIndex == 0) {
             resetCrossfade()
         }
-        mayBeSaveRecentSong()
+        saveRecentSong(startsNow = isAnotherRow)
     }
 
-    /** Asks for the queue's next tracks once fewer than three are left. */
-    private fun loadMoreNearTheEnd() {
-        queueData.value.data.listTracks.let { list ->
-            if ((list.size > 3 || runBlocking { dataStoreManager.endlessQueue.first() == TRUE }) &&
-                list.size - player.currentMediaItemIndex < 3 &&
-                list.size - player.currentMediaItemIndex >= 0 &&
-                queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZED
-            ) {
-                Logger.d("Check loadMore", "loadMore")
-                loadMore()
+    private fun syncRecommended(loadMore: Boolean = true) {
+        if (queue.filling > 0) return
+        val cut = queueData.value.data.extension != null && (
+            player.repeatMode == PlayerConstants.REPEAT_MODE_ALL ||
+                runBlocking { dataStoreManager.endlessQueue.first() != TRUE }
+        )
+        if (cut) {
+            loadJob?.cancel()
+            _queueData.update {
+                it.copy(
+                    queueState = QueueData.StateSource.STATE_INITIALIZED,
+                    data = it.data.copy(continuation = null, extension = EndlessExtension.CUT),
+                )
             }
+            queue.dropRecommended { queueData.value.data.extension == EndlessExtension.CUT }
+        } else if (loadMore) {
+            loadMoreNearTheEnd()
+        }
+    }
+
+    /** Asks for the next page when fewer than two rows are left in play order. */
+    private fun loadMoreNearTheEnd() {
+        val snapshot = queueData.value
+        val data = snapshot.data
+        if (snapshot.queueState != QueueData.StateSource.STATE_INITIALIZED) return
+        val size = data.listTracks.size
+        val nearEnd = if (data.playingRowId != null) {
+            data.upcoming.size < 2
+        } else {
+            size - player.currentMediaItemIndex in 0 until 3
+        }
+        if (!nearEnd) return
+        if (data.continuation != null || data.playlistId == REPLAY_MIX_PLAYLIST_ID ||
+            ((data.isRadio || player.repeatMode != PlayerConstants.REPEAT_MODE_ALL) &&
+                runBlocking { dataStoreManager.endlessQueue.first() == TRUE })
+        ) {
+            loadMore()
         }
     }
 
@@ -3075,11 +2465,8 @@ class JvmMediaPlayerHandlerImpl(
         Logger.d(TAG, "onTracksChanged: ${tracks.groups.size}")
     }
 
-    /**
-     * The queue entry [passOverNotDownloaded] last left (id and position), so a late player error for it
-     * does not skip twice, while the same song further down the queue is still passed over.
-     */
-    private var passedOver: Pair<String, Int>? = null
+    /** The row already left, so a late player error cannot skip it twice. */
+    private var passedOver: Long? = null
 
     /** Entries passed over in a row; once it covers the queue (Repeat all), playback stops as at its end. */
     private var passOverStreak = 0
@@ -3099,9 +2486,10 @@ class JvmMediaPlayerHandlerImpl(
                     passOverStreak = 0
                     return@collect
                 }
-                val currentId = player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO) ?: return@collect
+                val current = player.currentMediaItem ?: return@collect
+                val currentId = current.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
                 if (songRepository.getSongById(currentId).first()?.downloadState != DownloadState.STATE_DOWNLOADED) {
-                    passOverNotDownloaded(currentId)
+                    passOverNotDownloaded(currentId, current.rowId)
                 }
             }
         }
@@ -3111,16 +2499,15 @@ class JvmMediaPlayerHandlerImpl(
      * Downloaded music only: a track that is not downloaded is passed over, the way an explicit one is,
      * instead of failing to stream. At the end of the queue playback stops with a toast.
      */
-    private fun passOverNotDownloaded(videoId: String) {
-        // The lookup that led here may finish after the track changed: its answer is about that
-        // track, never the one playing now.
-        if (player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO) != videoId) return
-        val entry = videoId to player.currentMediaItemIndex
-        if (passedOver == entry) return
-        passedOver = entry
-        passOverStreak++
+    private fun passOverNotDownloaded(videoId: String, rowId: Long) {
+        // A lookup can outlast its row, even when the next row is the same song.
+        val current = player.currentMediaItem ?: return
+        if (current.rowId != rowId || passedOver == rowId) return
+        passedOver = rowId
+        val counts = current.queueSource != QUEUED
+        if (counts) passOverStreak++
         Logger.i(TAG, "Downloaded music only: passing over $videoId")
-        if (player.hasNextMediaItem() && passOverStreak < player.mediaItemCount) {
+        if (player.hasNextMediaItem() && (!counts || passOverStreak < player.mediaItemCount)) {
             player.seekToNext()
         } else {
             passOverStreak = 0
@@ -3132,12 +2519,13 @@ class JvmMediaPlayerHandlerImpl(
     override fun onPlayerError(error: PlayerError) {
         // Downloaded music only: a track that is not downloaded fails because the app is offline on
         // purpose. It is passed over, not paused on or reported.
-        val currentId = player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO)
-        if (AppNetwork.current.offlineOnly && currentId != null) {
+        val current = player.currentMediaItem
+        if (AppNetwork.current.offlineOnly && current != null) {
+            val currentId = current.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO)
             coroutineScope.launch {
                 val stored = songRepository.getSongById(currentId).first()
                 if (stored?.downloadState != DownloadState.STATE_DOWNLOADED) {
-                    passOverNotDownloaded(currentId)
+                    passOverNotDownloaded(currentId, current.rowId)
                 } else {
                     reportPlayerError(error)
                 }
@@ -3187,7 +2575,7 @@ class JvmMediaPlayerHandlerImpl(
                 _controlState.value = _controlState.value.copy(isShuffle = false)
             }
         }
-        reorderShuffledQueue(list)
+        queue.publish()
         updateNextPreviousTrackAvailability()
     }
 
@@ -3198,16 +2586,13 @@ class JvmMediaPlayerHandlerImpl(
         // teal.fm's short-track rule allows for a fade only when one really ran.
         if (isCrossfading) coroutineScope.launch { scrobbler.onCrossfadeStarted() }
         if (!isCrossfading) coroutineScope.launch { scrobbler.onCrossfadeEnded() }
-        // A radio batch lands 1–3 s after the transition that asked for it, which with crossfade on
-        // is mid-fade, and the adapters refuse to trim while fading (the fade remembers the track it
-        // may revert to as a playlist POSITION). Retry the moment the fade ends, or users with
-        // crossfade on would never have their radio history trimmed at all.
-        //
-        // Posted, never run inline, so the removal always queues BEHIND whatever the adapter posts
-        // in the same step — e.g. a seek to an index Next has just computed. The mpv adapter already
-        // delivers this through a queue; Android's calls it directly, and running the trim inline
-        // there made that seek land ~47 tracks later. Same shape on both so neither depends on it.
-        if (!isCrossfading) coroutineScope.launch { trimRadioHistoryIfNeeded() }
+        // A radio page lands 1–3 s after the transition that asked for it, which with crossfade on is
+        // mid-fade, when the adapters refuse to trim. Posted, never run inline: this is called from
+        // INSIDE the adapter, and what it asks for has to queue behind what the adapter posts itself.
+        if (!isCrossfading) coroutineScope.launch {
+            syncRecommended(loadMore = false)
+            trimRadioHistoryIfNeeded()
+        }
     }
 
     override fun onTimelineChanged(
@@ -3215,11 +2600,12 @@ class JvmMediaPlayerHandlerImpl(
         reason: String,
     ) {
         super.onTimelineChanged(list, reason)
-        Logger.d(TAG, "onTimelineChanged: $reason, items: ${list.size}")
-        reorderShuffledQueue(list)
+        Logger.d(TAG, "onTimelineChanged: Reason: $reason, Items: ${list.size}")
+        if (queue.loading == 0) queue.publish()
     }
 
     override fun onRepeatModeChanged(repeatMode: Int) {
+        syncRecommended()
         updateNextPreviousTrackAvailability()
         when (repeatMode) {
             PlayerConstants.REPEAT_MODE_OFF -> {
@@ -3275,43 +2661,12 @@ class JvmMediaPlayerHandlerImpl(
         }
     }
 
-    private fun reorderShuffledQueue(list: List<GenericMediaItem>) {
-        val listTrack = queueData.value.data.listTracks
-        // Runs once per appended track — about 50 times per radio batch — so it is written to stay
-        // cheap as the queue grows (#2504): a map lookup instead of a nested search, and sizes in
-        // the log instead of every title. Building those three title strings cost more than the
-        // matching did, and the result is thrown away whenever the sizes disagree anyway.
-        val byId = HashMap<String, Track>(listTrack.size)
-        listTrack.forEach { track ->
-            if (!byId.containsKey(track.videoId)) byId[track.videoId] = track
-        }
-        val sorted = list.mapNotNull { byId[it.mediaId] }
-        Logger.d(TAG, "Reordering shuffled queue: player ${list.size}, queue ${listTrack.size}, matched ${sorted.size}")
-        if (sorted.size != listTrack.size) return
-        _queueData.update {
-            // Only over the list this was computed from. On Desktop this can run on the UI thread (Add
-            // to queue) while a radio trim cuts the queue on the player thread, and writing `sorted`
-            // over the cut list would put the trimmed tracks back — for good, since the player no
-            // longer has them. Whatever changed the list fires a timeline event that reorders again.
-            if (it.data.listTracks !== listTrack) {
-                it
-            } else {
-                it.copy(
-                    data =
-                        it.data.copy(
-                            listTracks = sorted,
-                        ),
-                )
-            }
-        }
-    }
-
     /**
      * True from the moment a radio trim is asked for until the player answers it. Two requests in
      * flight would both be computed from the same untrimmed queue, and the second would pass every
-     * guard in the adapter and cut again. An atomic, because Add to queue reaches
-     * [trimRadioHistoryIfNeeded] from a view model on the UI thread while the player thread reaches
-     * it too.
+     * guard in the adapter and cut again. An atomic rather than a plain flag so this mirrors the
+     * Desktop handler, where Add to queue calls in from the UI thread while the player thread does
+     * too; here both run on the main thread.
      */
     private val radioTrimInFlight = AtomicBoolean(false)
 
@@ -3323,12 +2678,8 @@ class JvmMediaPlayerHandlerImpl(
      * the user picked, at which point it is re-typed as radio; see [RadioQueueTrim.appliesTo] for
      * why the type alone does not decide it.
      *
-     * Nothing is asked unless the player's list and [queueData] are aligned and the ids at the
-     * front match. [queueData] is not touched here at all: the adapter applies the removal later on
-     * the player thread, may refuse it there, and reports what it actually did to
-     * [onRadioHistoryRemoved] from inside the removal. Waiting for the timeline event instead does
-     * not work here — the adapter queues its listener calls, so the batch's own add events, carrying
-     * snapshots from before the cut, arrive first.
+     * Nothing is asked unless the player's list and [queueData] are aligned. The player's timeline
+     * publishes the resulting queue if it accepts the trim.
      */
     private fun trimRadioHistoryIfNeeded() {
         if (radioTrimInFlight.get()) return
@@ -3345,33 +2696,12 @@ class JvmMediaPlayerHandlerImpl(
         if (playerItems.size != listTracks.size) return
         val drop = RadioQueueTrim.countToDropFromFront(player.currentMediaItemIndex, listTracks.size)
         if (drop <= 0) return
-        if (playerItems.take(drop).map { it.mediaId } != listTracks.take(drop).map { it.videoId }) return
+        if ((0 until drop).any { playerItems[it].rowId != listTracks[it].rowId }) return
         if (!radioTrimInFlight.compareAndSet(false, true)) return
         Logger.d(TAG, "Radio trim requested: dropping $drop of ${listTracks.size}")
-        player.removeMediaItems(0, drop) { removedIds -> onRadioHistoryRemoved(removedIds) }
-    }
-
-    /**
-     * The player's answer to [trimRadioHistoryIfNeeded], called on the player thread from inside
-     * the removal — so [queueData] is cut in the same step as the player's list, and never on a
-     * guess made from a later timeline event.
-     */
-    private fun onRadioHistoryRemoved(removedIds: List<String>) {
-        radioTrimInFlight.set(false)
-        if (removedIds.isEmpty()) return
-        var cut = false
-        _queueData.update { state ->
-            val remaining = RadioQueueTrim.afterFrontRemoved(state.data.listTracks, removedIds) { it.videoId }
-            cut = remaining != null
-            if (remaining == null) state else state.copy(data = state.data.copy(listTracks = remaining))
-        }
-        if (cut) {
-            Logger.d(TAG, "Trimmed radio history: dropped ${removedIds.size}")
-        } else {
-            // ponytail: only a queue edited in the few ms between the request and the removal lands
-            // here, and it is left alone — rebuilding it from the player could clobber a queue the
-            // user has just started. If this log shows up in practice, reconcile by id once it settles.
-            Logger.e(TAG, "Radio trim: the ${removedIds.size} tracks the player dropped no longer lead the queue")
+        player.removeMediaItems(0, drop) { removedIds ->
+            radioTrimInFlight.set(false)
+            if (removedIds.isNotEmpty()) Logger.d(TAG, "Trimmed radio history: dropped ${removedIds.size}")
         }
     }
 

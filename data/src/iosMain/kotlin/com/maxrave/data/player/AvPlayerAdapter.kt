@@ -34,14 +34,18 @@ import com.maxrave.data.player.engine.AudioEngineHost
 import com.maxrave.data.player.engine.ENGINE_SAMPLE_RATE
 import com.maxrave.data.player.engine.EngineDeck
 import com.maxrave.data.player.engine.FileByteSource
+import com.maxrave.data.player.engine.HeardLevels
 import com.maxrave.domain.data.player.*
 import com.maxrave.domain.extension.isVideo
 import com.maxrave.data.network.isOnMeteredNetwork
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.manager.NetworkPrefs
 import com.maxrave.domain.mediaservice.automix.TransitionPlan
+import com.maxrave.domain.mediaservice.handler.QueueRules
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
+import com.maxrave.domain.mediaservice.player.QueueEdit
+import com.maxrave.domain.mediaservice.player.QueueState
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.*
@@ -88,7 +92,8 @@ class AvPlayerAdapter internal constructor(
     private var retryVideoId: String? = null
     private var retryCount = 0
     private val audioSettings = IosAudioSettings()
-    private val engineDecks = listOf(EngineDeck(audioSettings), EngineDeck(audioSettings))
+    private val heardLevels = HeardLevels()
+    private val engineDecks = listOf(EngineDeck(audioSettings, heardLevels), EngineDeck(audioSettings, heardLevels))
     private val host = AudioEngineHost(engineDecks)
     private var deckIndex = 0
     private val currentDeck get() = engineDecks[deckIndex]
@@ -110,9 +115,7 @@ class AvPlayerAdapter internal constructor(
     private val autoMix = IosAutoMix(streams, scope) { id -> cache.analysis(id, downloadedAudio(id))?.structure }
     private val items = mutableListOf<GenericMediaItem>()
     private val order = mutableListOf<Int>()
-    // A Play next track (or one moved right after the current one) keeps the slot after the current
-    // track while later appends land elsewhere, as CrossfadeExoPlayerAdapter's pinnedNextItems does.
-    private val pinnedNextItems = mutableSetOf<GenericMediaItem>()
+    private var crossfadeFrom: GenericMediaItem? = null
     private val listeners = mutableSetOf<MediaPlayerListener>()
     private var index = -1
     private var loadJob: Job? = null
@@ -893,6 +896,7 @@ class AvPlayerAdapter internal constructor(
         speedRatio: Float,
         pitchRatio: Float,
     ) {
+        val media = items.getOrNull(nextIndex) ?: return
         val requestGeneration = generation
         val outgoing = currentDeck
         val incoming = otherDeck
@@ -906,7 +910,6 @@ class AvPlayerAdapter internal constructor(
         }
         crossfadeJob =
             scope.launch {
-                val media = items.getOrNull(nextIndex) ?: return@launch
                 val source =
                     try {
                         openSource(media, wantsVideo = false)
@@ -979,6 +982,12 @@ class AvPlayerAdapter internal constructor(
                         minOf(durationMs, ((duration - currentPosition) / maxOf(1f, speedRatio)).toLong())
                     }
                 val fadeMs = plannedMs.coerceAtLeast(MIN_FADE_MS)
+                ensureActive()
+                val target = indexOfRow(media.rowId)
+                if (target < 0) {
+                    dropIncoming(giveUp = false)
+                    return@launch
+                }
                 val outgoingProcessor = outgoing.processor
                 if (djCrossfadeEnabled) {
                     outgoingProcessor?.djFilterType = BiquadFilter.FilterType.LOW_PASS
@@ -996,10 +1005,10 @@ class AvPlayerAdapter internal constructor(
                 val fadeStart = TimeSource.Monotonic.markNow()
 
                 // Hand over: from here the incoming deck is "current", as Desktop does at the start of a fade.
+                crossfadeFrom = currentMediaItem
                 deckIndex = engineDecks.indexOf(incoming)
                 fadingDeck = outgoing
-                index = nextIndex
-                currentMediaItem?.let { pinnedNextItems.remove(it) }
+                index = target
                 setState(PlayerConstants.STATE_READY)
                 listeners.toList().forEach { it.onCrossfadeStateChanged(true) }
                 listeners.toList().forEach { it.onMediaItemTransition(currentMediaItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO) }
@@ -1034,6 +1043,9 @@ class AvPlayerAdapter internal constructor(
             it.djFilterEnabled = false
         }
         applyTempo()
+        val left = crossfadeFrom
+        crossfadeFrom = null
+        settleQueue(left)
         listeners.toList().forEach { it.onCrossfadeStateChanged(false) }
         prefetchNext()
     }
@@ -1052,40 +1064,27 @@ class AvPlayerAdapter internal constructor(
         }
     }
 
-    /** Identity order when shuffle is off; a fresh shuffle with the current track first when it is on. */
+    private fun indexOfRow(rowId: Long): Int = items.indexOfFirst { it.rowId == rowId }
+
     private fun rebuildOrder() {
-        pinnedNextItems.clear()
         order.clear()
-        order.addAll(items.indices)
         if (shuffleModeEnabled) {
-            order.shuffle()
-            if (index in order) { order.remove(index); order.add(0, index) }
+            val leading = listOfNotNull(crossfadeFrom, currentMediaItem)
+                .map { indexOfRow(it.rowId) }.filter { it >= 0 }.distinct()
+            order.addAll(QueueRules.shuffledOrder(items, leading))
+        } else {
+            order.addAll(items.indices)
         }
     }
 
-    /**
-     * Puts the item just inserted at playlist index [at] into the play order without reshuffling the
-     * rest. Shuffle off: the order is the playlist. Shuffle on: an append goes to a random slot after
-     * the current track (skipping pinned Play next slots), an insert right after the current track
-     * becomes the next one and is pinned, anything else rebuilds — CrossfadeExoPlayerAdapter's rules.
-     */
-    private fun insertIntoOrder(at: Int, currentBefore: Int, item: GenericMediaItem) {
-        if (!shuffleModeEnabled) { order.clear(); order.addAll(items.indices); return }
-        if (order.size != items.size - 1) { rebuildOrder(); return }
-        for (i in order.indices) if (order[i] >= at) order[i]++
-        val currentPos = order.indexOf(index)
-        when {
-            at == items.lastIndex -> {
-                var firstOpen = currentPos + 1
-                while (firstOpen < order.size && items.getOrNull(order[firstOpen]) in pinnedNextItems) firstOpen++
-                order.add(kotlin.random.Random.nextInt(firstOpen, order.size + 1), at)
-            }
-            currentBefore >= 0 && at == currentBefore + 1 -> {
-                order.add((currentPos + 1).coerceIn(0, order.size), at)
-                pinnedNextItems.add(item)
-            }
-            else -> rebuildOrder()
+    private fun insertIntoOrder(at: Int, item: GenericMediaItem) {
+        if (!shuffleModeEnabled || order.size != items.size - 1 || order.any { it !in 0 until items.lastIndex }) {
+            rebuildOrder()
+            return
         }
+        for (i in order.indices) if (order[i] >= at) order[i]++
+        val rows = order.map { items[it] }
+        order.add(QueueRules.appendSlot(rows, order.indexOf(index), item), at)
     }
 
     /** Takes the removed playlist indices [from, to) out of the order, renumbering the rest in place. */
@@ -1097,15 +1096,85 @@ class AvPlayerAdapter internal constructor(
         if (order.size != items.size) rebuildOrder()
     }
     private fun timeline() { listeners.toList().forEach { it.onTimelineChanged(getCurrentMediaTimeLine(), "playlist_changed") } }
-    private fun select(newIndex: Int, reason: Int, position: Long = 0) {
-        if (newIndex !in items.indices) return
+
+    private fun applyEdit(playRowId: Long? = null, edit: (QueueState) -> QueueEdit?): Boolean {
+        val current = currentMediaItem ?: return false
+        val rows = getCurrentMediaTimeLine()
+        val at = order.indexOf(index)
+        if (at < 0) return false
+        val original = if (shuffleModeEnabled) items.toList() else rows
+        val state = QueueState(rows, at, setOfNotNull(current.rowId, crossfadeFrom?.rowId), original, shuffleModeEnabled)
+        val edited = edit(state) ?: return false
+        val placed = QueueRules.place(original, edited, playRowId ?: current.rowId, state.isShuffled) ?: return false
+
+        items.clear()
+        items.addAll(placed.playlist)
+        order.clear()
+        order.addAll(placed.order)
+        index = placed.current
+        return true
+    }
+
+    override fun editQueue(edit: (QueueState) -> QueueEdit?, onDone: (Boolean) -> Unit) {
+        var answered = false
+        fun apply() {
+            if (!released && fadingDeck == null) abortCrossfade()
+            val edited = !released && applyEdit(edit = edit)
+            answered = true
+            onDone(edited)
+            if (edited) {
+                timeline()
+                prefetchNext()
+            }
+        }
+        if (NSThread.isMainThread) {
+            try {
+                apply()
+            } finally {
+                if (!answered) onDone(false)
+            }
+        } else {
+            scope.launch { apply() }.invokeOnCompletion { if (!answered) onDone(false) }
+        }
+    }
+
+    private fun settleQueue(left: GenericMediaItem? = null): Boolean {
+        if (fadingDeck != null) return false
+        val edited = applyEdit { QueueRules.settle(it.rows, it.current, setOfNotNull(left?.rowId)) }
+        if (edited) timeline()
+        return edited
+    }
+
+    private fun select(newIndex: Int, reason: Int) {
+        val rowId = items.getOrNull(newIndex)?.rowId ?: return
+        jumpTo(rowId, 0, tapped = false, reason = reason)
+    }
+
+    private fun jumpTo(rowId: Long, position: Long, tapped: Boolean, reason: Int = PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_SEEK) {
+        if (indexOfRow(rowId) < 0) return
         abortCrossfade()
-        index = newIndex
-        currentMediaItem?.let { pinnedNextItems.remove(it) }
+        goTo(rowId, position, tapped, reason)
+    }
+
+    private fun goTo(rowId: Long, position: Long, tapped: Boolean, reason: Int) {
+        val target = indexOfRow(rowId)
+        if (target < 0) return
+        val left = currentMediaItem
+        val rewritten = tapped && left?.rowId != rowId
+        if (rewritten) {
+            if (!applyEdit(playRowId = rowId) { QueueRules.play(it.rows, it.current, rowId) }) return
+        } else {
+            index = target
+        }
+        if (tapped) internalPlayWhenReady = true
+        loadJob?.cancel()
+        if (!settleQueue(left) && rewritten) timeline()
         listeners.toList().forEach { it.onMediaItemTransition(currentMediaItem, reason) }
         load(position)
     }
+
     private fun next(reason: Int) {
+        abortCrossfade()
         nextIndexOrNull()?.let { select(it, reason) }
     }
 
@@ -1163,26 +1232,36 @@ class AvPlayerAdapter internal constructor(
         }
         listeners.toList().forEach { it.onSeeked(position) }
     }
-    override fun seekTo(mediaItemIndex: Int, positionMs: Long) = mutate { select(mediaItemIndex, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_SEEK, positionMs) }
+    override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+        val rowId = items.getOrNull(mediaItemIndex)?.rowId ?: return
+        mutate { jumpTo(rowId, positionMs, tapped = false) }
+    }
+    override fun playRow(rowId: Long) = mutate { jumpTo(rowId, 0, tapped = true) }
     override fun seekBack() = seekTo((currentPosition - 10_000).coerceAtLeast(0))
     override fun seekForward() = seekTo(if (duration > 0) (currentPosition + 10_000).coerceAtMost(duration) else currentPosition + 10_000)
     override fun seekToNext() = mutate { next(PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_SEEK) }
     override fun seekToPrevious() { if (currentPosition > 3_000) seekTo(0) else seekToPreviousMediaItem() }
     override fun seekToPreviousMediaItem() = mutate {
+        abortCrossfade()
         val target = order.getOrNull(order.indexOf(index) - 1)
             ?: if (repeatMode == PlayerConstants.REPEAT_MODE_ALL) order.lastOrNull() else null
         if (target != null) select(target, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_SEEK) else seekTo(0)
     }
     override fun setMediaItem(mediaItem: GenericMediaItem) = mutate { clearMediaItems(); addMediaItem(mediaItem) }
     override fun addMediaItem(mediaItem: GenericMediaItem) = mutate { addMediaItem(items.size, mediaItem) }
-    override fun addMediaItem(index: Int, mediaItem: GenericMediaItem) = mutate {
+    private fun addMediaItem(at: Int, mediaItem: GenericMediaItem) {
         val wasEmpty = items.isEmpty()
-        val at = index.coerceIn(0, items.size)
-        val currentBefore = this.index
-        items.add(at, mediaItem)
-        if (this.index >= at) this.index++
-        if (this.index < 0) this.index = 0
-        if (wasEmpty) rebuildOrder() else insertIntoOrder(at, currentBefore, mediaItem)
+        // A caller can append the same item twice; those are two distinct queue rows.
+        val row = if (indexOfRow(mediaItem.rowId) < 0) {
+            mediaItem
+        } else {
+            val rowId = kotlin.random.Random.nextLong(1, Long.MAX_VALUE)
+            mediaItem.track?.let { mediaItem.asRow(it, mediaItem.queueSource, rowId) } ?: mediaItem.copy(rowId = rowId)
+        }
+        items.add(at, row)
+        if (index >= at) index++
+        if (index < 0) index = 0
+        if (wasEmpty) rebuildOrder() else insertIntoOrder(at, row)
         timeline()
         if (wasEmpty) listeners.toList().forEach {
             it.onMediaItemTransition(currentMediaItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
@@ -1190,8 +1269,6 @@ class AvPlayerAdapter internal constructor(
     }
     override fun removeMediaItem(index: Int) = mutate {
         if (index !in items.indices) return@mutate
-        // A next track still being prepared for a fade is found by its position, which this moves: it is
-        // dropped, and the next look at the fade prepares it again. A running fade holds no position.
         if (fadingDeck == null) abortCrossfade()
         removeRange(index, index + 1)
     }
@@ -1204,10 +1281,8 @@ class AvPlayerAdapter internal constructor(
     private fun removeRange(fromIndex: Int, toIndex: Int, onRemoved: (List<String>) -> Unit = {}) {
         val oldIndex = index
         val removedCurrent = oldIndex in fromIndex until toIndex
-        val removedItems = items.subList(fromIndex, toIndex).toList()
-        val removed = removedItems.map { it.mediaId }
+        val removed = items.subList(fromIndex, toIndex).map { it.mediaId }
         items.subList(fromIndex, toIndex).clear()
-        pinnedNextItems.removeAll(removedItems.toSet())
         index = when {
             items.isEmpty() -> -1
             oldIndex >= toIndex -> oldIndex - (toIndex - fromIndex)
@@ -1231,16 +1306,10 @@ class AvPlayerAdapter internal constructor(
         }
         rebuildOrder(); timeline()
     }
-    override fun moveShuffledItem(fromShuffledIndex: Int, toShuffledIndex: Int) = mutate {
-        if (!shuffleModeEnabled || fromShuffledIndex !in order.indices || toShuffledIndex !in order.indices) return@mutate
-        order.add(toShuffledIndex, order.removeAt(fromShuffledIndex))
-        items.getOrNull(order[toShuffledIndex])?.let { moved ->
-            if (toShuffledIndex == order.indexOf(index) + 1) pinnedNextItems.add(moved) else pinnedNextItems.remove(moved)
-        }
-        timeline()
-    }
     override fun clearMediaItems() = mutate {
-        stop(); items.clear(); order.clear(); pinnedNextItems.clear(); index = -1; timeline()
+        items.clear(); order.clear(); index = -1
+        stop()
+        timeline()
         listeners.toList().forEach { it.onMediaItemTransition(null, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) }
     }
     override fun replaceMediaItem(index: Int, mediaItem: GenericMediaItem) = mutate {
@@ -1296,11 +1365,22 @@ class AvPlayerAdapter internal constructor(
     override fun hasNextMediaItem() = index in items.indices && (order.indexOf(index) < order.lastIndex || repeatMode == PlayerConstants.REPEAT_MODE_ALL)
     override fun hasPreviousMediaItem() = order.indexOf(index) > 0 || (items.isNotEmpty() && repeatMode == PlayerConstants.REPEAT_MODE_ALL)
     override var shuffleModeEnabled = false
-        set(value) { mutate { field = value; rebuildOrder(); listeners.toList().forEach { it.onShuffleModeEnabledChanged(value, getCurrentMediaTimeLine()) } } }
+        set(value) {
+            mutate {
+                if (field == value) return@mutate
+                if (fadingDeck == null) abortCrossfade()
+                field = value
+                rebuildOrder()
+                settleQueue()
+                listeners.toList().forEach { it.onShuffleModeEnabledChanged(value, getCurrentMediaTimeLine()) }
+            }
+        }
     override var repeatMode = PlayerConstants.REPEAT_MODE_OFF
         set(value) { mutate { field = value; listeners.toList().forEach { it.onRepeatModeChanged(value) } } }
-    override var playWhenReady = false
-        set(value) { mutate { field = value; applyPlayback() } }
+    private var internalPlayWhenReady = false
+    override var playWhenReady: Boolean
+        get() = internalPlayWhenReady
+        set(value) { mutate { internalPlayWhenReady = value; applyPlayback() } }
 
     /** Songs: the decks' time-pitch units. Video: AVPlayer's rate (pitch kept by the spectral algorithm), pitch in the tap. */
     override var playbackParameters = GenericPlaybackParameters.DEFAULT
@@ -1336,6 +1416,14 @@ class AvPlayerAdapter internal constructor(
         val analysis = cache.analysisOf(mediaId)
         if (analysis == null) requestAnalysis(mediaId)
         return analysis?.bass?.pulseAt(positionMs) ?: 0f
+    }
+
+    /** What the engine has decoded, or for a track AVPlayer plays its whole file once that is analysed. */
+    override fun musicLevels(mediaId: String, positionMs: Long): FloatArray? {
+        heardLevels.at(mediaId, positionMs)?.let { return it }
+        val analysis = cache.analysisOf(mediaId)
+        if (analysis == null) requestAnalysis(mediaId)
+        return analysis?.levels?.at(positionMs)
     }
 
     override suspend fun loadWaveform(mediaId: String, onProgress: (FloatArray) -> Unit): FloatArray? {

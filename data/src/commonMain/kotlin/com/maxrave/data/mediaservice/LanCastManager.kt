@@ -83,14 +83,18 @@ internal class LanCastManager(
         discoveryJob =
             scope.launch {
                 while (isActive) {
-                    val found = LanDiscovery.scan()
-                    // A connected receiver stays listed even if it missed this round's answer.
-                    val connected = session?.renderer?.id
-                    receivers = found.associateBy { it.id } + receivers.filterKeys { it == connected }
-                    publishDevices()
+                    look()
                     delay(REFRESH_MS)
                 }
             }
+    }
+
+    override suspend fun look() {
+        val found = LanDiscovery.scan()
+        // A connected receiver stays listed even if it missed this round's answer.
+        val connected = session?.renderer?.id
+        receivers = found.associateBy { it.id } + receivers.filterKeys { it == connected }
+        publishDevices()
     }
 
     override fun stopDiscovery() {

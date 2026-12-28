@@ -29,7 +29,6 @@ import com.maxrave.domain.data.model.browse.playlist.PlaylistState
 import com.maxrave.domain.utils.FilterState
 import com.maxrave.domain.utils.LocalResource
 import kotlinx.coroutines.flow.Flow
-import kotlinx.datetime.LocalDateTime
 
 interface LocalPlaylistRepository {
     fun getLocalPlaylist(id: Long): Flow<LocalResource<LocalPlaylistEntity?>>
@@ -59,20 +58,26 @@ interface LocalPlaylistRepository {
         rowIds: List<Int>,
     ): Flow<List<PairSongLocalPlaylist>?>
 
-    /** Every row of the playlist, one per copy of a song, in playlist order. */
-    suspend fun getPlaylistRows(playlistId: Long): List<PairSongLocalPlaylist>
-
-    fun getPlaylistPairSongByOffset(
+    /** Every row of the playlist, one per copy of a song, in [filterState]'s order. */
+    suspend fun getPlaylistRows(
         playlistId: Long,
-        offset: Int,
-        filterState: FilterState,
-    ): Flow<List<PairSongLocalPlaylist>?>
+        filterState: FilterState = FilterState.CustomOrder,
+    ): List<PairSongLocalPlaylist>
 
-    fun getPlaylistPairSongByTime(
+    /**
+     * Puts the playlist in the order of [rowIds], every one of its rows once.
+     * @return false when they are not, or the playlist is linked to YouTube, and nothing changed
+     */
+    suspend fun setPlaylistOrder(
         playlistId: Long,
-        filterState: FilterState,
-        localDateTime: LocalDateTime,
-    ): Flow<List<PairSongLocalPlaylist>?>
+        rowIds: List<Int>,
+    ): Boolean
+
+    /** Deletes the playlist only while [title] is its name to the letter; false when it is not, or it is gone. */
+    suspend fun deleteLocalPlaylistNamed(
+        id: Long,
+        title: String,
+    ): Boolean
 
     fun getPlaylistPairOfSong(
         playlistId: Long,

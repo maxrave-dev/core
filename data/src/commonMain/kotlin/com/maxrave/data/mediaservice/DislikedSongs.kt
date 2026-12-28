@@ -22,6 +22,7 @@ package com.maxrave.data.mediaservice
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.browse.album.Track
+import com.maxrave.domain.data.model.mediaService.QueueSource
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.utils.YouTubeLikeStatus
 import kotlin.concurrent.Volatile
@@ -109,15 +110,18 @@ internal class DislikedSongs(
         queueSize: Int,
     ): Boolean {
         // YouTube's answer can land after the player moved on, while the row of the track before is still watched.
-        if (player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO) != song.videoId) return false
+        val current = player.currentMediaItem ?: return false
+        if (current.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO) != song.videoId) return false
         if (song.likeStatus != YouTubeLikeStatus.DISLIKE.name || song.videoId == chosenVideoId) {
             leftInARow = 0
             return false
         }
-        if (!isUnwanted(song) || leftVideoId == song.videoId || leftInARow >= queueSize) return false
+        if (!isUnwanted(song) || leftVideoId == song.videoId) return false
+        val counts = current.queueSource != QueueSource.QUEUED
+        if (counts && leftInARow >= queueSize) return false
         leftVideoId = song.videoId
         if (startedAt.elapsedNow() < UNHEARD) unheardVideoId = song.videoId
-        leftInARow++
+        if (counts) leftInARow++
         return true
     }
 }

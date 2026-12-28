@@ -109,27 +109,6 @@ class ExoPlayerAdapter(
         notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
     }
 
-    override fun addMediaItem(
-        index: Int,
-        mediaItem: GenericMediaItem,
-    ) {
-        exoPlayer.addMediaItem(index, mediaItem.toMedia3MediaItem())
-        val currentIndexBeforeInsert = currentMediaItemIndex
-        // Update shuffle order if enabled
-        if (shuffleModeEnabled) {
-            // Check if this is "play next" (inserting right after current playing song)
-            if (currentIndexBeforeInsert >= 0 && index == currentIndexBeforeInsert + 1) {
-                // This is "play next" - insert into shuffle order right after current song
-                val currentShufflePos = shuffleIndices.getOrNull(currentIndexBeforeInsert) ?: 0
-                insertIntoShuffleOrder(index, currentShufflePos)
-            } else {
-                // Not "play next" - recreate entire shuffle order
-                createShuffleOrder()
-            }
-        }
-        notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
-    }
-
     override fun removeMediaItem(index: Int) {
         exoPlayer.removeMediaItem(index)
         if (shuffleModeEnabled) {
@@ -485,45 +464,6 @@ class ExoPlayerAdapter(
         shuffleOrder.clear()
         exoPlayer.shuffleOrder.cloneAndClear()
         Logger.d(TAG, "Cleared shuffle order")
-    }
-
-    /**
-     * Insert item into shuffle order at specific position
-     * Used for "play next" functionality when shuffle is enabled
-     *
-     * @param insertedOriginalIndex The index in the original playlist where item was inserted
-     * @param afterShufflePos The shuffle position after which to insert (typically current song's position)
-     */
-    private fun insertIntoShuffleOrder(
-        insertedOriginalIndex: Int,
-        afterShufflePos: Int,
-    ) {
-        if (mediaItemCount == 0 || insertedOriginalIndex !in 0..<mediaItemCount) {
-            return
-        }
-
-        // Step 1: Adjust all existing shuffle order indices that are >= insertedOriginalIndex
-        // (because we inserted a new item, all indices after it shift up by 1)
-        for (i in shuffleOrder.indices) {
-            if (shuffleOrder[i] >= insertedOriginalIndex) {
-                shuffleOrder[i]++
-            }
-        }
-
-        // Step 2: Insert the new item right after the specified shuffle position
-        val insertPos = (afterShufflePos + 1).coerceIn(0, shuffleOrder.size)
-        shuffleOrder.add(insertPos, insertedOriginalIndex)
-
-        // Step 3: Rebuild the reverse mapping
-        shuffleIndices.clear()
-        shuffleIndices.addAll(List(mediaItemCount) { 0 })
-        shuffleOrder.forEachIndexed { shuffledPos, origIndex ->
-            if (origIndex < shuffleIndices.size) {
-                shuffleIndices[origIndex] = shuffledPos
-            }
-        }
-        exoPlayer.shuffleOrder = BetterShuffleOrder(shuffleOrder.toIntArray())
-        Logger.d(TAG, "Inserted index $insertedOriginalIndex into shuffle at position $insertPos (after shuffle pos $afterShufflePos)")
     }
 
     private fun moveShuffleOrder(

@@ -23,11 +23,14 @@ import com.maxrave.data.db.datasource.AnalyticsDatasource
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.async
+import com.maxrave.domain.data.model.analytics.ListeningSession
 import com.maxrave.domain.data.model.analytics.listeningSessions
+import com.maxrave.domain.data.model.analytics.sessionsOf
 import com.maxrave.domain.data.model.analytics.GenreStats
 import com.maxrave.domain.data.entities.analytics.query.ArtistListening
 import com.maxrave.data.genre.SongGenreFetcher
 import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
+import com.maxrave.domain.data.entities.analytics.query.SongPlaySample
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedAlbum
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtist
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtistTime
@@ -238,6 +241,19 @@ internal class AnalyticsRepositoryImpl(
             )
         }.flowOn(Dispatchers.IO)
 
+    override suspend fun getPlays(
+        startTimestamp: LocalDateTime,
+        endTimestamp: LocalDateTime,
+    ): List<SongPlaySample> = withContext(Dispatchers.IO) { analyticsDatasource.getSongPlaysInRange(startTimestamp, endTimestamp) }
+
+    override suspend fun getListeningSessions(
+        startTimestamp: LocalDateTime,
+        endTimestamp: LocalDateTime,
+    ): List<ListeningSession> =
+        withContext(Dispatchers.IO) {
+            sessionsOf(analyticsDatasource.getSongPlaysInRange(startTimestamp, endTimestamp)).asReversed()
+        }
+
     override suspend fun getListeningYear(year: Int): ListeningYear =
         withContext(Dispatchers.IO) {
             val start = LocalDate(year, 1, 1).atTime(0, 0)
@@ -297,6 +313,8 @@ internal class AnalyticsRepositoryImpl(
                 sessions = sessions.count,
                 longestSessionSeconds = sessions.longestSeconds,
                 longestSessionDay = sessions.longestDay,
+                longestSessionFirstPlay = sessions.longestFirstPlay,
+                longestSessionLastPlay = sessions.longestLastPlay,
                 fingerprint =
                     fingerprintOf(
                         dailyCounts = perDay.values.toList(),

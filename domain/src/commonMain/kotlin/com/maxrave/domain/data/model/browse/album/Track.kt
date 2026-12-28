@@ -19,6 +19,7 @@
 
 package com.maxrave.domain.data.model.browse.album
 
+import com.maxrave.domain.data.model.mediaService.QueueSource
 import com.maxrave.domain.data.model.searchResult.songs.Album
 import com.maxrave.domain.data.model.searchResult.songs.Artist
 import com.maxrave.domain.data.model.searchResult.songs.FeedbackTokens
@@ -48,4 +49,8 @@ data class Track(
      * up with view counts. Defaulted so existing persisted queue JSON still decodes.
      */
     val views: String? = null,
+    /** How it got into the queue; [QueueSource.CONTEXT] outside one. */
+    val queueSource: QueueSource = QueueSource.CONTEXT,
+    /** The queue row it stands in, 0 outside a queue. */
+    val rowId: Long = 0L,
 )

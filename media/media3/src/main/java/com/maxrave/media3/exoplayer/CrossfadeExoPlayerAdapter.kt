@@ -58,8 +58,11 @@ import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.data.player.PlayerError
 import com.maxrave.domain.extension.isVideo
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.mediaservice.handler.QueueRules
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
+import com.maxrave.domain.mediaservice.player.QueueEdit
+import com.maxrave.domain.mediaservice.player.QueueState
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.logger.Logger
 import com.maxrave.media3.audio.BiquadFilter
@@ -81,13 +84,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.Collections
-import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
 import kotlin.math.abs
@@ -96,7 +98,6 @@ import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.random.Random
 import kotlin.time.TimeSource
 
 private const val TAG = "CrossfadeExoPlayerAdapter"
@@ -452,6 +453,11 @@ internal class CrossfadeExoPlayerAdapter(
         positionMs: Long,
     ): Float = waveformReader.bassPulse(mediaId, positionMs)
 
+    override fun musicLevels(
+        mediaId: String,
+        positionMs: Long,
+    ): FloatArray? = waveformReader.musicLevels(mediaId, positionMs)
+
     override fun refreshAudioOutputs() = outputRouter.refresh()
 
     private fun applyPreferredAudioDevice(device: AudioDeviceInfo?) {
@@ -512,9 +518,8 @@ internal class CrossfadeExoPlayerAdapter(
     @Volatile
     private var secondaryPlayerFilter: CrossfadeFilterAudioProcessor? = null
 
-    /** Index we're crossfading from; used when cancelling to revert localCurrentMediaItemIndex. */
-    @Volatile
-    private var crossfadeFromIndex = -1
+    private var crossfadeFrom: GenericMediaItem? = null
+    private var fadeTarget: GenericMediaItem? = null
 
     // ========== Retry on Source Error ==========
     // Track retry attempts per media item to avoid infinite retry loops
@@ -539,10 +544,15 @@ internal class CrossfadeExoPlayerAdapter(
      * Update crossfade state and notify listeners when it changes.
      */
     private fun setCrossfading(value: Boolean) {
-        if (isCrossfading != value) {
-            isCrossfading = value
-            listeners.forEach { it.onCrossfadeStateChanged(value) }
+        val changed = isCrossfading != value
+        isCrossfading = value
+        if (!value) {
+            fadeTarget = null
+            val left = crossfadeFrom
+            crossfadeFrom = null
+            settleQueue(left)
         }
+        if (changed) listeners.forEach { it.onCrossfadeStateChanged(value) }
     }
 
     // ========== Playlist Management ==========
@@ -553,14 +563,6 @@ internal class CrossfadeExoPlayerAdapter(
     // Shuffle management
     private var shuffleIndices = mutableListOf<Int>()
     private var shuffleOrder = mutableListOf<Int>()
-
-    /**
-     * Tracks that keep their place right after the current one when a track is appended under
-     * shuffle: one put there with Play next, and the one a crossfade has picked. Held by identity,
-     * since a queue can hold the same song twice.
-     */
-    private val pinnedNextItems: MutableSet<GenericMediaItem> =
-        Collections.synchronizedSet(Collections.newSetFromMap(IdentityHashMap<GenericMediaItem, Boolean>()))
 
     // Loading management
     private var currentLoadJob: Job? = null
@@ -668,9 +670,10 @@ internal class CrossfadeExoPlayerAdapter(
     internal fun notifyRemoteTransition(playlistIndex: Int) {
         if (!isCastActive || playlistIndex !in playlist.indices) return
         if (playlistIndex == localCurrentMediaItemIndex) return
-        localCurrentMediaItemIndex = playlistIndex
-        unpinCurrent()
+        val left = currentMediaItem
         val item = playlist[playlistIndex]
+        localCurrentMediaItemIndex = playlistIndex
+        settleQueue(left)
         listeners.forEach {
             it.onMediaItemTransition(item, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO)
         }
@@ -883,8 +886,8 @@ internal class CrossfadeExoPlayerAdapter(
                 // Direction 1: pausing during a crossfade stays on A+1 (the track the UI already
                 // shows) and freezes it in place via the when(internalState) block below — it does
                 // NOT jump back to A.
-                if (isCrossfading) {
-                    Logger.d(TAG, "Pause: committing incoming (A+1) and pausing in place")
+                if (isCrossfading || fadeTarget != null) {
+                    Logger.d(TAG, "Pause: ending crossfade before pausing")
                     commitIncomingAsCurrentInternal()
                 }
 
@@ -954,8 +957,8 @@ internal class CrossfadeExoPlayerAdapter(
             // track the UI shows and the one position updates are read from during a crossfade.
             // Without this the seek lands on the *outgoing* track while the crossfade carries on,
             // so the old song keeps playing underneath and the seek appears to do nothing.
-            if (isCrossfading) {
-                Logger.d(TAG, "seekTo: committing incoming (A+1) before seeking")
+            if (isCrossfading || fadeTarget != null) {
+                Logger.d(TAG, "seekTo: ending crossfade before seeking")
                 commitIncomingAsCurrentInternal()
             }
             currentPlayer?.let { player ->
@@ -972,32 +975,41 @@ internal class CrossfadeExoPlayerAdapter(
         mediaItemIndex: Int,
         positionMs: Long,
     ) {
-        if (mediaItemIndex !in playlist.indices) return
+        val rowId = playlist.getOrNull(mediaItemIndex)?.rowId ?: return
+        coroutineScope.launch { jumpTo(rowId, positionMs, tapped = false) }
+    }
 
-        coroutineScope.launch {
-            val shouldPlay = internalPlayWhenReady
+    override fun playRow(rowId: Long) {
+        coroutineScope.launch { jumpTo(rowId, 0, tapped = true) }
+    }
 
-            // Cancel any ongoing crossfade
-            if (isCrossfading) {
-                Logger.d(TAG, "seekTo: Cancelling crossfade")
-                crossfadeJob?.cancel()
-                crossfadeJob = null
-                currentPlayerFilter?.enabled = false
-                secondaryPlayerFilter?.enabled = false
-                secondaryPlayer?.release()
-                secondaryPlayer = null
-                secondaryPlayerFilter = null
-                setCrossfading(false)
+    private fun jumpTo(rowId: Long, positionMs: Long, tapped: Boolean) {
+        if (indexOfRow(rowId) < 0) return
+        if (isCrossfading || fadeTarget != null) {
+            val wasAudible = crossfadeFrom != null
+            commitIncomingAsCurrentInternal()
+            if (indexOfRow(rowId) < 0) {
+                if (wasAudible) startPositionUpdates()
+                return
             }
-
-            // Cancel any ongoing load
-            currentLoadJob?.cancel()
-
-            // Load the new track
-            localCurrentMediaItemIndex = mediaItemIndex
-            unpinCurrent()
-            loadAndPlayTrackInternal(mediaItemIndex, positionMs, shouldPlay)
         }
+        goTo(rowId, positionMs, tapped)
+    }
+
+    private fun goTo(rowId: Long, positionMs: Long, tapped: Boolean) {
+        val target = indexOfRow(rowId)
+        if (target < 0) return
+        val left = currentMediaItem
+        val rewritten = tapped && left?.rowId != rowId
+        if (rewritten) {
+            if (!applyEdit(playRowId = rowId) { QueueRules.play(it.rows, it.current, rowId) }) return
+        } else {
+            localCurrentMediaItemIndex = target
+        }
+        if (tapped) internalPlayWhenReady = true
+        currentLoadJob?.cancel()
+        if (!settleQueue(left) && rewritten) notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
+        loadAndPlayTrackInternal(localCurrentMediaItemIndex, positionMs, internalPlayWhenReady)
     }
 
     override fun seekBack() {
@@ -1013,11 +1025,10 @@ internal class CrossfadeExoPlayerAdapter(
 
     override fun seekToNext() {
         coroutineScope.launch {
-            // During crossfade A→A+1, "next" commits A+1 as current (Direction 1: the UI already
-            // shows A+1) and then advances to A+2. Outside crossfade it advances normally.
-            val wasCrossfading = isCrossfading
-            if (wasCrossfading) {
-                Logger.d(TAG, "seekToNext: committing incoming (A+1), then advancing to A+2")
+            // A running fade has advanced to A+1; a prepared one has not.
+            val wasCrossfading = crossfadeFrom != null
+            if (isCrossfading || fadeTarget != null) {
+                Logger.d(TAG, "seekToNext: ending crossfade before finding the next track")
                 commitIncomingAsCurrentInternal()
             }
             if (hasNextMediaItem()) {
@@ -1033,8 +1044,8 @@ internal class CrossfadeExoPlayerAdapter(
         coroutineScope.launch {
             // During a crossfade, commit the incoming track (A+1) as current FIRST, so the
             // 3-second rule below evaluates against A+1's position/index (Direction 1).
-            if (isCrossfading) {
-                Logger.d(TAG, "seekToPrevious: committing incoming (A+1) first")
+            if (isCrossfading || fadeTarget != null) {
+                Logger.d(TAG, "seekToPrevious: ending crossfade before finding the previous track")
                 commitIncomingAsCurrentInternal()
             }
 
@@ -1061,8 +1072,8 @@ internal class CrossfadeExoPlayerAdapter(
     override fun seekToPreviousMediaItem() {
         coroutineScope.launch {
             // Mirror seekToPrevious(): commit the incoming track (A+1) as current first.
-            if (isCrossfading) {
-                Logger.d(TAG, "seekToPreviousMediaItem: committing incoming (A+1) first")
+            if (isCrossfading || fadeTarget != null) {
+                Logger.d(TAG, "seekToPreviousMediaItem: ending crossfade before finding the previous track")
                 commitIncomingAsCurrentInternal()
             }
 
@@ -1145,41 +1156,6 @@ internal class CrossfadeExoPlayerAdapter(
         }
     }
 
-    override fun addMediaItem(
-        index: Int,
-        mediaItem: GenericMediaItem,
-    ) {
-        if (index in 0..playlist.size) {
-            val currentIndexBeforeInsert = localCurrentMediaItemIndex
-
-            playlist.add(index, mediaItem)
-
-            // Adjust current index if needed
-            if (index <= localCurrentMediaItemIndex) {
-                localCurrentMediaItemIndex++
-            }
-            pointAtFirstItemIfUnset()
-
-            // Update shuffle order if enabled
-            if (internalShuffleModeEnabled) {
-                if (currentIndexBeforeInsert >= 0 && index == currentIndexBeforeInsert + 1) {
-                    val currentShufflePos = shuffleIndices.getOrNull(currentIndexBeforeInsert) ?: 0
-                    insertIntoShuffleOrder(index, currentShufflePos)
-                    pinnedNextItems.add(mediaItem)
-                } else {
-                    createShuffleOrder()
-                }
-            }
-
-            notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
-
-            // Same as the append above: under shuffle the insert may reorder what Next plays.
-            if (internalShuffleModeEnabled || index - 1 - currentMediaItemIndex <= maxPrecacheCount) {
-                coroutineScope.launch { triggerPrecachingInternal() }
-            }
-        }
-    }
-
     override fun removeMediaItem(index: Int) {
         coroutineScope.launch {
             // Bounds checked INSIDE the launch, on the same queue as removeAt: a removal queued
@@ -1193,7 +1169,6 @@ internal class CrossfadeExoPlayerAdapter(
             // Rebuilding it here (createShuffleOrder) reshuffled the whole queue every time one track
             // was removed with shuffle on.
             if (internalShuffleModeEnabled) removeFromShuffleOrder(index)
-            pinnedNextItems.remove(track)
 
             // Remove from precache
             precachedPlayers.remove(track.mediaId)?.let { cached ->
@@ -1215,7 +1190,6 @@ internal class CrossfadeExoPlayerAdapter(
                     } else if (localCurrentMediaItemIndex >= playlist.size) {
                         localCurrentMediaItemIndex = playlist.size - 1
                     }
-                    unpinCurrent()
                     if (localCurrentMediaItemIndex >= 0) {
                         loadAndPlayTrackInternal(localCurrentMediaItemIndex, 0, internalPlayWhenReady)
                     } else {
@@ -1256,14 +1230,10 @@ internal class CrossfadeExoPlayerAdapter(
                     toIndex <= fromIndex ||
                     toIndex > playlist.size ||
                     toIndex > localCurrentMediaItemIndex ||
-                    // crossfadeFromIndex is a position in this same playlist and is NOT shifted here;
-                    // a cancelled fade would revert to a track ~toIndex positions away.
                     isCrossfading ||
                     // With shuffle on, the tracks before the current one in this unshuffled list are
                     // not the played ones — they are part of what is still to come.
                     internalShuffleModeEnabled ||
-                    // The receiver's queue window is mapped by absolute playlist positions
-                    // (CastHandoffManager.remoteToPlaylist); shifting them sends it the wrong tracks.
                     isCastActive
             if (refused) {
                 onRemoved(emptyList())
@@ -1329,34 +1299,50 @@ internal class CrossfadeExoPlayerAdapter(
         }
     }
 
-    override fun moveShuffledItem(
-        fromShuffledIndex: Int,
-        toShuffledIndex: Int,
-    ) {
+    internal fun indexOfRow(rowId: Long): Int = playlist.indexOfFirst { it.rowId == rowId }
+
+    private fun applyEdit(playRowId: Long? = null, edit: (QueueState) -> QueueEdit?): Boolean {
+        val current = currentMediaItem ?: return false
+        val anchor = fadeTarget ?: current
+        val rows = getCurrentMediaTimeLine()
+        val at = rows.indexOfFirst { it.rowId == anchor.rowId }
+        if (at < 0) return false
+        val original = if (internalShuffleModeEnabled) playlist.toList() else rows
+        val state = QueueState(rows, at, setOfNotNull(current.rowId, crossfadeFrom?.rowId), original, internalShuffleModeEnabled)
+        val edited = edit(state) ?: return false
+        val placed = QueueRules.place(original, edited, playRowId ?: anchor.rowId, state.isShuffled) ?: return false
+        val playing = if (playRowId != null) placed.current else placed.playlist.indexOfFirst { it.rowId == current.rowId }
+        if (playing < 0) return false
+
+        playlist.clear()
+        playlist.addAll(placed.playlist)
+        shuffleOrder.clear()
+        shuffleOrder.addAll(placed.order)
+        rebuildShuffleIndices()
+        localCurrentMediaItemIndex = playing
+        return true
+    }
+
+    override fun editQueue(edit: (QueueState) -> QueueEdit?, onDone: (Boolean) -> Unit) {
+        var answered = false
         coroutineScope.launch {
-            // Same reason as removeMediaItem (issue #2156): checked against the order as it is now.
-            if (!internalShuffleModeEnabled) return@launch
-            if (fromShuffledIndex !in shuffleOrder.indices || toShuffledIndex !in shuffleOrder.indices) return@launch
-            // Only the play order moves. Playlist indices stay where they were, and with them the
-            // current index and the position a running crossfade would revert to.
-            shuffleOrder.add(toShuffledIndex, shuffleOrder.removeAt(fromShuffledIndex))
-            rebuildShuffleIndices()
-            // Put right after the current track (Move to play next, or a drag), it keeps that slot
-            // the way a Play next track does; moved anywhere else, it no longer holds one.
-            playlist.getOrNull(shuffleOrder[toShuffledIndex])?.let { moved ->
-                if (toShuffledIndex == (shuffleIndices.getOrNull(localCurrentMediaItemIndex) ?: -1) + 1) {
-                    pinnedNextItems.add(moved)
-                } else {
-                    pinnedNextItems.remove(moved)
-                }
+            val edited = applyEdit(edit = edit)
+            answered = true
+            onDone(edited)
+            if (edited) {
+                notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
+                triggerPrecachingInternal()
             }
-
-            notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
-
-            // What plays next may have changed.
-            clearPrecacheExceptCurrentInternal()
-            triggerPrecachingInternal()
+        }.invokeOnCompletion {
+            if (!answered) onDone(false)
         }
+    }
+
+    private fun settleQueue(left: GenericMediaItem? = null): Boolean {
+        if (crossfadeFrom != null) return false
+        val edited = applyEdit { QueueRules.settle(it.rows, it.current, setOfNotNull(left?.rowId)) }
+        if (edited) notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
+        return edited
     }
 
     override fun clearMediaItems() {
@@ -1581,9 +1567,10 @@ internal class CrossfadeExoPlayerAdapter(
                 clearShuffleOrder()
             }
 
+            val settled = settleQueue()
             val mediaItemList = getShuffledMediaItemList()
             listeners.forEach { it.onShuffleModeEnabledChanged(value, mediaItemList) }
-            notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
+            if (!settled) notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
 
             Logger.d(TAG, "Shuffle mode ${if (value) "enabled" else "disabled"}")
         }
@@ -1727,6 +1714,8 @@ internal class CrossfadeExoPlayerAdapter(
         secondaryPlayerFilter = null
         currentPlayerFilter = null
         isCrossfading = false
+        fadeTarget = null
+        crossfadeFrom = null
 
         abandonAudioFocusInternal()
         coroutineScope.cancel()
@@ -1916,6 +1905,9 @@ internal class CrossfadeExoPlayerAdapter(
                     stopPositionUpdates()
                     crossfadeJob?.cancel()
                     crossfadeJob = null
+                    secondaryPlayer?.let { cleanupPlayerInternal(it) }
+                    secondaryPlayer = null
+                    secondaryPlayerFilter = null
                     setCrossfading(false)
 
                     // 2. Save old player reference
@@ -2247,6 +2239,9 @@ internal class CrossfadeExoPlayerAdapter(
         // Cancel any ongoing crossfade
         crossfadeJob?.cancel()
         crossfadeJob = null
+        secondaryPlayer?.let { cleanupPlayerInternal(it) }
+        secondaryPlayer = null
+        secondaryPlayerFilter = null
         setCrossfading(false)
 
         currentPlayer?.let { cleanupPlayerInternal(it) }
@@ -2271,6 +2266,13 @@ internal class CrossfadeExoPlayerAdapter(
     private fun commitIncomingAsCurrentInternal() {
         crossfadeJob?.cancel()
         crossfadeJob = null
+        if (crossfadeFrom == null) {
+            secondaryPlayer?.let { cleanupPlayerInternal(it) }
+            secondaryPlayer = null
+            secondaryPlayerFilter = null
+            setCrossfading(false)
+            return
+        }
         stopPositionUpdates()
 
         // Release the outgoing player (A). Do NOT remove listeners — the active listener
@@ -2291,7 +2293,6 @@ internal class CrossfadeExoPlayerAdapter(
         currentPlayer?.skipSilenceEnabled = internalSkipSilence
 
         setCrossfading(false)
-        crossfadeFromIndex = -1
     }
 
     // ========== Internal: Track End ==========
@@ -2416,16 +2417,15 @@ internal class CrossfadeExoPlayerAdapter(
      * event is then ignored (no listener to fire).
      */
     private fun triggerCrossfadeTransition(nextIndex: Int) {
-        if (nextIndex !in playlist.indices || isCrossfading || isCastActive) return
-
-        // Pinned now, not inside the launch: the target is already chosen, and an append that runs
-        // before the fade makes it current must not take its slot.
-        if (internalShuffleModeEnabled) pinnedNextItems.add(playlist[nextIndex])
+        if (isCrossfading || fadeTarget != null || isCastActive) return
+        val nextMediaItem = playlist.getOrNull(nextIndex) ?: return
+        val rowId = nextMediaItem.rowId
+        fadeTarget = nextMediaItem
 
         coroutineScope.launch {
+            if (fadeTarget?.rowId != rowId) return@launch
             try {
                 setCrossfading(true)
-                val nextMediaItem = playlist[nextIndex]
                 val nextVideoId = nextMediaItem.mediaId
 
                 Logger.d(TAG, "Starting crossfade to track $nextIndex")
@@ -2462,9 +2462,28 @@ internal class CrossfadeExoPlayerAdapter(
                     nextPlayer.prepare()
                 }
 
-                // Setup secondary player
                 secondaryPlayer = nextPlayer
                 secondaryPlayerFilter = nextFilter
+
+                val currentVideoId = currentMediaItem?.mediaId.orEmpty()
+                if (isAutoMode) {
+                    loadAudioMetaIfNeeded(currentVideoId)
+                    loadAudioMetaIfNeeded(nextVideoId)
+                }
+                ensureActive()
+                // A new preparation can pick the same row after this player's been released.
+                if (fadeTarget?.rowId != rowId || secondaryPlayer !== nextPlayer) return@launch
+                val incomingIndex = indexOfRow(rowId)
+                if (incomingIndex < 0) {
+                    commitIncomingAsCurrentInternal()
+                    return@launch
+                }
+                nextPlayer.playerError?.let { throw it }
+                val incomingItem = playlist[incomingIndex]
+                crossfadeFrom = currentMediaItem
+                fadeTarget = null
+                localCurrentMediaItemIndex = incomingIndex
+
                 // *** KEY: Move our custom listener from current to next player ***
                 setupPlayerListenerInternal(nextPlayer)
                 // Playback parameters applied below after AutoMix ratios are calculated
@@ -2491,14 +2510,6 @@ internal class CrossfadeExoPlayerAdapter(
                 //    This explicitly notifies MediaSession about the new track metadata.
                 forwardingPlayer.notifyMediaItemChanged()
 
-                // Capture current video ID BEFORE advancing localCurrentMediaItemIndex
-                val currentVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId ?: ""
-
-                // Lazily load AutoMix metadata from NewFormatEntity if not in cache
-                if (isAutoMode) {
-                    loadAudioMetaIfNeeded(currentVideoId)
-                    loadAudioMetaIfNeeded(nextVideoId)
-                }
                 val resolvedConfigDurationMs =
                     if (plan != null) {
                         plan.durationMs.toInt()
@@ -2515,20 +2526,15 @@ internal class CrossfadeExoPlayerAdapter(
                 nextPlayer.playbackParameters =
                     PlaybackParameters(internalPlaybackSpeed, internalPlaybackPitch)
 
-                // Update now playing IMMEDIATELY (store from-index for cancel scenarios)
-                crossfadeFromIndex = localCurrentMediaItemIndex
-                localCurrentMediaItemIndex = nextIndex
-                unpinCurrent()
-
                 // Notify our custom listeners IMMEDIATELY (UI updates to new track)
                 listeners.forEach {
                     it.onMediaItemTransition(
-                        nextMediaItem,
+                        incomingItem,
                         PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO,
                     )
                 }
 
-                Logger.d(TAG, "Now playing updated to track $nextIndex during crossfade")
+                Logger.d(TAG, "Now playing updated to track $incomingIndex during crossfade")
 
                 // Calculate effective crossfade duration based on ACTUAL remaining time.
                 // If the secondary player wasn't precached, URL resolution + buffering may
@@ -2557,13 +2563,13 @@ internal class CrossfadeExoPlayerAdapter(
                 )
 
                 // Perform crossfade animation with effective duration and AutoMix parameters
-                performCrossfade(nextIndex, nextPlayer, effectiveCrossfadeDurationMs, bpmSpeedRatio, keyPitchRatio)
+                performCrossfade(nextPlayer, effectiveCrossfadeDurationMs, bpmSpeedRatio, keyPitchRatio)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
+                if (fadeTarget?.rowId != rowId && (!isCrossfading || currentMediaItem?.rowId != rowId)) return@launch
                 Logger.e(TAG, "Crossfade error: ${e.message}", e)
+                goTo(rowId, 0, tapped = false)
                 setCrossfading(false)
-                // Fallback to normal transition
-                seekTo(nextIndex, 0)
             }
         }
     }
@@ -2608,7 +2614,6 @@ internal class CrossfadeExoPlayerAdapter(
      *   Ramps from this value to 1.0 during crossfade.
      */
     private suspend fun performCrossfade(
-        nextIndex: Int,
         nextPlayer: ExoPlayer,
         effectiveDurationMs: Int,
         targetSpeedRatio: Float = 1.0f,
@@ -2735,8 +2740,9 @@ internal class CrossfadeExoPlayerAdapter(
                     }
 
                     // Transition complete
-                    finalizeCrossfade(nextIndex, nextPlayer)
+                    finalizeCrossfade(nextPlayer)
                 } catch (e: CancellationException) {
+                    if (secondaryPlayer !== nextPlayer) return@launch
                     Logger.d(TAG, "Crossfade cancelled")
                     // Cleanup DJ filters
                     currentPlayerFilter?.enabled = false
@@ -3254,10 +3260,7 @@ internal class CrossfadeExoPlayerAdapter(
      * Finalize crossfade: swap players and cleanup.
      * Mirrors GstreamerPlayerAdapter.finalizeCrossfade()
      */
-    private fun finalizeCrossfade(
-        nextIndex: Int,
-        nextPlayer: ExoPlayer,
-    ) {
+    private fun finalizeCrossfade(nextPlayer: ExoPlayer) {
         Logger.d(TAG, "Crossfade complete, swapping players")
 
         // Cleanup old current player WITHOUT touching listeners
@@ -3297,7 +3300,6 @@ internal class CrossfadeExoPlayerAdapter(
 
         // Reset state
         setCrossfading(false)
-        crossfadeFromIndex = -1
         transitionToState(InternalState.PLAYING)
 
         // Ensure MediaSession notification has correct metadata after crossfade completes.
@@ -3558,109 +3560,33 @@ internal class CrossfadeExoPlayerAdapter(
     // Mirrors GstreamerPlayerAdapter shuffle management exactly
 
     private fun createShuffleOrder() {
-        // A rebuilt order puts no track in any particular place, the pinned ones included.
-        pinnedNextItems.clear()
-        if (playlist.isEmpty()) {
-            shuffleIndices.clear()
-            shuffleOrder.clear()
-            return
-        }
-
-        val indices = playlist.indices.toMutableList()
-
-        val currentIndex = localCurrentMediaItemIndex
-        if (currentIndex in indices) {
-            indices.removeAt(currentIndex)
-        }
-
-        indices.shuffle()
-
-        if (currentIndex in playlist.indices) {
-            indices.add(0, currentIndex)
-        }
-
+        val leading = listOfNotNull(crossfadeFrom, currentMediaItem, fadeTarget)
+            .map { indexOfRow(it.rowId) }
+            .filter { it >= 0 }
+            .distinct()
         shuffleOrder.clear()
-        shuffleOrder.addAll(indices)
-
-        shuffleIndices.clear()
-        shuffleIndices.addAll(List(playlist.size) { 0 })
-        shuffleOrder.forEachIndexed { shuffledPos, originalIndex ->
-            shuffleIndices[originalIndex] = shuffledPos
-        }
-
+        shuffleOrder.addAll(QueueRules.shuffledOrder(playlist, leading))
+        rebuildShuffleIndices()
         Logger.d(TAG, "Created shuffle order: $shuffleOrder")
     }
 
     private fun clearShuffleOrder() {
         shuffleIndices.clear()
         shuffleOrder.clear()
-        pinnedNextItems.clear()
         Logger.d(TAG, "Cleared shuffle order")
     }
 
-    private fun insertIntoShuffleOrder(
-        insertedOriginalIndex: Int,
-        afterShufflePos: Int,
-    ) {
-        if (playlist.isEmpty() || insertedOriginalIndex !in playlist.indices) {
-            return
-        }
-
-        for (i in shuffleOrder.indices) {
-            if (shuffleOrder[i] >= insertedOriginalIndex) {
-                shuffleOrder[i]++
-            }
-        }
-
-        val insertPos = (afterShufflePos + 1).coerceIn(0, shuffleOrder.size)
-        shuffleOrder.add(insertPos, insertedOriginalIndex)
-
-        shuffleIndices.clear()
-        shuffleIndices.addAll(List(playlist.size) { 0 })
-        shuffleOrder.forEachIndexed { shuffledPos, origIndex ->
-            if (origIndex < shuffleIndices.size) {
-                shuffleIndices[origIndex] = shuffledPos
-            }
-        }
-
-        Logger.d(
-            TAG,
-            "Inserted index $insertedOriginalIndex into shuffle at position $insertPos (after shuffle pos $afterShufflePos)",
-        )
-    }
-
-    /**
-     * Gives the track just appended to [playlist] a random place after the current one, leaving
-     * every other track where it was. Rebuilding the order here (createShuffleOrder) reshuffled the
-     * whole queue on every Add to queue and on every track an endless queue appended, and put tracks
-     * already played back in front of the listener.
-     *
-     * The slots right after the current track that hold [pinnedNextItems] are skipped: a Play next
-     * track, and the track a crossfade has picked. The fade chooses its next index first and only
-     * makes it current after loading it, so a track inserted ahead of it meanwhile would end up
-     * behind Now Playing. Every other slot stays open, so a queue built by appends is still a fair
-     * shuffle, its second track included.
-     *
-     * The full rebuild stays as the fallback for an order that no longer covers the playlist. Appends
-     * can run on another thread than the one editing the order, and rebuilding is what used to repair
-     * such an order on the next append.
-     */
     private fun insertAppendedIntoShuffleOrder() {
         val appendedIndex = playlist.lastIndex
         if (!shuffleOrderCovers(appendedIndex)) {
             createShuffleOrder()
             return
         }
-        val orderSize = shuffleOrder.size
-        val currentShufflePos =
-            (shuffleIndices.getOrNull(localCurrentMediaItemIndex) ?: -1).coerceIn(-1, orderSize - 1)
-        var firstOpenPos = currentShufflePos + 1
-        while (firstOpenPos < orderSize) {
-            val item = shuffleOrder.getOrNull(firstOpenPos)?.let { playlist.getOrNull(it) } ?: break
-            if (item !in pinnedNextItems) break
-            firstOpenPos++
-        }
-        insertIntoShuffleOrder(appendedIndex, Random.nextInt(firstOpenPos, orderSize + 1) - 1)
+        val rows = shuffleOrder.map { playlist[it] }
+        val anchor = fadeTarget ?: currentMediaItem
+        val at = rows.indexOfFirst { it.rowId == anchor?.rowId }
+        shuffleOrder.add(QueueRules.appendSlot(rows, at, playlist[appendedIndex]), appendedIndex)
+        rebuildShuffleIndices()
     }
 
     /** Whether [shuffleOrder] is a permutation of the playlist indices `0 until size`. */
@@ -3673,14 +3599,6 @@ internal class CrossfadeExoPlayerAdapter(
             seen[index] = true
         }
         return true
-    }
-
-    /**
-     * Releases the pin of the track that just became current. It has had its turn: still pinned, it
-     * would hold every later append back once the queue wraps around to it again.
-     */
-    private fun unpinCurrent() {
-        playlist.getOrNull(localCurrentMediaItemIndex)?.let { pinnedNextItems.remove(it) }
     }
 
     /**

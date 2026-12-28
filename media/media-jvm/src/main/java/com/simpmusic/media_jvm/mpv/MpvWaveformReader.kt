@@ -22,6 +22,8 @@ package com.simpmusic.media_jvm.mpv
 import com.maxrave.domain.mediaservice.automix.TrackStructure
 import com.maxrave.domain.mediaservice.automix.TrackStructureAnalyzer
 import com.maxrave.domain.mediaservice.player.BassEnvelope
+import com.maxrave.domain.mediaservice.player.MUSIC_LEVELS_PER_SECOND
+import com.maxrave.domain.mediaservice.player.MusicLevels
 import com.maxrave.domain.mediaservice.player.WAVEFORM_BARS_PER_SECOND
 import com.maxrave.domain.mediaservice.player.WaveformProgress
 import com.maxrave.logger.Logger
@@ -36,6 +38,8 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -60,6 +64,7 @@ internal object MpvWaveformReader {
     private const val TAG = "Waveform"
     private const val SAMPLE_RATE = TrackStructureAnalyzer.SAMPLE_RATE
     private val SAMPLES_PER_BAR = (SAMPLE_RATE / WAVEFORM_BARS_PER_SECOND).roundToInt()
+    private const val SAMPLES_PER_SLOT = SAMPLE_RATE / MUSIC_LEVELS_PER_SECOND
 
     // A stream that has not ended in this long is not worth holding a decoder for.
     private const val TIMEOUT_MS = 120_000L
@@ -145,10 +150,34 @@ internal object MpvWaveformReader {
         return BassEnvelope.fromLevels(FloatArray(bytes.size) { (bytes[it].toInt() and 0xFF) / 255f })
     }
 
+    /** How loud the bands of [mediaId] are, kept as `<id>.sound` and measured the way [bass] is. */
+    suspend fun levels(
+        mediaId: String,
+        sourceUrl: suspend () -> String?,
+    ): MusicLevels? =
+        withContext(Dispatchers.IO) {
+            val name = mediaId.replace(UNSAFE_FILE_CHARS, "_")
+            val stored = File(dir, "$name.sound")
+            if (stored.isFile) return@withContext storedLevels(stored)
+            decodeLock.withLock {
+                if (stored.isFile) storedLevels(stored) else measure(mediaId, name, sourceUrl)?.levels
+            }
+        }
+
+    /** The track being decoded, and how loud what is decoded of it is. */
+    @Volatile
+    private var soFar: Pair<String, MusicLevels>? = null
+
+    /** What [levels] will tell of a track whose decode is still under way, as far as that has come. */
+    fun levelsSoFar(mediaId: String): MusicLevels? = soFar?.takeIf { it.first == mediaId }?.second
+
+    private fun storedLevels(stored: File): MusicLevels? = stored.readBytes().takeIf { it.isNotEmpty() }?.let(MusicLevels::fromBytes)
+
     private class Measured(
         val bars: FloatArray,
         val structure: TrackStructure?,
         val bass: BassEnvelope?,
+        val levels: MusicLevels?,
     )
 
     private suspend fun measure(
@@ -166,7 +195,15 @@ internal object MpvWaveformReader {
         try {
             levels.delete()
             pcm.delete()
-            if (!decode(url, levels, pcm) { progress.publish(mediaId, it) }) return null
+            val bandsReader = BandsReader(pcm)
+
+            // Kept apart from the waveform, as the rest below is.
+            fun readBands(written: Boolean) =
+                runCatching { bandsReader.catchUp(written) }
+                    .getOrDefault(ByteArray(0))
+                    .also { if (it.isNotEmpty()) soFar = mediaId to MusicLevels.fromBytes(it) }
+            if (!decode(url, levels, pcm, { readBands(written = false) }) { progress.publish(mediaId, it) }) return null
+            val bands = readBands(written = true)
             val bars = parse(levels)
             if (bars == null) {
                 Logger.w(TAG, "Measured $mediaId but read no levels back")
@@ -181,14 +218,24 @@ internal object MpvWaveformReader {
             // Written even when empty, so a track found unusable is not decoded again for AutoMix.
             File(dir, "$name.mix").writeText(structure?.encode().orEmpty())
             File(dir, "$name.bass").writeBytes(bass?.let(::encodeBass) ?: ByteArray(0))
+            // Read without the lock by whoever finds it there, so it appears whole. A disk that is full costs only the file.
+            val sound = File(dir, "$name.sound.part")
+            runCatching {
+                sound.writeBytes(bands)
+                Files.move(sound.toPath(), File(dir, "$name.sound").toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }.onFailure {
+                Logger.w(TAG, "The levels of $mediaId were not kept: ${it.javaClass.simpleName}")
+                sound.delete()
+            }
             Logger.d(
                 TAG,
                 "AutoMix measured $mediaId: " +
                     (structure?.let { "${it.bpm} BPM, intro ends ${it.introEndMs} ms, last chorus ends ${it.lastChorusEndMs} ms, music ends ${it.musicEndMs} ms" } ?: "nothing usable"),
             )
-            return Measured(bars, structure, bass)
+            return Measured(bars, structure, bass, bands.takeIf { it.isNotEmpty() }?.let(MusicLevels::fromBytes))
         } finally {
             progress.clear(mediaId)
+            soFar = null
             levels.delete()
             pcm.delete()
         }
@@ -198,6 +245,26 @@ internal object MpvWaveformReader {
         BassEnvelope().apply {
             for (index in 0 until samples.size) add(index * 1_000_000L / SAMPLE_RATE, samples[index] / 32768f, SAMPLE_RATE)
         }
+
+    /** Measures the bands of [pcm], also while that is still being written. */
+    private class BandsReader(
+        private val pcm: File,
+    ) {
+        private val levels = MusicLevels()
+        private var read = 0
+
+        /** Reads on from where it stopped, whole slots only until the file is [written], and tells all of it as kept. */
+        fun catchUp(written: Boolean): ByteArray {
+            if (pcm.length() >= 2L) {
+                PcmFile(pcm).use { samples ->
+                    val ready = if (written) samples.size else samples.size - samples.size % SAMPLES_PER_SLOT
+                    for (index in read until ready) levels.add(index * 1_000_000L / SAMPLE_RATE, samples[index] / 32768f, SAMPLE_RATE)
+                    read = maxOf(read, ready)
+                }
+            }
+            return levels.toBytes()
+        }
+    }
 
     /** One byte per slot against the loudest; the pulse only compares slots with each other. */
     private fun encodeBass(bass: BassEnvelope): ByteArray {
@@ -236,11 +303,15 @@ internal object MpvWaveformReader {
         override fun close() = channel.close()
     }
 
-    /** Plays [url] through a silent handle that writes one RMS line per bar to [levels] and the audio to [pcm]. */
+    /**
+     * Plays [url] through a silent handle that writes one RMS line per bar to [levels] and the audio to [pcm].
+     * [onStep] runs every now and then while it does.
+     */
     private suspend fun decode(
         url: String,
         levels: File,
         pcm: File,
+        onStep: () -> Unit,
         onProgress: suspend (FloatArray) -> Unit,
     ): Boolean {
         val lib = MpvLibrary.INSTANCE ?: return false
@@ -284,6 +355,7 @@ internal object MpvWaveformReader {
                 val now = System.currentTimeMillis()
                 if (now >= nextProgressAt) {
                     nextProgressAt = now + 250L
+                    onStep()
                     val length = levels.length()
                     if (length > levelsLength) {
                         levelsLength = length

@@ -32,6 +32,9 @@ interface AlbumRepository {
 
     fun getAlbum(id: String): Flow<AlbumEntity?>
 
+    /** The stored album whose share link names [playlistId] (`OLAK5uy_…`). */
+    suspend fun getAlbumByPlaylist(playlistId: String): AlbumEntity?
+
     fun getAlbumAsFlow(id: String): Flow<AlbumEntity?>
 
     fun getLikedAlbums(): Flow<List<AlbumEntity>>

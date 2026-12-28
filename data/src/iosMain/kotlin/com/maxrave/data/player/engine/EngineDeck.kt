@@ -135,6 +135,7 @@ internal class DeckStream(
  */
 internal class EngineDeck(
     private val settings: IosAudioSettings,
+    private val heard: HeardLevels,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -275,10 +276,11 @@ internal class EngineDeck(
         stream?.job?.cancel()
         val stream = DeckStream(positionMs.coerceAtLeast(0) * ENGINE_SAMPLE_RATE / 1000, processor)
         val source = source!!
+        val id = mediaId
         stream.job =
             scope.launch {
                 try {
-                    feed(stream, source, index, positionMs.coerceAtLeast(0))
+                    feed(stream, source, index, positionMs.coerceAtLeast(0), id)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Throwable) {
@@ -296,6 +298,7 @@ internal class EngineDeck(
         source: AudioByteSource,
         index: Fmp4Index,
         positionMs: Long,
+        mediaId: String?,
     ) {
         val track = index.track
         val timescale = track.timescale
@@ -313,10 +316,10 @@ internal class EngineDeck(
             val last = samples.last()
             val bytes = source.read(base, (last.offset + last.size - base).toInt())
             for (batch in samples.chunked(BATCH_PACKETS)) {
-                skip = push(stream, decoder, decoder.decode(bytes, base, batch), skip)
+                skip = push(stream, decoder, decoder.decode(bytes, base, batch), skip, mediaId)
             }
         }
-        push(stream, decoder, decoder.decode(ByteArray(0), 0, emptyList(), endOfStream = true), skip)
+        push(stream, decoder, decoder.decode(ByteArray(0), 0, emptyList(), endOfStream = true), skip, mediaId)
         stream.producerDone = true
     }
 
@@ -326,11 +329,13 @@ internal class EngineDeck(
         decoder: AacDecoder,
         frames: Int,
         skip: Long,
+        mediaId: String?,
     ): Long {
         var from = skip.coerceIn(0, frames.toLong()).toInt()
         while (from < frames) {
             while (stream.ring.space == 0) delay(POLL_MS)
             val count = minOf(frames - from, stream.ring.space)
+            if (mediaId != null) heard.add(mediaId, stream.startFrame + stream.ring.written, decoder.left, decoder.right, from, count)
             stream.ring.write(decoder.left, decoder.right, from, count)
             from += count
         }

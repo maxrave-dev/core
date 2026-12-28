@@ -109,7 +109,9 @@ internal class LocalDataSource(
 
     suspend fun getCanvasSong(max: Int) = databaseDao.getCanvasSong(max)
 
-    suspend fun getSongByListVideoIdFull(primaryKeyList: List<String>) = databaseDao.getSongByListVideoIdFull(primaryKeyList)
+    /** In parts, since the query answers 1000 songs at most. */
+    suspend fun getSongByListVideoIdFull(primaryKeyList: List<String>): List<SongEntity> =
+        primaryKeyList.distinct().chunked(1000).flatMap { databaseDao.getSongByListVideoIdFull(it) }
 
     suspend fun getDownloadedSongs(
         limit: Int,
@@ -399,6 +401,8 @@ internal class LocalDataSource(
 
     suspend fun getAlbum(albumId: String) = databaseDao.getAlbum(albumId)
 
+    suspend fun getAlbumByPlaylist(playlistId: String) = databaseDao.getAlbumByPlaylist(playlistId)
+
     fun getAlbumAsFlow(albumId: String) = databaseDao.getAlbumAsFlow(albumId)
 
     suspend fun getLikedAlbums(
@@ -513,6 +517,15 @@ internal class LocalDataSource(
         val syncId = if (syncRecorder.active()) databaseDao.getLocalPlaylist(id)?.syncId else null
         databaseDao.deleteLocalPlaylist(id)
         syncId?.let { syncRecorder.playlistDeleted(it) }
+    }
+
+    suspend fun deleteLocalPlaylistNamed(
+        id: Long,
+        title: String,
+    ): Boolean {
+        val deleted = databaseDao.deleteLocalPlaylistNamed(id, title) ?: return false
+        if (syncRecorder.active()) deleted.syncId?.let { syncRecorder.playlistDeleted(it) }
+        return true
     }
 
     suspend fun updateLocalPlaylistTitle(
@@ -753,43 +766,21 @@ internal class LocalDataSource(
         limit = limit,
     )
 
-    suspend fun getPlaylistPairSongByOffset(
-        playlistId: Long,
-        offset: Int,
-        filterState: FilterState,
-    ) = if (filterState == FilterState.CustomOrder) {
-        databaseDao.getPlaylistPairSongByOffset(
-            playlistId,
-            offset * 50,
-        )
-    } else if (filterState == FilterState.Title) {
-        databaseDao.getPlaylistPairSongByTitle(
-            playlistId,
-            offset * 50,
-        )
-    } else {
-        null
-    }
-
-    suspend fun getPlaylistPairSongByTime(
+    /** Every row of the playlist in [filterState]'s order. Newer first is the playlist's own order turned round. */
+    suspend fun getPlaylistRows(
         playlistId: Long,
         filterState: FilterState,
-        localDateTime: LocalDateTime,
-    ) = if (filterState == FilterState.OlderFirst) {
-        databaseDao.getPlaylistPairSongByOlderFirst(
-            playlistId,
-            localDateTime,
-        )
-    } else if (filterState == FilterState.NewerFirst) {
-        databaseDao.getPlaylistPairSongByNewerFirst(
-            playlistId,
-            localDateTime,
-        )
-    } else {
-        null
-    }
+    ): List<PairSongLocalPlaylist> =
+        when (filterState) {
+            FilterState.CustomOrder, FilterState.OlderFirst -> databaseDao.getAllPlaylistPairSongByPosition(playlistId)
+            FilterState.NewerFirst -> databaseDao.getAllPlaylistPairSongByPosition(playlistId).asReversed()
+            FilterState.Title -> databaseDao.getAllPlaylistPairSongByTitle(playlistId)
+        }
 
-    suspend fun getNewestPlaylistPairSong(playlistId: Long) = databaseDao.getNewestPlaylistPairSong(playlistId)
+    suspend fun setPlaylistOrder(
+        playlistId: Long,
+        rowIds: List<Int>,
+    ): Boolean = databaseDao.setPlaylistOrder(playlistId, rowIds).also { if (it) syncRecorder.playlistOrder(playlistId) }
 
     suspend fun moveSongInPlaylist(
         playlistId: Long,

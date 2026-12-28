@@ -687,6 +687,8 @@ class MpvPlayer private constructor(
         videoUrl: String? = null,
     ) {
         if (isReleased) return
+        // Only one that is still good by this computer's clock: a wrong clock would find every link run out.
+        videoExpiresAt = linkExpiresAt(videoUrl ?: url)?.takeIf { it > nowInSeconds() }
         playedSinceLoad = !startPaused
         setPropertyString("pause", if (startPaused) "yes" else "no")
         // `start` is read by the next loadfile, so it rides on the handle like the options in [create]:
@@ -904,6 +906,15 @@ class MpvPlayer private constructor(
     /** What `vid` is while the video is not suspended. */
     @Volatile
     private var shownVideo = "auto"
+
+    @Volatile
+    private var videoExpiresAt: Long? = null
+
+    /**
+     * Whether the links of this video have run out since it was loaded. mpv closes nothing over a long pause, but YouTube
+     * does, and what is asked for again is refused then: the sound goes on from memory, under a black picture.
+     */
+    val hasExpired get() = videoFrames != null && videoExpiresAt?.let { it <= nowInSeconds() } == true
 
     /** Whether the video is in a file beside the one that is played. */
     private val hasOwnVideo get() = shownVideo == "1"
@@ -1625,6 +1636,13 @@ class MpvPlayer private constructor(
  * that does nothing for numbers formatted on the Java side.)
  */
 internal fun mpvNumber(value: Float): String = String.format(Locale.ROOT, "%.4f", value)
+
+/** When a googlevideo link stops working, in seconds since 1970, as it says itself. */
+internal fun linkExpiresAt(url: String): Long? = EXPIRES.find(url)?.groupValues?.get(1)?.toLongOrNull()
+
+private val EXPIRES = Regex("[?&]expire=(\\d+)")
+
+private fun nowInSeconds() = System.currentTimeMillis() / 1000
 
 /** mpv reports times in seconds; the whole player stack above speaks milliseconds. */
 private fun secondsToMs(seconds: Double): Long =

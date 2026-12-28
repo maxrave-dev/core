@@ -205,6 +205,14 @@ class PlaybackHabitsTest {
     }
 
     @Test
+    fun anotherQueueRowOfTheSameSongStartsASeparateListen() {
+        val heard = HeardTrack(player)
+        heard.onTick()
+        assertTrue(heard.onTransition("a", "a", anotherCopy = true))
+        assertFalse(heard.onTransition("a", "b"))
+    }
+
+    @Test
     fun repeatOneCountsEachPlayOfTheSameTrack() {
         repeatMode = PlayerConstants.REPEAT_MODE_ONE
         val heard = HeardTrack(player)

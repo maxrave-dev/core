@@ -578,6 +578,9 @@ interface DatabaseDao {
     @Query("SELECT * FROM album WHERE browseId = :browseId")
     suspend fun getAlbum(browseId: String): AlbumEntity?
 
+    @Query("SELECT * FROM album WHERE audioPlaylistId = :playlistId LIMIT 1")
+    suspend fun getAlbumByPlaylist(playlistId: String): AlbumEntity?
+
     @Query("SELECT * FROM album WHERE browseId = :browseId")
     fun getAlbumAsFlow(browseId: String): Flow<AlbumEntity?>
 
@@ -745,6 +748,17 @@ interface DatabaseDao {
 
     @Query("DELETE FROM local_playlist WHERE id = :id")
     suspend fun deleteLocalPlaylist(id: Long)
+
+    /** Deletes the playlist if [title] is still its name, and returns what it was. */
+    @Transaction
+    suspend fun deleteLocalPlaylistNamed(
+        id: Long,
+        title: String,
+    ): LocalPlaylistEntity? {
+        val playlist = getLocalPlaylist(id)?.takeIf { it.title == title } ?: return null
+        deleteLocalPlaylist(id)
+        return playlist
+    }
 
     @Query("UPDATE local_playlist SET title = :title WHERE id = :id")
     suspend fun updateLocalPlaylistTitle(
@@ -1073,38 +1087,6 @@ interface DatabaseDao {
     ): List<PairSongLocalPlaylist>
 
     @Query(
-        "SELECT * FROM pair_song_local_playlist WHERE playlistId = :playlistId ORDER BY position " +
-            "ASC LIMIT 50 OFFSET :offset",
-    )
-    suspend fun getPlaylistPairSongByOffset(
-        playlistId: Long,
-        offset: Int,
-    ): List<PairSongLocalPlaylist>
-
-    @Query(
-        "SELECT * FROM pair_song_local_playlist WHERE playlistId = :playlistId AND inPlaylist > :cutPoint ORDER BY position " +
-            "ASC LIMIT 50",
-    )
-    suspend fun getPlaylistPairSongByOlderFirst(
-        playlistId: Long,
-        cutPoint: LocalDateTime,
-    ): List<PairSongLocalPlaylist>
-
-    @Query(
-        "SELECT * FROM pair_song_local_playlist WHERE playlistId = :playlistId AND inPlaylist < :cutPoint ORDER BY position " +
-            "DESC LIMIT 50",
-    )
-    suspend fun getPlaylistPairSongByNewerFirst(
-        playlistId: Long,
-        cutPoint: LocalDateTime,
-    ): List<PairSongLocalPlaylist>
-
-    @Query(
-        "SELECT * FROM pair_song_local_playlist WHERE playlistId = :playlistId ORDER BY position DESC LIMIT 1",
-    )
-    suspend fun getNewestPlaylistPairSong(playlistId: Long): PairSongLocalPlaylist?
-
-    @Query(
         "UPDATE pair_song_local_playlist SET position = :newPosition WHERE playlistId = :playlistId AND songId = :videoId",
     )
     suspend fun editPositionOfSongInPlaylist(
@@ -1117,6 +1099,29 @@ interface DatabaseDao {
         "SELECT * FROM pair_song_local_playlist WHERE playlistId = :playlistId ORDER BY position ASC",
     )
     suspend fun getAllPlaylistPairSongByPosition(playlistId: Long): List<PairSongLocalPlaylist>
+
+    @Query("UPDATE pair_song_local_playlist SET position = :position WHERE id = :rowId")
+    suspend fun setPlaylistRowPosition(
+        rowId: Int,
+        position: Int,
+    )
+
+    /**
+     * Puts a playlist in the order of [rowIds], all or nothing.
+     *
+     * @return false when these are not exactly its rows by now, or it is linked to YouTube, where songs move one at a time.
+     */
+    @Transaction
+    suspend fun setPlaylistOrder(
+        playlistId: Long,
+        rowIds: List<Int>,
+    ): Boolean {
+        val playlist = getLocalPlaylist(playlistId) ?: return false
+        if (playlist.syncState != LocalPlaylistEntity.YouTubeSyncState.NotSynced) return false
+        if (getAllPlaylistPairSongByPosition(playlistId).map { it.id }.sorted() != rowIds.sorted()) return false
+        rowIds.forEachIndexed { position, rowId -> setPlaylistRowPosition(rowId, position) }
+        return true
+    }
 
     @Query(
         "UPDATE pair_song_local_playlist SET position = position + 1 WHERE playlistId = :playlistId AND position >= :from AND position < :to",
@@ -1178,12 +1183,9 @@ interface DatabaseDao {
 
     @Query(
         "SELECT p.* FROM pair_song_local_playlist p JOIN song s ON p.songId = s.videoId WHERE" +
-            " p.playlistId = :playlistId ORDER BY s.title ASC LIMIT 50 OFFSET :offset",
+            " p.playlistId = :playlistId ORDER BY s.title ASC",
     )
-    suspend fun getPlaylistPairSongByTitle(
-        playlistId: Long,
-        offset: Int,
-    ): List<PairSongLocalPlaylist>
+    suspend fun getAllPlaylistPairSongByTitle(playlistId: Long): List<PairSongLocalPlaylist>
 
     @Query(
         "DELETE FROM pair_song_local_playlist WHERE id = :pairId AND playlistId = :playlistId AND songId = :videoId",

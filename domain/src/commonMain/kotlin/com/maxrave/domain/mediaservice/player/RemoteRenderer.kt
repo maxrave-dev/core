@@ -147,6 +147,9 @@ interface OutputSwitcher {
 
     fun stopDiscovery()
 
+    /** Looks for LAN receivers once, beside whatever [startDiscovery] has under way, and ends when that is through. */
+    suspend fun look()
+
     /** Plays on the LAN receiver [deviceId]; false when it could not take over (playback stays here). */
     suspend fun connectLan(deviceId: String): Boolean
 

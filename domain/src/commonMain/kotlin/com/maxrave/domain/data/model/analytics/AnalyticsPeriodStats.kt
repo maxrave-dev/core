@@ -20,6 +20,7 @@
 package com.maxrave.domain.data.model.analytics
 
 import kotlinx.datetime.LocalDate
+import kotlinx.datetime.LocalDateTime
 
 /**
  * Everything the Analytics screen needs about ONE span of time.
@@ -52,6 +53,9 @@ data class AnalyticsPeriodStats(
     val longestSessionSeconds: Long = 0,
     /** The day the longest session started on. */
     val longestSessionDay: LocalDate? = null,
+    /** What names the longest session, to open it: see [ListeningSession.firstPlay]. */
+    val longestSessionFirstPlay: LocalDateTime? = null,
+    val longestSessionLastPlay: LocalDateTime? = null,
 ) {
     /** Plays per day over the days that had any, not over the calendar span. */
     val playsPerActiveDay: Int

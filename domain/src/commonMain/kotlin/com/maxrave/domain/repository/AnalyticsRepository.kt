@@ -21,9 +21,11 @@ package com.maxrave.domain.repository
 
 import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
 import com.maxrave.domain.data.model.analytics.AnalyticsPeriodStats
+import com.maxrave.domain.data.model.analytics.ListeningSession
 import com.maxrave.domain.data.model.analytics.ListeningYear
 import com.maxrave.domain.data.model.analytics.GenreStats
 import com.maxrave.domain.data.entities.analytics.query.ArtistListening
+import com.maxrave.domain.data.entities.analytics.query.SongPlaySample
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedAlbum
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtist
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtistTime
@@ -109,6 +111,21 @@ interface AnalyticsRepository {
         startTimestamp: LocalDateTime,
         endTimestamp: LocalDateTime,
     ): AnalyticsPeriodStats
+
+    /** Every play in the span, from every device, oldest first. */
+    suspend fun getPlays(
+        startTimestamp: LocalDateTime,
+        endTimestamp: LocalDateTime,
+    ): List<SongPlaySample>
+
+    /**
+     * The listening sessions of the span, newest first. Asked for the plays from
+     * [ListeningSession.firstPlay] to [ListeningSession.lastPlay], it answers with that one session.
+     */
+    suspend fun getListeningSessions(
+        startTimestamp: LocalDateTime,
+        endTimestamp: LocalDateTime,
+    ): List<ListeningSession>
 
     /** Plays per day and the milestones of one calendar year, 1 January to 31 December. */
     suspend fun getListeningYear(year: Int): ListeningYear
