@@ -63,6 +63,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import com.maxrave.ktorext.network.AppNetwork
+import com.maxrave.ktorext.network.isHlsPlaylist
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -2157,12 +2158,14 @@ class MpvPlayerAdapter(
     private fun createMediaPlayerInternal(source: PlayableSource): MpvPlayer? {
         // VLC used --network-caching=10000 globally and :network-caching=15000 for video.
         val cacheSeconds = if (source.isVideo) 15 else 10
+        // A song whose only sound is HLS never starts with the option a live broadcast stalls on.
+        val liveStream = source.isLive || isHlsPlaylist(source.audioSlaveUrl ?: source.url, null)
         return if (source.isVideo) {
             Logger.d(TAG, "Creating video player with software render surface")
-            MpvPlayer.create(audioOnly = false, networkCacheSeconds = cacheSeconds, liveStream = source.isLive)
+            MpvPlayer.create(audioOnly = false, networkCacheSeconds = cacheSeconds, liveStream = liveStream)
         } else {
             Logger.d(TAG, "Creating audio-only player")
-            MpvPlayer.create(audioOnly = true, networkCacheSeconds = cacheSeconds, liveStream = source.isLive)
+            MpvPlayer.create(audioOnly = true, networkCacheSeconds = cacheSeconds, liveStream = liveStream)
         }
     }
 
@@ -3738,7 +3741,8 @@ class MpvPlayerAdapter(
 
         // Try new format API (returns both audio and video URLs)
         streamRepository.getNewFormat(videoId).lastOrNull()?.let { format ->
-            val audioUrl = format.audioUrl
+            // An HLS playlist is only ever stored where no sound file was found then: ask again.
+            val audioUrl = format.audioUrl?.takeUnless { isHlsPlaylist(it, null) }
             val videoUrl = format.videoUrl
 
             if (shouldFindVideo && !videoUrl.isNullOrEmpty()) {
@@ -3753,12 +3757,15 @@ class MpvPlayerAdapter(
                             null
                         }
 
-                    Logger.w("Stream", "Video from format (with audio stream: ${audioSlave != null})")
-                    return PlayableSource(
-                        isVideo = true,
-                        url = videoUrl,
-                        audioSlaveUrl = audioSlave,
-                    )
+                    // Without its sound the stored picture is a silent video: new links for both, below.
+                    if (audioSlave != null) {
+                        Logger.w("Stream", "Video from format")
+                        return PlayableSource(
+                            isVideo = true,
+                            url = videoUrl,
+                            audioSlaveUrl = audioSlave,
+                        )
+                    }
                 }
             } else if (!shouldFindVideo && !audioUrl.isNullOrEmpty()) {
                 val is403Url = streamRepository.is403Url(audioUrl).firstOrNull() != false

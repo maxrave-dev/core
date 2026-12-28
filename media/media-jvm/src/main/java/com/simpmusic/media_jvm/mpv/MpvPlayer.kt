@@ -218,7 +218,7 @@ class MpvPlayer private constructor(
          *   is loaded, as render.h requires.
          * @param networkCacheSeconds mpv's `cache-secs`. VLC's `--network-caching` was expressed
          *   in milliseconds (10000 / 15000); mpv's equivalent is in seconds.
-         * @param liveStream the handle will play a live broadcast's HLS playlist — see the
+         * @param liveStream the handle will play an HLS playlist, a live broadcast's or not — see the
          *   `stream-lavf-o` option below for what that changes.
          * @return null if libmpv is unavailable or the handle could not be initialized.
          */
@@ -351,6 +351,7 @@ class MpvPlayer private constructor(
             // again every few seconds, FFmpeg takes each of those for a stream that ended early,
             // and playback stalls a few seconds in: 4 s of a live stream played in 20 s with it,
             // 17 s without (measured 2026-10-01, libmpv 0.37). The rest of the option stays.
+            // A song's HLS does not start at all with it: each short segment is waited for again.
             option(
                 "stream-lavf-o",
                 if (liveStream) {
