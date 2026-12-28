@@ -79,6 +79,7 @@ import com.maxrave.kotlinytmusicscraper.models.response.SimpMusicChartResponse
 import com.maxrave.kotlinytmusicscraper.models.response.TidalSearchResponse
 import com.maxrave.kotlinytmusicscraper.models.response.TidalOAuthResponse
 import com.maxrave.kotlinytmusicscraper.models.response.RemoteConfig
+import com.maxrave.kotlinytmusicscraper.models.response.ResolveUrlResponse
 import com.maxrave.kotlinytmusicscraper.models.response.toLikeStatus
 import com.maxrave.kotlinytmusicscraper.models.response.toListAccountInfo
 import com.maxrave.kotlinytmusicscraper.models.simpmusic.FdroidResponse
@@ -2296,6 +2297,19 @@ class YouTube {
             val FILTER_PODCAST: SearchFilter = SearchFilter("EgWKAQJQAWoIEBAQERADEBU%3D")
         }
     }
+
+    /**
+     * The page of YouTube Music a link of its own opens, null for a link that leads to none.
+     * Only links of music.youtube.com: one of www.youtube.com comes back as it was sent.
+     */
+    suspend fun resolveUrl(url: String) =
+        runCatching {
+            ytMusic
+                .resolveUrl(WEB_REMIX, url)
+                .body<ResolveUrlResponse>()
+                .endpoint
+                ?.browseEndpoint
+        }
 
     suspend fun getYTMusicSearchSuggestions(query: String) =
         runCatching {

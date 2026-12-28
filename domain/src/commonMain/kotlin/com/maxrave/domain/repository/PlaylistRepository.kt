@@ -23,6 +23,7 @@ import com.maxrave.domain.data.entities.ArtistEntity
 import com.maxrave.domain.data.entities.PlaylistEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.entities.YourYouTubePlaylistList
+import com.maxrave.domain.data.model.browse.LinkedPage
 import com.maxrave.domain.data.model.browse.playlist.PlaylistBrowse
 import com.maxrave.domain.data.model.searchResult.playlists.PlaylistsResult
 import com.maxrave.domain.data.type.ChartItem
@@ -93,6 +94,9 @@ interface PlaylistRepository {
         playlistId: String,
         viewString: String,
     ): Flow<Resource<Pair<PlaylistBrowse, String?>>>
+
+    /** The page to open for the list [listId] of a link. One YouTube tells nothing of is taken for a playlist. */
+    suspend fun getLinkedPage(listId: String): LinkedPage
 
     fun getLibraryPlaylist(): Flow<List<PlaylistsResult>?>
 

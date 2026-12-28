@@ -56,9 +56,6 @@ internal class AlbumRepositoryImpl(
             emit(localDataSource.getAlbum(id))
         }.flowOn(Dispatchers.IO)
 
-    override suspend fun getAlbumByPlaylist(playlistId: String): AlbumEntity? =
-        withContext(Dispatchers.IO) { localDataSource.getAlbumByPlaylist(playlistId) }
-
     override fun getAlbumAsFlow(id: String) = localDataSource.getAlbumAsFlow(id)
 
     override fun getLikedAlbums(): Flow<List<AlbumEntity>> =

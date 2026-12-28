@@ -45,6 +45,7 @@ import com.maxrave.domain.data.model.aitools.AiToolView
 import com.maxrave.domain.data.model.aitools.AiToolViewKind
 import com.maxrave.domain.data.model.aitools.AiToolsSettings
 import com.maxrave.domain.data.model.autoeq.AutoEqCurve
+import com.maxrave.domain.data.model.browse.LinkedPage
 import com.maxrave.domain.data.model.browse.album.AlbumBrowse
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.browse.playlist.Author
@@ -160,6 +161,9 @@ class AiToolsTest {
     private var meanwhile: suspend () -> Unit = {}
 
     private var openedPodcast: PodcastsEntity? = null
+
+    /** What YouTube says the list of a link is, by that list. */
+    private val linkedPages = mutableMapOf<Any?, LinkedPage>()
 
     /** Null while nothing is kept of what is played. */
     private var plays: List<SongPlaySample>? = null
@@ -303,7 +307,6 @@ class AiToolsTest {
             when (name) {
                 "getAlbumData" -> flowOf(album)
                 "getAlbum" -> flowOf(storedAlbum)
-                "getAlbumByPlaylist" -> storedAlbum?.takeIf { it.audioPlaylistId == args[0] }
                 "insertAlbum" -> {
                     storedAlbum = args[0] as AlbumEntity
                     flowOf(1L)
@@ -374,6 +377,7 @@ class AiToolsTest {
                 "getRadio" -> flowOf(Resource.Success(page(args[0] as String, listOf(one, two)) to null))
                 "getPlaylistData" -> flowOf(Resource.Error<Any>("offline"))
                 "getPlaylist" -> flowOf(null)
+                "getLinkedPage" -> linkedPages[args[0]] ?: LinkedPage(LinkedPage.Kind.PLAYLIST, "VL${args[0]}")
                 else -> unexpected(name)
             }
         }
@@ -857,6 +861,7 @@ class AiToolsTest {
                 "https://youtu.be/aaaaaaaaaaa?si=x" to song,
                 "https://simpmusic.org/app/watch?v=aaaaaaaaaaa" to song,
                 "https://music.youtube.com/playlist?list=PL1" to "playlist:PL1",
+                "https://music.youtube.com/playlist?list=MPSPPL1" to "podcast:MPSPPL1",
                 "https://music.youtube.com/channel/UC1" to "artist:UC1",
                 "https://music.youtube.com/channel/UC%2D1" to "artist:UC-1",
                 "https://youtu.be/aaaaaaaaaa%5F" to "song:aaaaaaaaaa_",
@@ -880,6 +885,7 @@ class AiToolsTest {
     @Test
     fun theShareLinkOfAnAlbumIsTheAlbum() =
         with(LIBRARY) {
+            linkedPages["OLAK5uy_1"] = LinkedPage(LinkedPage.Kind.ALBUM, "MPREb_1")
             storedAlbum = albumRow("OLAK5uy_1").copy(liked = true)
             told("save_item", """{"id":"https://music.youtube.com/playlist?list=OLAK5uy_1","saved":false}""")
             assertEquals(listOf("album liked 0"), calls.toList())

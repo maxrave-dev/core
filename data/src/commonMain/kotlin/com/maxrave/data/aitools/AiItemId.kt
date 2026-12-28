@@ -81,7 +81,7 @@ internal data class AiItemId(val kind: Kind, val value: String) {
                 }
             return when (page.firstOrNull()) {
                 "watch" -> Kind.SONG.of(value("v"))
-                "playlist" -> Kind.PLAYLIST.of(value("list"))
+                "playlist" -> value("list").let { Kind.PLAYLIST.of(it) ?: Kind.PODCAST.of(it) }
                 "channel", "c" -> Kind.ARTIST.of(page.getOrNull(1).unescaped())
                 "album" -> Kind.ALBUM.of(value("id"))
                 else -> null

@@ -20,9 +20,11 @@
 package com.maxrave.data.aitools
 
 import com.maxrave.common.Config
+import com.maxrave.data.repository.PODCAST_PAGE
 import com.maxrave.domain.data.entities.PairSongLocalPlaylist
 import com.maxrave.domain.data.model.aitools.AiLibraryList
 import com.maxrave.domain.data.model.aitools.AiToolAccess
+import com.maxrave.domain.data.model.browse.LinkedPage
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.browse.artist.ArtistBrowse
 import com.maxrave.domain.data.model.browse.playlist.PlaylistBrowse
@@ -56,12 +58,6 @@ private const val TRACKS_KEPT = 500
 internal const val LOOKUPS_AT_ONCE = 4
 private val HISTORY_LISTS = setOf(AiLibraryList.MOST_PLAYED, AiLibraryList.REPLAY_MIX)
 internal const val VIEWS = "%1\$s views"
-
-/** How the list of an album's songs begins, which is what its share link names. */
-private const val ALBUM_LIST = "OLAK5uy_"
-
-/** What a podcast's page has before the id of its list. */
-private const val PODCAST_PAGE = "MPSP"
 
 /** A list as its page shows it. [total] is null where there is none to tell: a radio goes on. */
 internal class Listed(
@@ -130,13 +126,13 @@ internal class Catalog(
      */
     suspend fun settled(call: ToolCall, id: AiItemId): AiItemId {
         if (id.kind != AiItemId.Kind.PLAYLIST) return id
-        if (id.value.startsWith(ALBUM_LIST)) {
-            // Each of its songs names its album, and one of them could name the single it came out on first.
-            val album =
-                albums.getAlbumByPlaylist(id.value)?.browseId
-                    ?: playlistPage(id.value).found().first.tracks.mapNotNull { it.album?.id }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
-            return album?.let(AiItemId.Kind.ALBUM::of) ?: fail("There is no such album")
+        val page = playlists.getLinkedPage(id.value)
+        when (page.kind) {
+            LinkedPage.Kind.ALBUM -> AiItemId.Kind.ALBUM.of(page.id)?.let { return it }
+            LinkedPage.Kind.PODCAST -> AiItemId.Kind.PODCAST.of(page.id)?.let { return it }
+            LinkedPage.Kind.PLAYLIST -> Unit
         }
+        // Without an answer, a podcast opened before is still known by its row.
         val podcast = AiItemId.Kind.PODCAST.of(PODCAST_PAGE + id.value) ?: return id
         // Its row is there because the user has opened it, which is the library's to tell.
         return if (podcasts.getPodcast(podcast.value).firstOrNull() != null && call.sees(AiToolAccess.LIBRARY)) podcast else id
