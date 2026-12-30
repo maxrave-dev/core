@@ -40,6 +40,7 @@ import com.maxrave.domain.extension.isVideo
 import com.maxrave.data.network.isOnMeteredNetwork
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.manager.NetworkPrefs
+import com.maxrave.domain.mediaservice.automix.BeatLock
 import com.maxrave.domain.mediaservice.automix.TransitionPlan
 import com.maxrave.domain.mediaservice.handler.QueueRules
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
@@ -66,6 +67,7 @@ import okio.Path.Companion.toPath
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.time.TimeSource
 import com.maxrave.common.ITAG
 import com.maxrave.common.MERGING_DATA_TYPE
@@ -904,6 +906,10 @@ class AvPlayerAdapter internal constructor(
         // The sleep timer can be set while the next track is getting ready.
         fun stillWanted() = requestGeneration == generation && playWhenReady && !released && !crossfadeHeldBySleepTimer
 
+        // On the beat it counts what the outgoing track hands to the output, which can hold it for a while: what the
+        // incoming one hands over at that moment is heard together with it.
+        fun outgoingMs() = if (plan?.beatMatch != null) outgoing.positionMs(0.0) else currentPosition
+
         fun dropIncoming(giveUp: Boolean) {
             incoming.stop()
             if (giveUp) crossfadeGaveUpGeneration = requestGeneration
@@ -930,7 +936,7 @@ class AvPlayerAdapter internal constructor(
                     return@launch
                 }
                 val processor = newEngineProcessor()
-                val firstGuess = plan?.startingAt(currentPosition)?.incomingStartMs ?: 0L
+                val firstGuess = plan?.startingAt(outgoingMs())?.incomingStartMs ?: 0L
                 val loaded =
                     try {
                         withTimeout(READY_TIMEOUT_MS) { incoming.load(source.bytes, media.mediaId, firstGuess, processor) }
@@ -953,7 +959,11 @@ class AvPlayerAdapter internal constructor(
                     dropIncoming(giveUp = false)
                     return@launch
                 }
-                val placed = plan?.startingAt(currentPosition)
+                // On the beat it begins with a bar of the outgoing track, and this can be up to a second early.
+                while (plan?.beatMatch != null && stillWanted() && outgoingMs() < plan.outgoingStartMs) {
+                    delay(((plan.outgoingStartMs - outgoingMs()) / playbackParameters.speed).toLong().coerceAtLeast(5))
+                }
+                val placed = plan?.startingAt(outgoingMs())
                 val placedAt = TimeSource.Monotonic.markNow()
                 if (plan != null && placed == null) {
                     // The window went by while the track got ready; a plain fade near the end takes over.
@@ -988,6 +998,9 @@ class AvPlayerAdapter internal constructor(
                     dropIncoming(giveUp = false)
                     return@launch
                 }
+                val beatMatch = placed?.beatMatch
+                // On the outgoing track's tempo from its first beat.
+                if (beatMatch != null) incoming.setTempo(beatMatch.incomingSpeed(1f) * playbackParameters.speed, playbackParameters.pitch)
                 val outgoingProcessor = outgoing.processor
                 if (djCrossfadeEnabled) {
                     outgoingProcessor?.djFilterType = BiquadFilter.FilterType.LOW_PASS
@@ -1014,18 +1027,37 @@ class AvPlayerAdapter internal constructor(
                 listeners.toList().forEach { it.onMediaItemTransition(currentMediaItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO) }
 
                 // AutoMix: the outgoing track reaches the incoming one's tempo and key over the first part of the fade.
+                // Mixed on the beat, both glide from the one tempo to the other through all of it.
                 val speed = playbackParameters.speed
                 val pitch = playbackParameters.pitch
                 val rampTempo = speedRatio != 1f || pitchRatio != 1f
+                val beatLock = beatMatch?.let(::BeatLock)
+                var askAt = BeatLock.ASKED_AFTER_MS
+                var correction = 1f
                 while (true) {
-                    val progress = (fadeStart.elapsedNow().inWholeMilliseconds.toFloat() / fadeMs).coerceIn(0f, 1f)
-                    if (rampTempo) {
-                        val linear = (progress / IosAutoMix.BPM_RAMP_PORTION).coerceAtMost(1f)
-                        val ramp = linear * linear * (3f - 2f * linear)
+                    val elapsed = fadeStart.elapsedNow().inWholeMilliseconds
+                    val progress = (elapsed.toFloat() / fadeMs).coerceIn(0f, 1f)
+                    val linear = (progress / IosAutoMix.BPM_RAMP_PORTION).coerceAtMost(1f)
+                    val ramp = linear * linear * (3f - 2f * linear)
+                    if (beatMatch != null && beatLock != null) {
+                        if (elapsed >= askAt) {
+                            askAt = elapsed + BEAT_STEP_MS
+                            val latency = host.outputLatencySeconds
+                            correction = beatLock.correction(outgoing.positionMs(latency).toDouble(), incoming.positionMs(latency).toDouble())
+                        }
+                        val outgoingSpeed = beatMatch.outgoingSpeed(progress)
+                        // What the user chooses meanwhile counts for both.
+                        val chosen = playbackParameters
+                        outgoing.setTempo(outgoingSpeed * chosen.speed, autoMix.lerp(1f, pitchRatio, ramp) * chosen.pitch)
+                        incoming.setTempo(beatMatch.incomingSpeed(outgoingSpeed) * correction * chosen.speed, chosen.pitch)
+                    } else if (rampTempo) {
                         outgoing.setTempo(autoMix.lerp(1f, speedRatio, ramp) * speed, autoMix.lerp(1f, pitchRatio, ramp) * pitch)
                     }
                     if (progress >= 1f) break
                     delay(TEMPO_STEP_MS)
+                }
+                beatLock?.let {
+                    Logger.i(TAG, "AutoMix on the beat: x${beatMatch?.ratio}, ${it.firstBehindMs?.roundToInt()} ms late at first, ${it.behindMs.roundToInt()} at the end")
                 }
                 finishCrossfadeNow()
             }
@@ -1509,6 +1541,7 @@ class AvPlayerAdapter internal constructor(
 
         // How often AutoMix moves the outgoing track's speed and key; the time-pitch unit takes any step.
         const val TEMPO_STEP_MS = 50L
+        const val BEAT_STEP_MS = 400L
 
         // A fade starting this much later than planned restarts the incoming track from the moved place.
         const val INCOMING_SLIP_MS = 150L

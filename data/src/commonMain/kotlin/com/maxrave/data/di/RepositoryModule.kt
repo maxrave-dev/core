@@ -25,6 +25,10 @@ import com.maxrave.domain.mediaservice.player.OutputSwitcher
 import com.maxrave.common.AppIdentity
 import com.maxrave.common.Config.SERVICE_SCOPE
 import com.maxrave.data.io.fileDir
+import com.maxrave.data.agent.AgentChatImpl
+import com.maxrave.data.agent.AgentSources
+import com.maxrave.data.agent.AgentSuggesterImpl
+import com.maxrave.data.aitools.AiPreviewsImpl
 import com.maxrave.data.aitools.AiToolsRepositoryImpl
 import com.maxrave.data.library.LibraryEdits
 import com.maxrave.data.lyrics.SourceLyrics
@@ -48,6 +52,7 @@ import com.maxrave.data.repository.PlaybackPositionRepositoryImpl
 import com.maxrave.data.repository.PlaylistRepositoryImpl
 import com.maxrave.data.repository.PodcastRepositoryImpl
 import com.maxrave.data.repository.CarRepositoryImpl
+import com.maxrave.data.repository.AgentMemoryRepositoryImpl
 import com.maxrave.data.repository.RecognitionHistoryRepositoryImpl
 import com.maxrave.data.repository.SearchRepositoryImpl
 import com.maxrave.data.repository.SongRepositoryImpl
@@ -57,6 +62,11 @@ import com.maxrave.data.repository.UpdateRepositoryImpl
 import com.maxrave.data.repository.UsageStatisticsRepositoryImpl
 import com.maxrave.data.dataStore.createLocalDataStore
 import com.maxrave.domain.repository.AccountRepository
+import com.maxrave.domain.manager.AgentChat
+import com.maxrave.domain.manager.AgentSuggester
+import com.maxrave.domain.manager.AiPreviews
+import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.repository.AgentMemoryRepository
 import com.maxrave.domain.repository.AiToolsRepository
 import com.maxrave.domain.repository.AlbumRepository
 import com.maxrave.domain.repository.AnalyticsRepository
@@ -82,8 +92,12 @@ import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.repository.TasteRepository
 import com.maxrave.domain.repository.UpdateRepository
 import com.maxrave.domain.repository.UsageStatisticsRepository
+import kotlinx.coroutines.flow.combine
 import org.koin.core.qualifier.named
+import org.koin.dsl.bind
 import org.koin.dsl.module
+import org.simpmusic.aiservice.AiClient
+import org.simpmusic.aiservice.Lookup
 
 val repositoryModule =
     module {
@@ -192,12 +206,40 @@ val repositoryModule =
             SourceLyrics(get(), get())
         }
 
+        single<AiPreviewsImpl> {
+            AiPreviewsImpl()
+        } bind AiPreviews::class
+
         single<AiToolsRepository> {
             AiToolsRepositoryImpl(
                 createLocalDataStore("ai_tools"),
+                get<AiPreviewsImpl>(),
                 get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(),
                 get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(),
             )
+        }
+
+        single<AgentChat> {
+            val client = get<AiClient>()
+            val lookup = get<Lookup>()
+            val settings = get<DataStoreManager>()
+            AgentChatImpl(
+                get(named(SERVICE_SCOPE)),
+                client::chat,
+                // Two servers of the user's own are as different as two providers.
+                combine(settings.aiProvider, settings.customOpenAIBaseUrl) { provider, server -> "$provider $server" },
+                get(),
+                get(),
+                get(),
+                get(),
+                get(),
+                AgentSources(lookup::docs, lookup::web, settings.exaApiKey),
+                settings.agentInstructions,
+            )
+        }
+
+        single<AgentSuggester> {
+            AgentSuggesterImpl(get(named(SERVICE_SCOPE)), get())
         }
 
         single<UsageStatisticsRepository> {
@@ -221,5 +263,8 @@ val repositoryModule =
         }
         single<RecognitionHistoryRepository> {
             RecognitionHistoryRepositoryImpl(get())
+        }
+        single<AgentMemoryRepository> {
+            AgentMemoryRepositoryImpl(get())
         }
     }

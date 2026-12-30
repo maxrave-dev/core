@@ -51,6 +51,8 @@ import com.maxrave.domain.data.player.GenericCastState
 import com.maxrave.domain.data.player.GenericMediaItem
 import com.maxrave.domain.data.player.GenericPlaybackParameters
 import com.maxrave.domain.data.player.LiveStreamRegistry
+import com.maxrave.domain.mediaservice.automix.BeatLock
+import com.maxrave.domain.mediaservice.automix.BeatMatch
 import com.maxrave.domain.mediaservice.automix.TrackStructure
 import com.maxrave.domain.mediaservice.automix.TransitionPlan
 import com.maxrave.domain.mediaservice.automix.TransitionPlanner
@@ -2489,6 +2491,9 @@ internal class CrossfadeExoPlayerAdapter(
                 // Playback parameters applied below after AutoMix ratios are calculated
                 nextPlayer.skipSilenceEnabled = internalSkipSilence
                 nextPlayer.volume = 0f
+                // On the outgoing track's tempo from its first beat, where the two are mixed on it.
+                val incomingSpeed = internalPlaybackSpeed * (plan?.beatMatch?.incomingSpeed(1f) ?: 1f)
+                nextPlayer.playbackParameters = PlaybackParameters(incomingSpeed, internalPlaybackPitch)
 
                 // === CRITICAL ORDER for MediaSession notification ===
                 // 1. Swap ForwardingPlayer BEFORE play()
@@ -2518,13 +2523,10 @@ internal class CrossfadeExoPlayerAdapter(
                     } else {
                         crossfadeDurationMs
                     }
-                val bpmSpeedRatio = if (isAutoMode) calculateBpmSpeedRatio(currentVideoId, nextVideoId) else 1.0f
+                val bpmSpeedRatio =
+                    plan?.beatMatch?.ratio?.toFloat()
+                        ?: if (isAutoMode) calculateBpmSpeedRatio(currentVideoId, nextVideoId) else 1.0f
                 val keyPitchRatio = if (isAutoMode) calculateKeyPitchRatio(currentVideoId, nextVideoId) else 1.0f
-
-                // Incoming player plays at natural speed/pitch — only the outgoing
-                // player is adjusted to match the incoming track during crossfade.
-                nextPlayer.playbackParameters =
-                    PlaybackParameters(internalPlaybackSpeed, internalPlaybackPitch)
 
                 // Notify our custom listeners IMMEDIATELY (UI updates to new track)
                 listeners.forEach {
@@ -2545,7 +2547,9 @@ internal class CrossfadeExoPlayerAdapter(
                         val dur = player.duration
                         val pos = player.currentPosition
                         // Divide by playback speed: at 2x speed, remaining wall-clock time is halved
-                        val speed = internalPlaybackSpeed.coerceAtLeast(0.1f)
+                        // and on the beat the outgoing track is played at the mean of the two tempi.
+                        val pace = plan?.beatMatch?.let { ((1 + it.ratio) / 2).toFloat() } ?: 1f
+                        val speed = internalPlaybackSpeed.coerceAtLeast(0.1f) * pace
                         if (dur > 0 && pos >= 0) ((dur - pos) / speed).toLong() else resolvedConfigDurationMs.toLong()
                     } ?: resolvedConfigDurationMs.toLong()
 
@@ -2563,7 +2567,7 @@ internal class CrossfadeExoPlayerAdapter(
                 )
 
                 // Perform crossfade animation with effective duration and AutoMix parameters
-                performCrossfade(nextPlayer, effectiveCrossfadeDurationMs, bpmSpeedRatio, keyPitchRatio)
+                performCrossfade(nextPlayer, effectiveCrossfadeDurationMs, bpmSpeedRatio, keyPitchRatio, plan?.beatMatch)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 if (fadeTarget?.rowId != rowId && (!isCrossfading || currentMediaItem?.rowId != rowId)) return@launch
@@ -2618,6 +2622,7 @@ internal class CrossfadeExoPlayerAdapter(
         effectiveDurationMs: Int,
         targetSpeedRatio: Float = 1.0f,
         targetPitchRatio: Float = 1.0f,
+        beatMatch: BeatMatch? = null,
     ) {
         val steps = 50 // 50 steps for smooth transition
         val delayPerStep = (effectiveDurationMs / steps).coerceAtLeast(20) // min 20ms per step
@@ -2647,6 +2652,7 @@ internal class CrossfadeExoPlayerAdapter(
         // Track last quantized speed/pitch to avoid redundant PlaybackParameters updates
         var lastOutgoingSpeed = -1f
         var lastOutgoingPitch = -1f
+        val beatLock = beatMatch?.let(::BeatLock)
 
         // Front-loaded BPM/pitch ramp portion (fraction of crossfade duration).
         // Speed/pitch reach target within the first [BPM_RAMP_PORTION] of crossfade,
@@ -2706,8 +2712,8 @@ internal class CrossfadeExoPlayerAdapter(
                                 exponentialInterpolate(HPF_START_HZ, HPF_END_HZ, filterProgress)
                         }
 
-                        // AutoMix: only adjust the OUTGOING (previous) player to match
-                        // the incoming track. The incoming player stays at natural speed/pitch.
+                        // AutoMix, where the two are not mixed on the beat: only adjust the OUTGOING
+                        // (previous) player to match the incoming track. The incoming player stays at natural speed/pitch.
                         //
                         // Front-loaded ramp: outgoing speed/pitch reach target within the
                         // first [bpmRampPortion] of crossfade, then HOLD at target for the
@@ -2726,7 +2732,8 @@ internal class CrossfadeExoPlayerAdapter(
                                 }
                             // Smoothstep S-curve: slow→fast→slow (3t²−2t³)
                             val rampProgress = linearRamp * linearRamp * (3f - 2f * linearRamp)
-                            val rawOutSpeed = lerp(1.0f, targetSpeedRatio, rampProgress)
+                            // On the beat the tempo glides evenly, as the incoming track is on it too.
+                            val rawOutSpeed = beatMatch?.outgoingSpeed(progress) ?: lerp(1.0f, targetSpeedRatio, rampProgress)
                             val rawOutPitch = lerp(1.0f, targetPitchRatio, rampProgress)
                             val qOutSpeed = quantize(rawOutSpeed * internalPlaybackSpeed)
                             val qOutPitch = quantize(rawOutPitch * internalPlaybackPitch)
@@ -2737,6 +2744,26 @@ internal class CrossfadeExoPlayerAdapter(
                                 lastOutgoingPitch = qOutPitch
                             }
                         }
+                        if (beatMatch != null && beatLock != null) {
+                            val isAsked = fadeStart.elapsedNow().inWholeMilliseconds >= BeatLock.ASKED_AFTER_MS
+                            val outgoingMs = currentPlayer?.currentPosition?.toDouble()
+                            val correction =
+                                if (isAsked && outgoingMs != null && nextPlayer.isPlaying) {
+                                    beatLock.correction(outgoingMs, nextPlayer.currentPosition.toDouble())
+                                } else {
+                                    1f
+                                }
+                            // As fast as the outgoing track really is, which goes in steps. Corrected in whole percents, as
+                            // Sonic is heard when it is set again and again.
+                            val outSpeed = if (lastOutgoingSpeed > 0) lastOutgoingSpeed else internalPlaybackSpeed
+                            val inSpeed = beatMatch.incomingSpeed(outSpeed) * (1 + Math.round((correction - 1) * 100) / 100f)
+                            if (inSpeed != nextPlayer.playbackParameters.speed) {
+                                nextPlayer.playbackParameters = PlaybackParameters(inSpeed, internalPlaybackPitch)
+                            }
+                        }
+                    }
+                    beatLock?.let {
+                        Logger.i(TAG, "AutoMix on the beat: x$targetSpeedRatio, ${it.firstBehindMs?.roundToInt()} ms late at first, ${it.behindMs.roundToInt()} at the end")
                     }
 
                     // Transition complete
@@ -2803,6 +2830,8 @@ internal class CrossfadeExoPlayerAdapter(
                             Logger.w(TAG, "AutoMix: could not measure $id: ${e.message}")
                             null
                         } ?: continue
+                    // Measuring it can be what has fetched the track, and with it its tempo and key.
+                    loadAudioMetaIfNeeded(id)
                     trackStructures[id] = structure
                 }
             }
@@ -2824,6 +2853,8 @@ internal class CrossfadeExoPlayerAdapter(
                 incoming,
                 resolveAutoCrossfadeDurationMs(currentVideoId, nextVideoId).toLong(),
                 calculateBpmSpeedRatio(currentVideoId, nextVideoId),
+                audioMetaCache[currentVideoId]?.bpm,
+                audioMetaCache[nextVideoId]?.bpm,
             )
         if (plan != null) transitionPlans[key] = plan else pairsWithoutPlan.add(key)
         Logger.d(TAG, "AutoMix plan $key: ${plan ?: "no clear drop, plain fade at the end"}")

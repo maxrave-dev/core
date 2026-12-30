@@ -117,11 +117,13 @@ interface MediaPlayerHandler {
 
     /**
      * Adds [tracks] behind what the user queued, or in front with [next]. An empty queue starts playing them.
+     * As [QueueSource.CONTEXT] they go behind the music that plays, as a part of it, and end with it.
      * Returns whether any tracks went in.
      */
     suspend fun addToQueue(
         tracks: List<Track>,
         next: Boolean = false,
+        source: QueueSource = QueueSource.QUEUED,
     ): Boolean
 
     /** False when nothing was removed. [canUndo] controls undo; [all] requires every row to be upcoming and not busy. */
@@ -312,6 +314,8 @@ data class SleepTimerState(
     val timeRemaining: Int,
     val songsLeft: Int = 0,
     val atQueueEnd: Boolean = false,
+    /** Another one for each timer that is set, and 0 while there is none. */
+    val id: Int = 0,
 )
 
 data class QueueData(

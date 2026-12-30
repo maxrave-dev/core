@@ -20,6 +20,7 @@
 package com.maxrave.data.aitools
 
 import com.maxrave.common.LOCAL_PLAYLIST_ID
+import com.maxrave.common.LOCAL_PLAYLIST_ID_SAVED_QUEUE
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.data.lyrics.LyricsQuery
 import com.maxrave.data.lyrics.SourceLyrics
@@ -31,6 +32,7 @@ import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.aitools.AiToolChange
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.lyrics.LyricsSource
+import com.maxrave.domain.data.model.mediaService.QueueSource
 import com.maxrave.domain.data.model.metadata.Lyrics
 import com.maxrave.domain.data.player.GenericMediaItem
 import com.maxrave.domain.data.player.LiveStreamRegistry
@@ -97,6 +99,7 @@ private val REPEATS = mapOf("off" to PlayerConstants.REPEAT_MODE_OFF, "all" to P
 internal const val NOTHING_PLAYING = "Nothing is playing"
 internal const val NO_SONGS = "There are no songs in it"
 internal const val ROOM_GUEST = "SimpMusic is a guest in a Listen Together room, where only the host decides what plays"
+private const val ELSE_STARTED = "Something else was started in the meantime"
 private const val QUEUE_CHANGED = "The queue has changed. Ask now_playing for the rows it has now"
 
 /** What plays, and the queue. */
@@ -148,10 +151,10 @@ internal class ListenTools(
                 aiTool(
                     "play",
                     "Play music",
-                    "Play something now, in the place of what is playing. One song goes on with songs like it, an artist plays their radio, " +
+                    "Play something now, in the place of what is playing: for when the user wants to hear it, and not when they ask for ideas. One song goes on with songs like it, an artist plays their radio, " +
                         "an album, playlist or podcast plays from its start, and several songs play as a list. The user's own lists have fixed ids: " +
                         "${AiLibraryList.entries.joinToString { "library:${it.word}" }}. Other ids come from the answers of the other tools.",
-                    AiToolAccess.LISTEN,
+                    AiToolAccess.PLAY,
                     readOnly = false,
                     takes =
                         mapOf(
@@ -166,14 +169,14 @@ internal class ListenTools(
                 aiTool(
                     "start_radio",
                     "Play a radio of songs and artists",
-                    "Play an endless radio mixed out of up to $SEEDS songs and artists, in the place of what is playing. " +
+                    "Play an endless radio mixed out of up to $SEEDS songs and artists, in the place of what is playing: for when the user wants to hear it. " +
                         "An artist stands in it with their best known song. $IDS_FROM.",
-                    AiToolAccess.LISTEN,
+                    AiToolAccess.PLAY,
                     readOnly = false,
                     takes =
                         mapOf(
                             "ids" to takesTexts(SEEDS, "song: and artist: ids to mix"),
-                            "taste" to takesWord(TASTES, "How much of it should be new to the user. YouTube Music's own choice when left out"),
+                            "taste" to takesWord(TASTES, "How much of it should be new to the user. SimpMusic's own choice when left out"),
                         ),
                     required = listOf("ids"),
                 ),
@@ -184,7 +187,7 @@ internal class ListenTools(
                     "playback_control",
                     "Control playback",
                     "Pause, go on, skip, seek, set the volume, mute, shuffle, repeat or the sleep timer.",
-                    AiToolAccess.LISTEN,
+                    AiToolAccess.PLAY,
                     readOnly = false,
                     takes =
                         mapOf(
@@ -194,6 +197,12 @@ internal class ListenTools(
                                     "seek: seconds from the start. volume: 0 to 100. mute: true, or false for the volume there was before. " +
                                         "shuffle: true or false. repeat: \"off\", \"all\" or \"one\". " +
                                         "sleep: {\"minutes\": 1-600}, {\"songs\": 1-99}, \"end_of_queue\" or \"off\". The others take none",
+                                    shape("number"),
+                                    shape("boolean"),
+                                    shape("string"),
+                                    shape("object") {
+                                        put("properties", JsonObject(mapOf("minutes" to shape("integer"), "songs" to shape("integer"))))
+                                    },
                                 ),
                         ),
                     required = listOf("action"),
@@ -205,7 +214,7 @@ internal class ListenTools(
                     "edit_queue",
                     "Change the queue",
                     "Add songs to what plays next, jump to a song of the queue, or remove, move or clear what comes next. Rows come from now_playing.",
-                    AiToolAccess.LISTEN,
+                    AiToolAccess.QUEUE,
                     readOnly = false,
                     destructive = true,
                     takes =
@@ -229,11 +238,11 @@ internal class ListenTools(
 
     private suspend fun nowPlaying(call: ToolCall): JsonObject {
         val limit = call.arguments.whole("upcoming", 0..UPCOMING) ?: 10
-        val showsSource = call.sees(AiToolAccess.LIBRARY)
         return withContext(Dispatchers.Main) {
+            val queue = handler.queueData.value?.data
+            val showsSource = call.seesSource(queue)
             val state = handler.nowPlayingState.value
             val controls = handler.controlState.value
-            val queue = handler.queueData.value?.data
             val id = playingId()
             val upcoming = queue?.upcoming.orEmpty().take(limit)
             catalog.tell(listOfNotNull(queue?.playing) + upcoming)
@@ -305,12 +314,23 @@ internal class ListenTools(
             else -> null
         }
 
+    /**
+     * Whether the answer may say which list [queue] plays from. Replay Mix is made of what was listened to, and says so of
+     * every song in it. So can the lists without an id and the queue of the last run of the app, which are not told at all.
+     */
+    private suspend fun ToolCall.seesSource(queue: QueueData.Data?): Boolean {
+        val id = queue?.playlistId?.takeUnless { it == LOCAL_PLAYLIST_ID_SAVED_QUEUE } ?: return false
+        return sees(AiToolAccess.LIBRARY) && (id != REPLAY_MIX_PLAYLIST_ID || sees(AiToolAccess.HISTORY))
+    }
+
     /** The list the queue plays from. Nothing in a Listen Together room, where the queue is not that list's. */
     private fun QueueData.Data.toSource(): JsonObject? {
         if (playing == null) return null
         val id = playlistId?.let(AiItemId::ofQueue)
         val name = playlistName?.takeIf { it.isNotBlank() }
         if (id == null && name == null) return null
+        // Any list goes on as the radio of its last song and keeps its name, Replay Mix too.
+        if (playlistId.orEmpty().startsWith(SONG_RADIO)) return buildJsonObject { put("kind", "radio") }
         return buildJsonObject {
             put("kind", if (isRadio) "radio" else id?.kind?.word ?: if (playlistType == PlaylistType.ALBUM) "album" else "playlist")
             name?.let { put("name", it) }
@@ -400,8 +420,11 @@ internal class ListenTools(
         if (asked.size > 1 && asked.any { it.kind != AiItemId.Kind.SONG }) {
             fail("Several ids can only be songs. Play one album, artist, playlist or podcast at a time")
         }
+        val count = starter.count
         val ids = asked.map { catalog.settled(call, it) }
         ids.forEach { catalog.admit(call, it) }
+        // A link is looked up before this takes the place of anything.
+        if (starter.count != count) fail(ELSE_STARTED)
         val isSong = ids.singleOrNull()?.kind == AiItemId.Kind.SONG
         return start(call, isSong) { start, begins -> startPlaying(call, ids, shuffle, start, begins) }
     }
@@ -420,7 +443,7 @@ internal class ListenTools(
                     songs to chip.await()
                 }
             start.missing = ids.filterIndexed { index, _ -> seeds[index] == null }.map { it.toString() }
-            if (taste != null && chip == null) start.note = "YouTube Music did not say how to set the taste, so the radio is as it comes"
+            if (taste != null && chip == null) start.note = "The taste could not be set, so the radio is as it comes"
             val tokens = seeds.filterNotNull().distinct().ifEmpty { unreachable() }.map { SONG_SEED + it }
             val radio = home.radioId(tokens, listOfNotNull(chip)) ?: unreachable()
             val playlist = catalog.playlist(radio)
@@ -459,10 +482,9 @@ internal class ListenTools(
         work: suspend QueueStarter.(Start, suspend (Track) -> Unit) -> Unit,
     ): JsonObject {
         refuseGuest()
-
         val start = Start()
         val job =
-            starter.start {
+            starter.start(numbered = { call.startedAs = it }) {
                 try {
                     startAndWait(call, isSong, start, work)
                 } catch (cancelled: CancellationException) {
@@ -483,9 +505,9 @@ internal class ListenTools(
             withContext(NonCancellable + Dispatchers.Main) { if (!start.hasBegun) job.cancel() }
             throw gone
         }
-        if (job.isCancelled) fail("Something else was started in the meantime")
+        if (job.isCancelled) fail(ELSE_STARTED)
         start.failure?.let(::fail)
-        val showsSource = call.sees(AiToolAccess.LIBRARY)
+        val showsSource = call.seesSource(start.queue)
         return buildJsonObject {
             start.queue?.playing?.let { put("playing", it.toJson()) }
             if (showsSource) start.queue?.toSource()?.let { put("from", it) }
@@ -591,7 +613,8 @@ internal class ListenTools(
     /** What the player would turn down with no more than a message on its own screen. */
     private suspend fun refuseUnplayable(first: Track, isSong: Boolean) {
         if (first.isExplicit && dataStore.explicitContentEnabled.first() == DataStoreManager.FALSE) {
-            fail("Explicit songs are switched off in SimpMusic, and \"${first.title}\" is one")
+            // Not which one: it can be the song that is played most, and a refusal is not held for something private.
+            fail("Explicit songs are switched off in SimpMusic, and the one this begins with is explicit")
         }
         if (isSong && AppNetwork.current.offlineOnly &&
             songs.getSongById(first.videoId).first()?.downloadState != DownloadState.STATE_DOWNLOADED
@@ -607,8 +630,11 @@ internal class ListenTools(
     private suspend fun control(call: ToolCall): JsonObject {
         val action = call.arguments.word("action", CONTROLS).required("action")
         val act = action(action, call.arguments)
+        val count = starter.count
         turn.take(call) {
             withContext(Dispatchers.Main) {
+                // It was meant for the music that played as it was asked for, and can have waited for its turn.
+                if (action in setOf("next", "previous") && starter.count != count) fail(ELSE_STARTED)
                 if (action in setOf("next", "previous", "seek", "shuffle", "repeat")) refuseGuest()
                 if (action in setOf("play", "pause", "next", "previous", "seek") && playingId() == null) fail(NOTHING_PLAYING)
                 act()
@@ -714,7 +740,10 @@ internal class ListenTools(
                 val tracks = found.filterNotNull().ifEmpty { unreachable() }
                 val missing = ids.filterIndexed { index, _ -> found[index] == null }
                 changeQueue(call) {
-                    if (!handler.addToQueue(tracks, next = action == "add_next")) fail("SimpMusic could not add them to the queue")
+                    // Into an empty queue they begin to play.
+                    if (handler.queueData.value?.data?.listTracks.isNullOrEmpty()) call.need(AiToolAccess.PLAY)
+                    val source = if (call.extendsQueue) QueueSource.CONTEXT else QueueSource.QUEUED
+                    if (!handler.addToQueue(tracks, next = action == "add_next", source)) fail("SimpMusic could not add them to the queue")
                     call.tell(AiToolChange.QUEUE_ADDED, tracks.size, tracks.singleOrNull()?.title)
                 }
                 buildJsonObject {
@@ -725,6 +754,7 @@ internal class ListenTools(
             "remove" -> {
                 val rows = arguments.rows("rows", SONGS_AT_ONCE).required("rows").toSet()
                 changeQueue(call, asHost = true) {
+                    if (call.extendsQueue) refuseQueued(rows)
                     if (!handler.removeFromQueue(rows, all = true)) fail(QUEUE_CHANGED)
                     call.tell(AiToolChange.QUEUE_REMOVED, rows.size)
                 }
@@ -734,17 +764,25 @@ internal class ListenTools(
                 val row = arguments.row("row").required("row")
                 val after = arguments.row("after_row")
                 changeQueue(call, asHost = true) {
-                    val behind = after ?: handler.queueData.value?.data?.playingRowId ?: fail("Nothing is playing")
+                    if (call.extendsQueue) refuseQueued(setOf(row))
+                    val queue = handler.queueData.value?.data
+                    // In front of what the user has queued it would come before it, and be taken for something they queued.
+                    val queued = if (call.extendsQueue) queue?.upcoming.orEmpty().filter { it.queueSource == QueueSource.QUEUED }.map { it.rowId } else emptyList()
+                    val isInFront = after == null || after == queue?.playingRowId || after in queued
+                    val behind = queued.lastOrNull()?.takeIf { isInFront } ?: after ?: queue?.playingRowId ?: fail("Nothing is playing")
                     if (!handler.moveQueueRow(row, behind)) fail("That row cannot go there. $QUEUE_CHANGED")
                 }
                 DONE
             }
             "play" -> {
+                val count = starter.count
+                call.need(AiToolAccess.PLAY)
                 val row = arguments.row("row").required("row")
                 changeQueue(call, asHost = true) {
+                    if (starter.count != count) fail(ELSE_STARTED)
                     if (handler.queueData.value?.data?.reachable.orEmpty().none { it.rowId == row }) fail(QUEUE_CHANGED)
                     // What was asked for before and is still being looked up must not take the row's place.
-                    starter.cancel()
+                    call.startedAs = starter.cancel()
                     handler.playQueueRow(row)
                 }
                 DONE
@@ -759,16 +797,27 @@ internal class ListenTools(
         }
     }
 
+    /** What the user has queued by hand is left alone by somebody nobody has asked. */
+    private fun refuseQueued(rows: Set<Long>) {
+        val queue = handler.queueData.value?.data?.reachable.orEmpty()
+        if (queue.any { it.rowId in rows && it.queueSource == QueueSource.QUEUED }) fail("The user has queued that by hand, so it stays where it is")
+    }
+
     private suspend fun changeQueue(call: ToolCall, asHost: Boolean = false, edit: suspend () -> Unit) =
         turn.take(call) {
             withContext(Dispatchers.Main) {
-                if (asHost) refuseGuest()
+                // What a guest queues is their own wish. Nobody else puts music into somebody's room.
+                if (asHost || call.extendsQueue) refuseGuest()
+                if (call.extendsQueue && handler.sleepTimerState.value.atQueueEnd) fail("The user wants the music to stop at the end of this queue, so it stays as it is")
                 edit()
             }
         }
 
     private companion object {
         const val TAG = "AiTools"
+
+        /** What the radio of one song is called, and what a queue is once it has played to its end. */
+        const val SONG_RADIO = "RDAMVM"
 
         /** What the radio builder calls a song that was picked. */
         const val SONG_SEED = "RDATv"

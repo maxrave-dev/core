@@ -30,10 +30,12 @@ import com.maxrave.data.library.toPodcastsEntity
 import com.maxrave.domain.data.entities.AlbumEntity
 import com.maxrave.domain.data.entities.ArtistEntity
 import com.maxrave.domain.data.entities.LocalPlaylistEntity
+import com.maxrave.domain.data.entities.PairSongLocalPlaylist
 import com.maxrave.domain.data.entities.PlaylistEntity
 import com.maxrave.domain.data.entities.PodcastsEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.aitools.AiLibraryList
+import com.maxrave.domain.data.model.aitools.AiPreviewKind
 import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.aitools.AiToolChange
 import com.maxrave.domain.data.model.browse.album.Track
@@ -67,9 +69,11 @@ import kotlinx.serialization.json.put
 
 /** How long an answer waits for a long change, and a change for the one before it. */
 private const val ANSWER_LIMIT_MS = 5_000L
+private const val AGENT_LIMIT_MS = 60_000L
 private const val SONGS_AT_ONCE = 100
 private const val RECENT = 30
 private const val STILL_BUSY = "SimpMusic is still changing a playlist. Try again in a moment"
+private const val OTHER_NAME = "The name does not fit, so nothing was deleted"
 private const val PLAYLIST_CHANGED = "The playlist has changed. Open it again for the rows it has now"
 
 private val LIBRARY_KINDS =
@@ -133,7 +137,7 @@ internal class LibraryTools(
                     "save_item",
                     "Like, save or follow",
                     "Like a song, save an album, playlist or podcast, follow an artist, or take that back.",
-                    AiToolAccess.LIBRARY,
+                    AiToolAccess.SAVE,
                     readOnly = false,
                     takes =
                         mapOf(
@@ -149,8 +153,9 @@ internal class LibraryTools(
                     "edit_playlist",
                     "Change a playlist",
                     "Make a playlist in SimpMusic, rename or delete it, add, remove and move its songs, or put them all in a new order. " +
-                        "Rows come from open_item.",
-                    AiToolAccess.LIBRARY,
+                        "Rows come from open_item. SimpMusic shows the user each change before it is made: they can say no, give a new playlist " +
+                        "another name, or leave songs out, which the answer tells.",
+                    AiToolAccess.PLAYLISTS,
                     readOnly = false,
                     destructive = true,
                     takes =
@@ -261,7 +266,8 @@ internal class LibraryTools(
         val onYouTube = job.await()
         return buildJsonObject {
             put("saved", saved)
-            onYouTube?.let { put("on_youtube", it) }
+            // Told only of what has changed, so that it says what was saved before.
+            onYouTube?.takeIf { call.sees(AiToolAccess.LIBRARY) }?.let { put("on_youtube", it) }
         }
     }
 
@@ -345,15 +351,17 @@ internal class LibraryTools(
         val action = arguments.word("action", PLAYLIST_EDITS).required("action")
         if (action == "create") {
             val name = arguments.text("name", 150).required("name")
-            return add(call, arguments.songs("ids", SONGS_AT_ONCE).orEmpty(), name, AiToolChange.PLAYLIST_CREATED) { edits.createPlaylist(name, "") }
+            return add(call, arguments.songs("ids", SONGS_AT_ONCE).orEmpty(), name, AiPreviewKind.CREATE, total = 0) { edits.createPlaylist(it, "") }
         }
         val id = arguments.id("id").required("id")
         if (id.kind != AiItemId.Kind.MY_PLAYLIST) fail("Only a my_playlist: can be changed. create makes a new one")
+        // Its name is in every answer, and is the library's to tell.
+        call.need(AiToolAccess.LIBRARY)
         val playlist = catalog.myPlaylist(id.value.toLong())
         return when (action) {
             "add" -> {
                 val ids = arguments.songs("ids", SONGS_AT_ONCE).required("ids")
-                add(call, ids, playlist.title, AiToolChange.PLAYLIST_ADDED) { playlist.id }
+                add(call, ids, playlist.title, AiPreviewKind.ADD, playlist.tracks.orEmpty().size) { playlist.id }
             }
             "remove" -> remove(call, playlist, arguments.rows("rows", SONGS_AT_ONCE).required("rows"))
             "rename" -> rename(call, playlist, arguments.text("name", 150).required("name"))
@@ -392,15 +400,21 @@ internal class LibraryTools(
         what: AiToolChange,
         changes: Flow<PlaylistEdit>,
     ) {
-        changes.collect { edit ->
-            val isMade = edit.said is LocalResource.Success && edit.index !in value.changed
-            update { it.after(edit) }
-            // Song by song: YouTube's part can take minutes, and an open page must not show what is no longer there.
-            if (isMade && what != AiToolChange.PLAYLIST_RENAMED) reordered(value.playlist)
+        try {
+            changes.collect { edit ->
+                val isMade = edit.said is LocalResource.Success && edit.index !in value.changed
+                update { it.after(edit) }
+                if (what == AiToolChange.PLAYLIST_ADDED || what == AiToolChange.PLAYLIST_CREATED) call.onAdded(value.changed.size, value.total)
+                // Song by song: YouTube's part can take minutes, and an open page must not show what is no longer there.
+                if (isMade) reordered(value.playlist)
+            }
+        } catch (_: ToolFailure) {
+            // Switched off while it was at it. What is changed by then is still told.
         }
         update { it.copy(isOver = true) }
         val end = value
         if (end.changed.isNotEmpty() || what == AiToolChange.PLAYLIST_CREATED) call.tell(what, end.changed.size, name)
+        // Not left to the agent: its answer can be stopped, or its provider be gone by then.
         if (end.notOnYouTube.isNotEmpty()) call.tell(AiToolChange.PLAYLIST_NOT_ON_YOUTUBE, end.notOnYouTube.size, name)
     }
 
@@ -413,7 +427,8 @@ internal class LibraryTools(
         more: JsonObjectBuilder.(Progress) -> Unit = {},
     ): JsonObject {
         val job = turn.takeWithin(ANSWER_LIMIT_MS, call, work) ?: fail(STILL_BUSY)
-        withTimeoutOrNull(ANSWER_LIMIT_MS) { job.await() }
+        // The agent has more time. But a downloaded playlist downloads each song before the next is added.
+        withTimeoutOrNull(if (call.isAgent) AGENT_LIMIT_MS else ANSWER_LIMIT_MS) { job.await() }
         val now = progress.value
         if (now.isOver && now.total > 0 && now.changed.isEmpty()) fail("SimpMusic could not change the playlist")
         if (now.playlist == 0L) fail(STILL_BUSY)
@@ -422,49 +437,68 @@ internal class LibraryTools(
             put("name", name)
             more(now)
             if (now.stillGoing > 0) put("still_going", now.stillGoing)
+            if (now.notOnYouTube.isNotEmpty()) put("not_on_youtube", "The playlist changed in SimpMusic, but YouTube did not take it over. The app has told the user")
         }
     }
 
     private suspend fun add(
         call: ToolCall,
         ids: List<String>,
-        name: String,
-        what: AiToolChange,
-        playlist: suspend () -> Long,
+        asked: String,
+        kind: AiPreviewKind,
+        total: Int,
+        playlist: suspend (name: String) -> Long,
     ): JsonObject {
         val found = catalog.tracks(ids)
-        val tracks = found.filterNotNull()
-        if (tracks.isEmpty() && ids.isNotEmpty()) unreachable()
+        val songs = found.filterNotNull()
+        if (songs.isEmpty() && ids.isNotEmpty()) unreachable()
         val missing = ids.filterIndexed { index, _ -> found[index] == null }
+        val answer = call.preview(kind, asked, songs = songs, total = total)
+        val name = answer.name?.takeIf { kind == AiPreviewKind.CREATE } ?: asked
+        val what = if (kind == AiPreviewKind.CREATE) AiToolChange.PLAYLIST_CREATED else AiToolChange.PLAYLIST_ADDED
+        val tracks = songs.filterIndexed { index, _ -> index !in answer.without }
+        if (tracks.isEmpty() && kind == AiPreviewKind.ADD) fail(REFUSED)
         val progress = MutableStateFlow(Progress(total = tracks.size))
         val work: suspend () -> Unit = {
-            val id = playlist()
+            val id = playlist(name)
             progress.update { it.copy(playlist = id) }
             tracks.forEach { edits.stored(it) }
             val picked = edits.newTo(id, tracks.map { it.videoId })
             val isNew = picked.mapTo(HashSet()) { it.videoId }
             progress.update { now -> now.copy(total = picked.size, alreadyThere = tracks.map { it.videoId }.filterNot(isNew::contains)) }
-            progress.follow(call, name, what, edits.add(id, picked, NO_WORDS))
+            progress.follow(call, name, what, edits.add(id, picked, NO_WORDS, before = call::check))
         }
         return change(call, name, progress, work) { now ->
             put("added", now.changed.size)
             if (now.alreadyThere.isNotEmpty()) put("already_there", texts(now.alreadyThere.map { "song:$it" }))
             if (missing.isNotEmpty()) put("not_found", texts(missing.map { "song:$it" }))
+            val leftOut = songs.filterIndexed { index, _ -> index in answer.without }
+            if (leftOut.isNotEmpty()) put("left_out_by_user", texts(leftOut.map { "song:${it.videoId}" }))
         }
     }
 
-    private suspend fun remove(call: ToolCall, playlist: LocalPlaylistEntity, rows: List<Long>): JsonObject {
+    private suspend fun remove(call: ToolCall, playlist: LocalPlaylistEntity, asked: List<Long>): JsonObject {
+        val now = catalog.myRows(playlist.id)
+        if (asked.any { row -> now.none { it.id.toLong() == row } }) fail(PLAYLIST_CHANGED)
+        val songs = catalog.songsIn(now.filter { it.id.toLong() in asked })
+        val answer = call.preview(AiPreviewKind.REMOVE, playlist.title, songs = songs.map { it.second }, total = now.size)
+        val stay = songs.filterIndexed { index, _ -> index in answer.without }.mapTo(HashSet()) { it.first.toLong() }
+        val rows = (asked - stay).ifEmpty { fail(REFUSED) }
         val progress = MutableStateFlow(Progress(playlist.id, rows.size))
         val work: suspend () -> Unit = {
             val there = catalog.myRows(playlist.id).associate { it.id.toLong() to it.songId }
             val picked = rows.map { row -> row.toInt() to (there[row] ?: fail(PLAYLIST_CHANGED)) }
-            val changes = edits.remove(playlist.id, picked, NO_WORDS) ?: fail(PLAYLIST_CHANGED)
+            val changes = edits.remove(playlist.id, picked, NO_WORDS, before = call::check) ?: fail(PLAYLIST_CHANGED)
             progress.follow(call, playlist.title, AiToolChange.PLAYLIST_REMOVED, changes)
         }
-        return change(call, playlist.title, progress, work) { now -> put("removed", now.changed.size) }
+        return change(call, playlist.title, progress, work) { after ->
+            put("removed", after.changed.size)
+            if (stay.isNotEmpty()) put("left_in_by_user", stay.size)
+        }
     }
 
     private suspend fun rename(call: ToolCall, playlist: LocalPlaylistEntity, name: String): JsonObject {
+        call.preview(AiPreviewKind.RENAME, playlist.title, newName = name)
         val progress = MutableStateFlow(Progress(playlist.id, total = 1))
         val changes = edits.rename(playlist.id, name, NO_WORDS).map { PlaylistEdit(0, it) }
         return change(call, name, progress, work = { progress.follow(call, name, AiToolChange.PLAYLIST_RENAMED, changes) })
@@ -472,6 +506,10 @@ internal class LibraryTools(
 
     private suspend fun move(call: ToolCall, playlist: LocalPlaylistEntity, row: Long, after: Long?): JsonObject {
         if (row == after) fail("A row cannot go after itself")
+        val named = catalog.songsIn(catalog.myRows(playlist.id).filter { it.id.toLong() == row || it.id.toLong() == after })
+        val moved = named.filter { it.first.toLong() == row }.ifEmpty { fail(PLAYLIST_CHANGED) }
+        val behind = after?.let { place -> (named.firstOrNull { it.first.toLong() == place } ?: fail(PLAYLIST_CHANGED)).second.title }
+        call.preview(AiPreviewKind.MOVE, playlist.title, after = behind, songs = moved.map { it.second })
         val progress = MutableStateFlow(Progress(playlist.id, total = 1))
         val work: suspend () -> Unit = {
             // Read right before the move, which goes by places.
@@ -499,11 +537,13 @@ internal class LibraryTools(
         if (playlist.syncState != LocalPlaylistEntity.YouTubeSyncState.NotSynced) {
             fail("This playlist is linked to YouTube, where songs can only move one at a time: use move")
         }
+        val now = catalog.myRows(playlist.id)
+        val songs = catalog.songsIn(now).toMap()
+        val wanted = rows?.map { if (it in 1L..Int.MAX_VALUE) it.toInt() else fail(PLAYLIST_CHANGED) } ?: sorted(now, songs, by.required("by"))
+        if (wanted.size != now.size || !now.all { it.id in wanted }) fail(PLAYLIST_CHANGED)
+        call.preview(AiPreviewKind.ORDER, playlist.title, songs = wanted.mapNotNull(songs::get), total = now.size)
         val progress = MutableStateFlow(Progress(playlist.id, total = 1))
         val work: suspend () -> Unit = {
-            val wanted = rows?.map { if (it in 1L..Int.MAX_VALUE) it.toInt() else fail(PLAYLIST_CHANGED) } ?: sorted(playlist.id, by.required("by"))
-            // Sorting has read every song of it.
-            call.check()
             if (!localPlaylists.setPlaylistOrder(playlist.id, wanted)) fail(PLAYLIST_CHANGED)
             reordered(playlist.id)
             call.tell(AiToolChange.PLAYLIST_ORDERED, name = playlist.title)
@@ -514,10 +554,7 @@ internal class LibraryTools(
         }
     }
 
-    private suspend fun sorted(playlist: Long, by: String): List<Int> {
-        val rows = catalog.myRows(playlist)
-        val songs = catalog.songsIn(rows).toMap()
-
+    private fun sorted(rows: List<PairSongLocalPlaylist>, songs: Map<Int, Track>, by: String): List<Int> {
         fun <T : Comparable<T>> along(key: (Track) -> T) = rows.sortedBy { row -> songs[row.id]?.let(key) }
         return when (by) {
             "title" -> along { searchKey(it.title) }
@@ -535,9 +572,11 @@ internal class LibraryTools(
         if (listOf("ids", "rows", "by", "row", "after_row").any { call.arguments[it] != null }) {
             fail("delete takes the whole playlist away, with id and name alone. To take songs out of it use remove")
         }
+        if (playlist.title != name) fail(OTHER_NAME)
+        call.preview(AiPreviewKind.DELETE, playlist.title, total = playlist.tracks.orEmpty().size)
         val job =
             turn.takeWithin(ANSWER_LIMIT_MS, call) {
-                if (!localPlaylists.deleteLocalPlaylistNamed(playlist.id, name)) fail("The name does not fit, so nothing was deleted")
+                if (!localPlaylists.deleteLocalPlaylistNamed(playlist.id, name)) fail(OTHER_NAME)
                 call.tell(AiToolChange.PLAYLIST_DELETED, name = playlist.title)
             } ?: fail(STILL_BUSY)
         job.await()

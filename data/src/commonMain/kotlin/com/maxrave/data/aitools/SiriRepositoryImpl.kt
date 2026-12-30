@@ -20,6 +20,7 @@
 package com.maxrave.data.aitools
 
 import com.maxrave.common.searchKey
+import com.maxrave.domain.data.model.aitools.AiCaller
 import com.maxrave.domain.data.model.aitools.AiLibraryList
 import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.siri.SiriFailure
@@ -129,10 +130,10 @@ internal class SiriRepositoryImpl(
 
     private fun String.isWithin(words: String) = isNotEmpty() && " $this " in " $words "
 
-    /** Not a word about playlists while "Change my library" is off: what is asked for is then looked up as anything else is. */
+    /** Not a word about playlists while "My library" is not ticked: what is asked for is then looked up as anything else is. */
     private suspend fun ownPlaylist(name: String): SiriItem? {
-        if (name.isEmpty() || !tools.settings.first().library) return null
-        return ask("library", library = true) {
+        if (name.isEmpty() || !tools.settings.first().of(AiCaller.OUTSIDE).allows(AiToolAccess.LIBRARY)) return null
+        return ask("library", AiToolAccess.LIBRARY) {
             put("kind", "my_playlists")
             put("query", name.take(LONGEST_QUERY))
             put("limit", 100)
@@ -155,7 +156,7 @@ internal class SiriRepositoryImpl(
         AiLibraryList.entries.map { it.toItem() }.firstOrNull { it.id == id }?.let { return it }
         val meant = AiItemId.of(id)?.toString() ?: throw SiriFailure(Reason.NOT_FOUND)
         val answer =
-            ask("open_item", library = meant.isOwnPlaylist(), granted = grantedFor(meant)) {
+            ask("open_item", meant.library(), granted = grantedFor(meant)) {
                 put("id", meant)
                 put("limit", 1)
             }
@@ -164,14 +165,14 @@ internal class SiriRepositoryImpl(
     }
 
     override suspend fun playlists(): List<SiriItem> =
-        ask("library", library = true) {
+        ask("library", AiToolAccess.LIBRARY) {
             put("kind", "my_playlists")
             put("limit", 100)
         }.items()
 
     override suspend fun play(id: String, shuffle: Boolean, repeat: Boolean): SiriItem? {
         val answer =
-            ask("play", library = id.isOwnPlaylist(), granted = grantedFor(id)) {
+            ask("play", id.library(), granted = grantedFor(id)) {
                 put("ids", texts(listOf(id)))
                 put("shuffle", shuffle)
             }
@@ -180,7 +181,7 @@ internal class SiriRepositoryImpl(
     }
 
     override suspend fun resume(shuffle: Boolean, repeat: Boolean): SiriItem? {
-        checkSwitches()
+        checkSwitches(AiToolAccess.PLAY)
         // Not the tool: a queue that is only saved is not in the player yet when Siri has just started the app.
         if (!withContext(Dispatchers.Main) { handler.restoreQueueAndPlay() }) throw SiriFailure(Reason.NO_QUEUE)
         if (shuffle) control("shuffle") { put("value", true) }
@@ -226,14 +227,14 @@ internal class SiriRepositoryImpl(
     }
 
     override suspend fun save(id: String, saved: Boolean) {
-        ask("save_item", library = true) {
+        ask("save_item", AiToolAccess.SAVE) {
             put("id", id)
             put("saved", saved)
         }
     }
 
     override suspend fun dislike(id: String) {
-        checkSwitches(library = true)
+        checkSwitches(AiToolAccess.SAVE)
         val song = AiItemId.of(id)?.takeIf { it.kind == AiItemId.Kind.SONG }?.value ?: throw SiriFailure(Reason.FAILED)
         // As the song's own menu does it: the player is told first, for "Skip disliked songs".
         handler.onSongDisliked(song)
@@ -241,7 +242,7 @@ internal class SiriRepositoryImpl(
     }
 
     override suspend fun unrate(id: String) {
-        checkSwitches(library = true)
+        checkSwitches(AiToolAccess.SAVE)
         val song = AiItemId.of(id)?.takeIf { it.kind == AiItemId.Kind.SONG }?.value ?: return save(id, saved = false)
         val row = songs.getSongById(song).firstOrNull()
         if (row?.liked == true) {
@@ -254,10 +255,11 @@ internal class SiriRepositoryImpl(
     }
 
     override suspend fun addToPlaylist(playlist: String, id: String): Boolean {
-        checkSwitches(library = true)
+        checkSwitches(AiToolAccess.PLAYLISTS)
         val added = songsOf(id)
         val answer =
-            ask("edit_playlist", library = true) {
+            // Siri has named the song and the playlist to the user, and was told to go on.
+            ask("edit_playlist", AiToolAccess.PLAYLISTS, agreed = true) {
                 put("action", "add")
                 put("id", playlist)
                 put("ids", texts(added))
@@ -269,7 +271,7 @@ internal class SiriRepositoryImpl(
     private suspend fun songsOf(id: String): List<String> {
         if (id.isSong()) return listOf(id)
         val opened =
-            ask("open_item", library = id.isOwnPlaylist(), granted = grantedFor(id)) {
+            ask("open_item", id.library(), granted = grantedFor(id)) {
                 put("id", id)
                 put("limit", SONGS_AT_ONCE)
             }
@@ -280,10 +282,10 @@ internal class SiriRepositoryImpl(
             .ifEmpty { throw SiriFailure(Reason.EMPTY) }
     }
 
-    private suspend fun checkSwitches(library: Boolean = false) {
-        val now = tools.settings.first()
+    private suspend fun checkSwitches(needs: AiToolAccess = AiToolAccess.LISTEN) {
+        val now = tools.settings.first().of(AiCaller.OUTSIDE)
         if (!now.enabled) throw SiriFailure(Reason.OFF)
-        if (library && !now.library) throw SiriFailure(Reason.LIBRARY_OFF)
+        if (!now.allows(needs)) throw SiriFailure(Reason.NOT_TICKED)
     }
 
     /**
@@ -299,17 +301,18 @@ internal class SiriRepositoryImpl(
 
     private suspend fun ask(
         tool: String,
-        library: Boolean = false,
+        needs: AiToolAccess = AiToolAccess.LISTEN,
         granted: Set<AiToolAccess> = emptySet(),
+        agreed: Boolean = false,
         arguments: JsonObjectBuilder.() -> Unit,
     ): JsonObject {
-        checkSwitches(library)
-        val answer = tools.call(tool, buildJsonObject(arguments), CALLER, granted = granted)
+        checkSwitches(needs)
+        val answer = tools.call(tool, buildJsonObject(arguments), CALLER, granted = granted, agreed = agreed)
         if (answer.isError) {
             throw SiriFailure(
                 when {
-                    // The main switch is on, so it is the other one.
-                    answer.text.startsWith(NOT_ALLOWED) -> Reason.LIBRARY_OFF
+                    // The main switch is on, so it is something that is not ticked.
+                    answer.text.startsWith(NOT_ALLOWED) -> Reason.NOT_TICKED
                     answer.text == NO_SONGS -> Reason.EMPTY
                     answer.text == NOTHING_PLAYING -> Reason.NOTHING_PLAYING
                     answer.text == DOWNLOADED_ONLY -> Reason.DOWNLOADED_ONLY
@@ -326,7 +329,8 @@ internal class SiriRepositoryImpl(
 
     private fun String.isSong() = startsWith("${AiItemId.Kind.SONG.word}:")
 
-    private fun String.isOwnPlaylist() = startsWith("${AiItemId.Kind.MY_PLAYLIST.word}:")
+    /** What opening it needs beside the tool itself. */
+    private fun String.library() = if (startsWith("${AiItemId.Kind.MY_PLAYLIST.word}:")) AiToolAccess.LIBRARY else AiToolAccess.LISTEN
 
     private fun JsonObject.items(name: String = "items"): List<SiriItem> =
         (get(name) as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.toItem() }

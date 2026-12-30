@@ -19,17 +19,26 @@
 
 package com.maxrave.data.aitools
 
+import com.maxrave.domain.data.model.aitools.AiAllowance
+import com.maxrave.domain.data.model.aitools.AiCaller
+import com.maxrave.domain.data.model.aitools.AiPreview
+import com.maxrave.domain.data.model.aitools.AiPreviewAnswer
+import com.maxrave.domain.data.model.aitools.AiPreviewKind
 import com.maxrave.domain.data.model.aitools.AiTool
 import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.aitools.AiToolChange
 import com.maxrave.domain.data.model.aitools.AiToolUse
-import com.maxrave.domain.data.model.aitools.AiToolsSettings
+import com.maxrave.domain.data.model.browse.album.Track
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.LocalDate
@@ -43,10 +52,29 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 
 /** Why a tool did nothing, or no more than it did, in words for the AI. */
-internal class ToolFailure(message: String) : Exception(message)
+internal open class ToolFailure(message: String) : Exception(message)
 
 /** How a refusal by the switches begins. */
 internal const val NOT_ALLOWED = "Not allowed"
+
+/** Each thing to tick, as the settings call it. */
+private val AiToolAccess.label: String
+    get() =
+        when (this) {
+            AiToolAccess.LISTEN -> ""
+            AiToolAccess.LIBRARY -> "My library"
+            AiToolAccess.HISTORY -> "Listening history"
+            AiToolAccess.PLAY -> "Play music"
+            AiToolAccess.QUEUE -> "Change the queue"
+            AiToolAccess.SAVE -> "Like, save and follow"
+            AiToolAccess.PLAYLISTS -> "Change playlists"
+            AiToolAccess.SOUND -> "Change the sound"
+            AiToolAccess.OUTPUTS -> "Choose where it plays"
+            AiToolAccess.VIEW -> "Open pages in the app"
+        }
+
+/** How many songs of a long playlist a preview shows. */
+private const val PREVIEW_SONGS = 200
 
 internal fun fail(message: String): Nothing = throw ToolFailure(message)
 
@@ -56,28 +84,62 @@ internal class ToolEntry(val tool: AiTool, val run: suspend (ToolCall) -> JsonOb
 internal class ToolCall(
     val arguments: ToolArguments,
     val caller: String,
+    private val from: AiCaller,
     access: AiToolAccess,
-    private val settings: Flow<AiToolsSettings>,
+    private val allowance: Flow<AiAllowance>,
+    private val previews: AiPreviewsImpl,
     private val stillOpen: () -> Boolean,
     private val told: (AiToolUse) -> Unit,
     private val granted: Set<AiToolAccess> = emptySet(),
+    private val agreed: Boolean = false,
+    /** What is added to the queue is a part of the music that plays, and no song that was queued by hand. */
+    val extendsQueue: Boolean = false,
+    /** Hears how many of how many songs a playlist has got so far. */
+    val onAdded: (done: Int, total: Int) -> Unit = { _, _ -> },
 ) {
     private val needed = mutableSetOf(access)
 
-    private fun AiToolsSettings.lets(access: AiToolAccess) = allows(access) || enabled && access in granted
+    val isAgent get() = from == AiCaller.AGENT
+
+    /** See [AiToolAnswer.startedAs]. */
+    var startedAs: Int? = null
+
+    /** What it answers with can come from there: it has asked whether it may. */
+    val tellsHistory get() = AiToolAccess.HISTORY in needed
+
+    private fun AiAllowance.lets(access: AiToolAccess) = allows(access) || enabled && access in granted
 
     /** Asked as the call begins, right before it changes anything, and before the answer goes out. */
     suspend fun check() {
+        val now = allowance.first()
         if (!stillOpen()) fail("SimpMusic no longer takes calls this way. Connect again")
-        val now = settings.first()
         val refused = needed.firstOrNull { !now.lets(it) } ?: return
-        val switch =
-            when {
-                !now.enabled || refused == AiToolAccess.LISTEN -> "Let AI apps control SimpMusic"
-                refused == AiToolAccess.LIBRARY -> "Change my library"
-                else -> "Read my listening history"
-            }
-        fail("$NOT_ALLOWED. The user can turn on \"$switch\" in SimpMusic: Settings, AI apps")
+        if (!now.enabled) fail("$NOT_ALLOWED. The user has switched this off in SimpMusic: Settings, AI")
+        fail("$NOT_ALLOWED. The user can tick \"${refused.label}\" in SimpMusic: Settings, AI")
+    }
+
+    /**
+     * Shows the user what is about to change, and comes back once they have said yes. To be called before the change has
+     * its turn, which would hold up every other one for as long as the user thinks.
+     */
+    suspend fun preview(
+        kind: AiPreviewKind,
+        name: String,
+        newName: String? = null,
+        after: String? = null,
+        songs: List<Track> = emptyList(),
+        total: Int = 0,
+    ): AiPreviewAnswer {
+        if (agreed) return AiPreviewAnswer(accepted = true)
+        // Nothing is shown of what would be refused anyway.
+        check()
+        val asked = AiPreview(0, from, caller, kind, name, newName, after, songs.take(PREVIEW_SONGS), total)
+        // What may no longer be done is not left standing there, in the way of the next one.
+        val forbidden = allowance.filter { now -> needed.any { !now.lets(it) } }.map { null }
+        return merge(flow<AiPreviewAnswer?> { emit(previews.ask(asked)) }, forbidden).first() ?: run {
+            check()
+            fail(NOT_ALLOWED)
+        }
     }
 
     suspend fun need(access: AiToolAccess) {
@@ -89,10 +151,10 @@ internal class ToolCall(
      * Has the user hear of [change], about [count] songs or the thing called [name]. For the work itself to say, right
      * after it is done: the answer can be too early for that, and with nobody left to wait for it there is none.
      */
-    fun tell(change: AiToolChange, count: Int = 0, name: String? = null) = told(AiToolUse(caller, change, count, name))
+    fun tell(change: AiToolChange, count: Int = 0, name: String? = null) = told(AiToolUse(from, caller, change, count, name))
 
     /** Whether the answer may also tell of [access]. One that does is refused when that ends before it goes out. */
-    suspend fun sees(access: AiToolAccess): Boolean = settings.first().lets(access).also { if (it) needed += access }
+    suspend fun sees(access: AiToolAccess): Boolean = allowance.first().lets(access).also { if (it) needed += access }
 }
 
 /** The arguments of a call. Whatever is not as the tool's schema says ends the call with a sentence that names it. */

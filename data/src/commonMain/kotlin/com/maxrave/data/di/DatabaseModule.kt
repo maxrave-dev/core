@@ -47,6 +47,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import org.koin.dsl.module
 import org.simpmusic.aiservice.AiClient
+import org.simpmusic.aiservice.Lookup
 import org.simpmusic.lyrics.SimpMusicLyricsClient
 import kotlin.time.ExperimentalTime
 import org.simpmusic.autoeq.AutoEq
@@ -139,6 +140,10 @@ val databaseModule =
 
         single(createdAtStart = true) {
             AiClient()
+        }
+
+        single {
+            Lookup()
         }
 
         single(createdAtStart = true) {

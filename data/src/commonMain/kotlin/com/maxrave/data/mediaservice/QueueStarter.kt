@@ -46,6 +46,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 
 private const val TAG = "QueueStarter"
@@ -77,9 +78,13 @@ class QueueStarter(
     )
 
     private val current = MutableStateFlow<Job?>(null)
+    private val begun = MutableStateFlow(0)
 
-    /** Runs [load] in the place of the one before. [onFailure] gets what went wrong, in words for the user. */
-    fun start(onFailure: (String) -> Unit = {}, load: suspend QueueStarter.() -> Unit): Job {
+    /**
+     * Runs [load] in the place of the one before. [onFailure] gets what went wrong, in words for the user, and [numbered]
+     * what [count] is with this one, before it begins.
+     */
+    fun start(onFailure: (String) -> Unit = {}, numbered: (Int) -> Unit = {}, load: suspend QueueStarter.() -> Unit): Job {
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 load()
@@ -91,14 +96,21 @@ class QueueStarter(
                 onFailure(error.message ?: "Could not play track")
             }
         }
+        numbered(begun.updateAndGet { it + 1 })
         current.getAndUpdate { job }?.cancel()
         // Does nothing when another start has already taken this one's place.
         job.start()
         return job
     }
 
-    fun cancel() {
+    /** Another number each time something is put on, to tell later whether anything was since then. */
+    val count get() = begun.value
+
+    /** What was put on last is not to come any more. Counts as something put on, and answers with what [count] is with it. */
+    fun cancel(): Int {
+        val number = begun.updateAndGet { it + 1 }
         current.getAndUpdate { null }?.cancel()
+        return number
     }
 
     /** [begins] is given the first song when everything is looked up, right before the queue there was goes. */

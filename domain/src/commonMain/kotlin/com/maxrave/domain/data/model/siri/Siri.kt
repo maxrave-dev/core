@@ -32,8 +32,8 @@ class SiriFailure(val reason: Reason) : Exception(reason.name) {
         /** The user has not let Siri control SimpMusic. */
         OFF,
 
-        /** It needs "Change my library", which is off. */
-        LIBRARY_OFF,
+        /** It needs something the user has not ticked for Siri. */
+        NOT_TICKED,
         NOT_FOUND,
 
         /** The list has no songs yet. */

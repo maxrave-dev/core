@@ -200,7 +200,7 @@ internal class SoundTools(
                     "Read or change the sound: the equalizer, a preset, the correction for a pair of headphones, night mode, 8D, reverb, crossfade, " +
                         "speed and pitch. Without arguments it only reads. preset, headphones and bands turn the equalizer on. " +
                         "What it was is given back as before: send that to take a change back.",
-                    AiToolAccess.LISTEN,
+                    AiToolAccess.SOUND,
                     readOnly = false,
                     takes =
                         mapOf(
@@ -220,7 +220,11 @@ internal class SoundTools(
                             "delay" to takesFlag("An echo"),
                             "crossfeed" to takesWord(listOf(OFF, "light", "medium", "strong"), "Lets each ear hear some of the other side, for headphones"),
                             "crossfade" to
-                                takesAny("How songs go over into each other: \"off\", \"auto\", or a number of seconds, one of: ${CROSSFADES.joinToString()}"),
+                                takesAny(
+                                    "How songs go over into each other: \"off\", \"auto\", or a number of seconds, one of: ${CROSSFADES.joinToString()}",
+                                    shape("string"),
+                                    shape("integer"),
+                                ),
                             "speed" to takesDecimal(SPEED_RANGE, "1 is as recorded. Not while crossfade is on"),
                             "pitch" to takesWhole(PITCH_RANGE, "In semitones, 0 is as recorded. Not while crossfade is on"),
                             "output" to takesText("Only with bands and preamp taken out of a before: the output they belong to, as before has it"),
@@ -234,7 +238,7 @@ internal class SoundTools(
                     "Where it plays",
                     "List the speakers and headphones of this computer and the players on the home network SimpMusic can play on, or play on one of them. " +
                         "Listing takes a few seconds.",
-                    AiToolAccess.LISTEN,
+                    AiToolAccess.OUTPUTS,
                     readOnly = false,
                     takes = mapOf("use" to takesText("The name of the one to play on. Only lists them when left out")),
                 ),
@@ -463,8 +467,10 @@ internal class SoundTools(
         val fitting = all.wanted()
         if (fitting.isEmpty()) fail("There is no output of that name. There are: ${all.joinToString { it.name }}")
         if (fitting.size > 1) fail("${fitting.size} outputs are called ${fitting.first().name}, so the user has to pick one in SimpMusic")
+        var wasThere = false
         turn.take(call) {
             val place = places().first.wanted().singleOrNull() ?: fail("The outputs have changed. Look again")
+            wasThere = place.isActive
             // Taking up the receiver that plays already would end its session first.
             if (!place.isActive) {
                 call.check()
@@ -475,7 +481,10 @@ internal class SoundTools(
                 }
             }
         }
-        return buildJsonObject { put("using", fitting.single().name) }
+        return buildJsonObject {
+            put("using", fitting.single().name)
+            if (wasThere) put("note", "It played there already")
+        }
     }
 
     private companion object {

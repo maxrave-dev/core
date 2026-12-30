@@ -39,6 +39,20 @@ class QueueRulesTest {
         val added = queue("C7 C8").rows
         assertEquals("C1 C2 *Q3 Q4 Q7 Q8 C5 | R6", text(QueueRules.add(state.rows, state.current, added, next = false), 2))
         assertEquals("C1 C2 *Q3 Q7 Q8 Q4 C5 | R6", text(QueueRules.add(state.rows, state.current, added, next = true), 2))
+        assertEquals("C1 C2 *Q3 Q4 C5 C7 C8 | R6", text(QueueRules.add(state.rows, state.current, added, next = false, QueueSource.CONTEXT), 2))
+        assertEquals("C1 C2 *Q3 Q4 C7 C8 C5 | R6", text(QueueRules.add(state.rows, state.current, added, next = true, QueueSource.CONTEXT), 2))
+    }
+
+    @Test
+    fun `songs that are a part of the playlist go in while it is shuffled`() {
+        val state = queue("*C2 C1 | R3")
+        val playlist = queue("C1 *C2 | R3").rows
+        val added = queue("C4").rows
+        val rows = QueueRules.add(state.rows, state.current, added, next = false, QueueSource.CONTEXT)
+        assertNull(QueueRules.place(playlist, QueueEdit(rows), 2L, isShuffled = true))
+        val placed = assertNotNull(QueueRules.place(playlist, QueueEdit(rows, playlist + added), 2L, isShuffled = true))
+        assertEquals("C1 *C2 C4 | R3", text(placed.playlist, placed.current))
+        assertEquals(listOf(1, 0, 2, 3), placed.order)
     }
 
     @Test

@@ -113,10 +113,14 @@ internal class QueueEditor(
 
     private fun List<GenericMediaItem>.isRoom(): Boolean = any { it.track == null }
 
-    suspend fun add(tracks: List<Track>, next: Boolean): Boolean {
+    suspend fun add(tracks: List<Track>, next: Boolean, source: QueueSource = QUEUED): Boolean {
         if (tracks.isEmpty()) return false
-        val added = tracks.map { track -> itemFor(track, QUEUED, keepRowId = false) }
-        return awaitEdit { state -> QueueEdit(QueueRules.add(state.rows, state.current, added, next)) }
+        val added = tracks.map { track -> itemFor(track, source, keepRowId = false) }
+        return awaitEdit { state ->
+            val rows = QueueRules.add(state.rows, state.current, added, next, source)
+            // With shuffle on the playlist keeps an order of its own, and these belong in it.
+            QueueEdit(rows, if (source == QUEUED) null else state.playlist + added)
+        }
     }
 
     suspend fun itemFor(track: Track, source: QueueSource, keepRowId: Boolean = true): GenericMediaItem {

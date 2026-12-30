@@ -89,9 +89,9 @@ internal class FindTools(
             ToolEntry(
                 aiTool(
                     "search",
-                    "Search YouTube Music",
-                    "Find songs, videos, albums, artists, playlists or podcasts on YouTube Music. " +
-                        "Gives ids for play, edit_queue, open_item and lyrics.",
+                    "Search",
+                    "Find songs, videos, albums, artists, playlists or podcasts. " +
+                        "Gives their names and ids, for play, edit_queue, open_item and lyrics, and tells nothing else about them.",
                     AiToolAccess.LISTEN,
                     readOnly = true,
                     takes =
@@ -122,7 +122,7 @@ internal class FindTools(
                 aiTool(
                     "discover",
                     "Something to listen to",
-                    "What there is to listen to when nothing in particular is asked for: what YouTube Music suggests to the user, charts, " +
+                    "What there is to listen to when nothing in particular is asked for: what SimpMusic suggests to the user, charts, " +
                         "new releases, music for a mood or a genre, or what the artists the user follows have released.",
                     AiToolAccess.LISTEN,
                     readOnly = true,
@@ -140,7 +140,7 @@ internal class FindTools(
                 aiTool(
                     "open_item",
                     "Open a song, album, artist or playlist",
-                    "See what is in an album, a playlist or a podcast, an artist's songs, albums and singles, or the facts of a song and songs like it. " +
+                    "See what is in an album, a playlist or a podcast, an artist's songs, albums and singles, or of a song its genres, tempo in bpm, key, views, and songs like it. The genres are those of that one song: none are known of an artist or an album, and nothing here tells who somebody is or what is behind a song. " +
                         "$IDS_FROM, or are links of YouTube.",
                     AiToolAccess.LISTEN,
                     readOnly = true,
@@ -232,7 +232,9 @@ internal class FindTools(
         val shelves =
             when (kind) {
                 "for_you" ->
-                    home.getHomeData(viewString = VIEWS, songString = "Song").firstOrNull().found().second.asSequence().map { it.toShelf(isPublic = false) }
+                    home.getHomeData(viewString = VIEWS, songString = "Song").firstOrNull().found().second
+                        .let { shelves -> if (shelves.none { it.isHistory } || call.sees(AiToolAccess.HISTORY)) shelves else shelves.filterNot { it.isHistory } }
+                        .asSequence().map { it.toShelf(isPublic = false) }
                 "new_releases" ->
                     home.getNewRelease("New release", "Music video").firstOrNull().found().asSequence().map { it.toShelf(isPublic = true) }
                 "charts" -> {
@@ -259,6 +261,9 @@ internal class FindTools(
                 put("items", JsonArray(items))
             }
         }
+
+    /** "Listen again", by where its More button leads: its title is in the user's language. */
+    private val HomeItem.isHistory get() = moreEndpoint?.browseId?.endsWith("listen_again") == true
 
     /** The playlists of a shelf that [isPublic] can be opened by anyone from then on. */
     private fun HomeItem.toShelf(isPublic: Boolean): JsonObject? {
@@ -413,7 +418,7 @@ internal class FindTools(
         catalog.tell(listOf(track) + similar)
         return track.toJson {
             track.album?.id?.let(AiItemId.Kind.ALBUM::of)?.let { put("album_id", it.toString()) }
-            row?.genres?.takeIf { it.isNotEmpty() }?.let { genres -> put("genres", texts(genres.map { it.label })) }
+            row?.genres?.takeIf { it.isNotEmpty() }?.let { genres -> put("genres_of_this_song", texts(genres.map { it.label })) }
             format?.bpm?.let { put("bpm", it) }
             format?.musicKey?.let { key -> put("key", listOfNotNull(key.replace("Sharp", "#"), format.keyScale?.lowercase()).joinToString(" ")) }
             info?.viewCount?.let { put("views", it) }
@@ -423,6 +428,7 @@ internal class FindTools(
                 put("downloaded", row?.downloadState == DownloadState.STATE_DOWNLOADED)
             }
             put("similar", JsonArray(similar.map { it.toJson() }))
+            put(NOT_KNOWN, "what its artist makes otherwise, who else worked on it, and its story")
         }
     }
 
@@ -438,6 +444,7 @@ internal class FindTools(
             put("albums", JsonArray(artist.albums?.results.orEmpty().map { release(it.browseId, it.title, it.year) }))
             put("singles", JsonArray(artist.singles?.results.orEmpty().map { release(it.browseId, it.title, it.year) }))
             put("playlists", JsonArray(featured.map { itemJson(AiItemId.Kind.PLAYLIST, it.id, it.title, it.author) }))
+            put(NOT_KNOWN, "what styles they make, and who they are")
         }
     }
 

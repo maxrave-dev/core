@@ -34,6 +34,8 @@ import com.maxrave.domain.data.player.EightDOrbit
 import com.maxrave.domain.data.player.GenericMediaItem
 import com.maxrave.domain.data.player.GenericPlaybackParameters
 import com.maxrave.domain.data.player.LiveStreamRegistry
+import com.maxrave.domain.mediaservice.automix.BeatLock
+import com.maxrave.domain.mediaservice.automix.BeatMatch
 import com.maxrave.domain.mediaservice.automix.TrackStructure
 import com.maxrave.domain.mediaservice.automix.TransitionPlan
 import com.maxrave.domain.mediaservice.automix.TransitionPlanner
@@ -89,6 +91,7 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.time.TimeSource
 
 private const val TAG = "MpvPlayerAdapter"
@@ -2526,7 +2529,10 @@ class MpvPlayerAdapter(
                     val plan =
                         if (isAutoMode) {
                             val outgoingVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId ?: ""
-                            transitionPlan(outgoingVideoId, nextVideoId)?.startingAt(currentPlayer?.time ?: 0L)
+                            transitionPlan(outgoingVideoId, nextVideoId)?.let { found ->
+                                val heardMs = if (found.beatMatch != null) currentPlayer?.heardMs?.roundToLong() else null
+                                found.startingAt(heardMs ?: currentPlayer?.time ?: 0L)
+                            }
                         } else {
                             null
                         }
@@ -2577,6 +2583,11 @@ class MpvPlayerAdapter(
                         )
                         nextPlayer.setMute(true)
                         nextPlayer.applyPlaybackLevels()
+                        // On the outgoing track's tempo from its first beat.
+                        plan?.beatMatch?.let {
+                            nextPlayer.holdBeat()
+                            nextPlayer.setRate(it.incomingSpeed(1f) * internalPlaybackSpeed)
+                        }
                         nextPlayer.setFadeVolume(0)
                         nextPlayer.play()
                         delay(50)
@@ -2640,7 +2651,9 @@ class MpvPlayerAdapter(
                     // like Android: outside Auto mode the user picked a fixed crossfade length and
                     // gets a plain fade. Both helpers return 1.0f when the BPM / key metadata is
                     // missing, so a track with no Tidal analysis simply skips the ramp.
-                    val bpmSpeedRatio = if (isAutoMode) calculateBpmSpeedRatio(currentVideoId, nextVideoId) else 1.0f
+                    val bpmSpeedRatio =
+                        plan?.beatMatch?.ratio?.toFloat()
+                            ?: if (isAutoMode) calculateBpmSpeedRatio(currentVideoId, nextVideoId) else 1.0f
                     val keyPitchRatio = if (isAutoMode) calculateKeyPitchRatio(currentVideoId, nextVideoId) else 1.0f
 
                     // Calculate effective crossfade duration based on ACTUAL remaining time.
@@ -2648,7 +2661,9 @@ class MpvPlayerAdapter(
                         currentPlayer?.let { player ->
                             val dur = player.length
                             val pos = player.time
-                            if (dur > 0 && pos >= 0) (dur - pos) else resolvedConfigDurationMs.toLong()
+                            // On the beat the outgoing track is played at the mean of the two tempi.
+                            val pace = plan?.beatMatch?.let { (1 + it.ratio) / 2 * internalPlaybackSpeed } ?: 1.0
+                            if (dur > 0 && pos >= 0) ((dur - pos) / pace).toLong() else resolvedConfigDurationMs.toLong()
                         } ?: resolvedConfigDurationMs.toLong()
 
                     val effectiveCrossfadeDurationMs =
@@ -2670,6 +2685,7 @@ class MpvPlayerAdapter(
                         effectiveCrossfadeDurationMs,
                         bpmSpeedRatio,
                         keyPitchRatio,
+                        plan?.beatMatch,
                     )
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
@@ -2787,6 +2803,7 @@ class MpvPlayerAdapter(
         effectiveDurationMs: Int,
         targetSpeedRatio: Float = 1.0f,
         targetPitchRatio: Float = 1.0f,
+        beatMatch: BeatMatch? = null,
     ) {
         val steps = 50
         val delayPerStep = (effectiveDurationMs / steps).coerceAtLeast(20)
@@ -2795,7 +2812,10 @@ class MpvPlayerAdapter(
         val targetVolume = 100
         val wantDjFilter = djCrossfadeEnabled
         val wantAutoMixRamp = targetSpeedRatio != 1.0f || targetPitchRatio != 1.0f
+        // The ramp is driven through rubberband, which also shifts the pitch. On the beat it is for the pitch alone.
+        val wantPitchStage = if (beatMatch != null) targetPitchRatio != 1.0f else wantAutoMixRamp
         val outgoingPlayer = currentPlayer
+        if (beatMatch != null) outgoingPlayer?.holdBeat()
 
         // Arm the filter chains BEFORE the animation starts, so the 50 steps only have to retune
         // live filters (af-command) instead of rebuilding the chain each time. Both are armed at
@@ -2804,11 +2824,11 @@ class MpvPlayerAdapter(
         // The outgoing handle carries the low-pass AND the pitch shift; the incoming one only ever
         // gets the high-pass, because Android adjusts speed/pitch on the outgoing player alone.
         val outgoingChain =
-            if ((wantDjFilter || wantAutoMixRamp) && outgoingPlayer != null) {
+            if ((wantDjFilter || wantPitchStage) && outgoingPlayer != null) {
                 outgoingPlayer.installCrossfadeChain(
                     sweep = if (wantDjFilter) MpvCrossfadeFilter.LOW_PASS else null,
                     sweepStartHz = LPF_START_HZ,
-                    pitchShift = wantAutoMixRamp,
+                    pitchShift = wantPitchStage,
                 )
             } else {
                 MpvPlayer.CrossfadeChain.NONE
@@ -2843,6 +2863,7 @@ class MpvPlayerAdapter(
         // Track the last quantized speed/pitch so we skip redundant native updates.
         var lastOutgoingSpeed = -1f
         var lastOutgoingPitch = -1f
+        val beatLock = beatMatch?.let(::BeatLock)
 
         try {
             // Each step waits for its own mark from the fade's start, not a fixed delay after the previous
@@ -2886,8 +2907,8 @@ class MpvPlayerAdapter(
                     }
                 }
 
-                // AutoMix: only the OUTGOING player is adjusted to match the incoming track; the
-                // incoming one stays at natural speed and pitch.
+                // AutoMix, where the two are not mixed on the beat: only the OUTGOING player is adjusted to
+                // match the incoming track; the incoming one stays at natural speed and pitch.
                 //
                 // Front-loaded ramp: speed/pitch reach target within the first [BPM_RAMP_PORTION]
                 // of the crossfade and then HOLD, so the bulk of the audible blend plays at matched
@@ -2899,7 +2920,7 @@ class MpvPlayerAdapter(
                     val qOutSpeed = quantize(lerp(1.0f, targetSpeedRatio, rampProgress) * internalPlaybackSpeed)
                     val qOutPitch = quantize(lerp(1.0f, targetPitchRatio, rampProgress) * NATURAL_PITCH_SCALE)
 
-                    if (qOutSpeed != lastOutgoingSpeed) {
+                    if (beatMatch == null && qOutSpeed != lastOutgoingSpeed) {
                         outgoingPlayer.setRate(qOutSpeed)
                         lastOutgoingSpeed = qOutSpeed
                     }
@@ -2908,7 +2929,20 @@ class MpvPlayerAdapter(
                         lastOutgoingPitch = qOutPitch
                     }
                 }
+
+                // On the beat both change their tempo, always to the same one.
+                if (beatMatch != null && beatLock != null && outgoingPlayer != null) {
+                    val outSpeed = beatMatch.outgoingSpeed(progress)
+                    val outgoingMs = outgoingPlayer.heardMs
+                    val incomingMs = nextPlayer.heardMs
+                    val isAsked = fadeStart.elapsedNow().inWholeMilliseconds >= BeatLock.ASKED_AFTER_MS
+                    val correction =
+                        if (isAsked && outgoingMs != null && incomingMs != null) beatLock.correction(outgoingMs, incomingMs) else 1f
+                    outgoingPlayer.setRate(outSpeed * internalPlaybackSpeed)
+                    nextPlayer.setRate(beatMatch.incomingSpeed(outSpeed) * correction * internalPlaybackSpeed)
+                }
             }
+            beatLock?.let { Logger.i(TAG, "AutoMix on the beat: x$targetSpeedRatio, ${it.firstBehindMs?.roundToInt()} ms late at first, ${it.behindMs.roundToInt()} at the end") }
 
             finalizeCrossfade(nextPlayer)
         } catch (e: CancellationException) {
@@ -2961,8 +2995,8 @@ class MpvPlayerAdapter(
         setupPlayerEventsInternal(nextPlayer)
 
         // Ensure correct volume, and drop the high-pass this player faded in under so it is back to
-        // untouched playback. (Its speed/pitch were never moved — only the outgoing track is
-        // adjusted — but restore them anyway, mirroring the Android finalize path.)
+        // untouched playback. (Its speed was moved only where the two were mixed on the beat, its pitch
+        // never, but both are restored anyway, mirroring the Android finalize path.)
         currentPlayer?.applyPlaybackLevels()
         currentPlayer?.setFadeVolume(100)
         currentPlayer?.endCrossfadeAudio()
@@ -3019,6 +3053,8 @@ class MpvPlayerAdapter(
                             Logger.w(TAG, "AutoMix: could not measure $id: ${e.message}")
                             null
                         } ?: continue
+                    // Measuring it can be what has fetched the track, and with it its tempo and key.
+                    loadAudioMetaIfNeeded(id)
                     trackStructures[id] = structure
                 }
             }
@@ -3040,6 +3076,8 @@ class MpvPlayerAdapter(
                 incoming,
                 resolveAutoCrossfadeDurationMs(currentVideoId, nextVideoId).toLong(),
                 calculateBpmSpeedRatio(currentVideoId, nextVideoId),
+                audioMetaCache[currentVideoId]?.bpm,
+                audioMetaCache[nextVideoId]?.bpm,
             )
         if (plan != null) transitionPlans[key] = plan else pairsWithoutPlan.add(key)
         Logger.d(TAG, "AutoMix plan $key: ${plan ?: "no clear drop, plain fade at the end"}")

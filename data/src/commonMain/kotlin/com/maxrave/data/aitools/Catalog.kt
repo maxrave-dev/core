@@ -69,7 +69,7 @@ internal class Listed(
 )
 
 internal const val DOWNLOADED_ONLY = "Downloaded music only is on in SimpMusic, so nothing can be looked up online"
-internal const val NO_ANSWER = "YouTube Music did not give an answer. It may not have this, or there is no network"
+internal const val NO_ANSWER = "SimpMusic found no answer. It may not have this, or there is no network"
 
 internal fun unreachable(): Nothing = fail(if (AppNetwork.current.offlineOnly) DOWNLOADED_ONLY else NO_ANSWER)
 

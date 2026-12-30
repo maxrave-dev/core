@@ -28,6 +28,7 @@ import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
 import androidx.room.execSQL
 import androidx.room.useWriterConnection
+import com.maxrave.domain.data.entities.AgentMemoryEntity
 import com.maxrave.domain.data.entities.AlbumEntity
 import com.maxrave.domain.data.entities.ArtistEntity
 import com.maxrave.domain.data.entities.ArtistMotionEntity
@@ -75,9 +76,9 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         ArtistMotionEntity::class, SyncChangeEntity::class, DeletedLyricsEntity::class,
         BlockedSongEntity::class, BlockedArtistEntity::class, PlaybackPositionEntity::class, RecognizedSongEntity::class,
         EqualizerPresetEntity::class, EqualizerOutputEntity::class, PendingDownloadEntity::class,
-        CarPinnedPlaylistEntity::class,
+        CarPinnedPlaylistEntity::class, AgentMemoryEntity::class,
     ],
-    version = 35,
+    version = 36,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3), AutoMigration(
@@ -172,6 +173,14 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         AutoMigration(31, 35),
         AutoMigration(30, 35),
         AutoMigration(29, 35),
+        // 36 adds agent_memory, what the agent remembers about the user. One new table and nothing else.
+        AutoMigration(35, 36),
+        AutoMigration(34, 36),
+        AutoMigration(33, 36),
+        AutoMigration(32, 36),
+        AutoMigration(31, 36),
+        AutoMigration(30, 36),
+        AutoMigration(29, 36),
     ],
 )
 @ConstructedBy(MusicDatabaseConstructor::class)

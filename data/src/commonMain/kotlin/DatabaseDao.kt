@@ -26,6 +26,7 @@ import androidx.room.RawQuery
 import androidx.room.RoomRawQuery
 import androidx.room.Transaction
 import androidx.room.Update
+import com.maxrave.domain.data.entities.AgentMemoryEntity
 import com.maxrave.domain.data.entities.AlbumEntity
 import com.maxrave.domain.data.entities.ArtistEntity
 import com.maxrave.domain.data.entities.ArtistMotionEntity
@@ -946,6 +947,19 @@ interface DatabaseDao {
 
     @Query("DELETE FROM recognized_song")
     suspend fun deleteRecognizedSongs()
+
+    // What the agent remembers about the user, newest first
+    @Query("SELECT * FROM agent_memory ORDER BY id DESC")
+    fun getAgentMemories(): Flow<List<AgentMemoryEntity>>
+
+    @Insert
+    suspend fun insertAgentMemory(memory: AgentMemoryEntity): Long
+
+    @Query("DELETE FROM agent_memory WHERE id = :id")
+    suspend fun deleteAgentMemory(id: Long)
+
+    @Query("DELETE FROM agent_memory")
+    suspend fun deleteAgentMemories()
 
     // Equalizer curves the user saved, newest first, and the curve of each output
     @Query("SELECT * FROM equalizer_preset ORDER BY savedAt DESC")

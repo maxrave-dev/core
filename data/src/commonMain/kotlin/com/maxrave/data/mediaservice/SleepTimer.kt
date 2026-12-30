@@ -91,6 +91,8 @@ internal class SleepTimer(
 
     private var job: Job? = null
 
+    private var timers = 0
+
     /** Set when the player goes on to another track while the last one fades out. */
     @Volatile
     private var trackChanged = false
@@ -148,7 +150,7 @@ internal class SleepTimer(
         waitAndFade: suspend () -> Unit,
     ) {
         job?.cancel()
-        _state.value = initial
+        _state.value = initial.copy(id = ++timers)
         job =
             scope.launch(Dispatchers.Main) {
                 var stoppedPlayback = false

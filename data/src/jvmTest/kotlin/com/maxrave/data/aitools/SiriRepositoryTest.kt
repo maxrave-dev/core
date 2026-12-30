@@ -20,6 +20,7 @@
 package com.maxrave.data.aitools
 
 import com.maxrave.domain.data.entities.SongEntity
+import com.maxrave.domain.data.model.aitools.AiCaller
 import com.maxrave.domain.data.model.aitools.AiTool
 import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.aitools.AiToolAnswer
@@ -50,7 +51,7 @@ import kotlinx.serialization.json.JsonObject
 class SiriRepositoryTest {
     private val calls = mutableListOf<String>()
     private val answers = mutableMapOf<String, AiToolAnswer>()
-    private val switches = MutableStateFlow(AiToolsSettings(enabled = true, library = true))
+    private val switches = MutableStateFlow(LIBRARY)
     private var hasQueue = true
     private var youTube = 200
     private var song: SongEntity? = null
@@ -58,20 +59,27 @@ class SiriRepositoryTest {
     private val tools =
         object : AiToolsRepository {
             override val settings: Flow<AiToolsSettings> = switches
-            override val tools = flowOf(emptyList<AiTool>())
             override val uses = MutableSharedFlow<AiToolUse>()
             override val views = MutableSharedFlow<AiToolView>()
             override val reordered = MutableSharedFlow<Long>()
 
-            override suspend fun update(settings: AiToolsSettings) = error("Nobody turns a switch here")
+            override fun tools(caller: AiCaller) = flowOf(emptyList<AiTool>())
+
+            override suspend fun update(change: (AiToolsSettings) -> AiToolsSettings) = error("Nobody turns a switch here")
 
             override suspend fun call(
                 name: String,
                 arguments: JsonObject,
                 caller: String,
+                from: AiCaller,
                 stillOpen: () -> Boolean,
                 granted: Set<AiToolAccess>,
+                agreed: Boolean,
+                extendsQueue: Boolean,
+                onAdded: (done: Int, total: Int) -> Unit,
             ): AiToolAnswer {
+                // Siri has asked before it changes a playlist, and nothing else is a change that is shown.
+                assertEquals(name == "edit_playlist", agreed, name)
                 calls += "$name $arguments" + if (granted.isEmpty()) "" else " with $granted"
                 val kind = arguments["kind"]?.toString()?.trim('"')
                 return answers["$name $kind"] ?: answers[name] ?: error("Unexpected call: $name $arguments")
@@ -113,7 +121,7 @@ class SiriRepositoryTest {
 
     @Test
     fun `nothing is asked of the tools while Siri is off`() {
-        switches.value = AiToolsSettings(library = true)
+        switches.value = LIBRARY.copy(isOutsideOn = false)
         refused(Reason.OFF) { siri.find("Hello") }
         refused(Reason.OFF) { siri.resume() }
         refused(Reason.OFF) { siri.dislike("song:aaaaaaaaaaa") }
@@ -122,12 +130,12 @@ class SiriRepositoryTest {
 
     @Test
     fun `the library has a switch of its own`() {
-        switches.value = AiToolsSettings(enabled = true)
+        switches.value = LISTEN
         answer("search songs", items(hello))
-        refused(Reason.LIBRARY_OFF) { siri.save("song:aaaaaaaaaaa", saved = true) }
-        refused(Reason.LIBRARY_OFF) { siri.playlists() }
-        refused(Reason.LIBRARY_OFF) { siri.play("my_playlist:7", shuffle = false, repeat = false) }
-        refused(Reason.LIBRARY_OFF) { siri.addToPlaylist("my_playlist:7", "song:aaaaaaaaaaa") }
+        refused(Reason.NOT_TICKED) { siri.save("song:aaaaaaaaaaa", saved = true) }
+        refused(Reason.NOT_TICKED) { siri.playlists() }
+        refused(Reason.NOT_TICKED) { siri.play("my_playlist:7", shuffle = false, repeat = false) }
+        refused(Reason.NOT_TICKED) { siri.addToPlaylist("my_playlist:7", "song:aaaaaaaaaaa") }
         // Music is still found, without a look at the playlists.
         ask { assertEquals(SiriItem("song:aaaaaaaaaaa", "Hello", "Adele"), siri.find("Hello")) }
         assertEquals(1, calls.size)
@@ -196,8 +204,8 @@ class SiriRepositoryTest {
             assertEquals("""search {"query":"Hello Adele","kind":"songs","limit":1}""", calls.last())
         }
         // Without the switch it cannot tell what is in the library, and says so in the place of playing something else.
-        switches.value = AiToolsSettings(enabled = true)
-        refused(Reason.LIBRARY_OFF) { siri.find("Chill trong library") }
+        switches.value = LISTEN
+        refused(Reason.NOT_TICKED) { siri.find("Chill trong library") }
         // A library in a song's name is not the user's.
         ask { for (words in listOf("Library of Congress", "At the Library", "At the Library trên SimpMusic")) assertEquals("song:aaaaaaaaaaa", siri.find(words)?.id, words) }
         assertEquals("""search {"query":"At the Library","kind":"songs","limit":1}""", calls.last())
@@ -205,7 +213,7 @@ class SiriRepositoryTest {
 
     @Test
     fun `asking for a list of the Library is leave to play it, and for nothing else`() {
-        switches.value = AiToolsSettings(enabled = true)
+        switches.value = LISTEN
         answer("play", """{"playing":$hello}""")
         answer("open_item", """{"title":"Replay Mix","items":[$hello]}""")
         answer("edit_queue", """{"done":true}""")
@@ -368,7 +376,7 @@ class SiriRepositoryTest {
                 DOWNLOADED_ONLY to Reason.DOWNLOADED_ONLY,
                 NO_ANSWER to Reason.UNREACHABLE,
                 ROOM_GUEST to Reason.GUEST,
-                "$NOT_ALLOWED. The user can turn it on" to Reason.LIBRARY_OFF,
+                "$NOT_ALLOWED. The user can turn it on" to Reason.NOT_TICKED,
                 "There is no next song" to Reason.FAILED,
             )
         for ((words, reason) in reasons) {
@@ -378,5 +386,11 @@ class SiriRepositoryTest {
         answer("now_playing", """{"state":"nothing"}""")
         refused(Reason.NOTHING_PLAYING) { siri.nowPlaying() }
         refused(Reason.NOTHING_PLAYING) { siri.radio() }
+    }
+
+    private companion object {
+        val LISTEN = AiToolsSettings(isOutsideOn = true, ticked = setOf(AiToolAccess.PLAY, AiToolAccess.QUEUE, AiToolAccess.SOUND, AiToolAccess.OUTPUTS, AiToolAccess.VIEW))
+        val LIBRARY =
+            LISTEN.copy(ticked = LISTEN.ticked + setOf(AiToolAccess.LIBRARY, AiToolAccess.SAVE, AiToolAccess.PLAYLISTS))
     }
 }

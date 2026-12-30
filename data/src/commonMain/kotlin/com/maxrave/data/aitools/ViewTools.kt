@@ -39,6 +39,11 @@ private val PAGES = AiToolViewKind.entries.filter { it > AiToolViewKind.MY_PLAYL
 /** A server that this very call has started is there before its window. */
 private val WINDOW_LIMIT = 10.seconds
 
+/** Waits for the window, which alone collects this. */
+internal suspend fun MutableSharedFlow<*>.awaitWindow() {
+    withTimeoutOrNull(WINDOW_LIMIT) { subscriptionCount.first { it > 0 } } ?: fail("The window of SimpMusic is not open yet. Try again")
+}
+
 /** What the user gets to see. */
 internal class ViewTools(
     private val catalog: Catalog,
@@ -54,7 +59,7 @@ internal class ViewTools(
                     "Show in SimpMusic",
                     "Open something in SimpMusic's own window, in front of the user: an album, an artist, a playlist or a podcast by its id, " +
                         "or a page of the app. It plays nothing, and you do not get to read what is on the page.",
-                    AiToolAccess.LISTEN,
+                    AiToolAccess.VIEW,
                     readOnly = false,
                     takes =
                         mapOf(
@@ -75,7 +80,7 @@ internal class ViewTools(
         val page = call.arguments.word("page", PAGES.keys.toList())
         if ((id == null) == (page == null)) fail("show_in_app takes either id or page")
         val view = if (id != null) viewOf(call, id) else viewOf(PAGES.getValue(page.required("page")))
-        withTimeoutOrNull(WINDOW_LIMIT) { views.subscriptionCount.first { it > 0 } } ?: fail("The window of SimpMusic is not open yet. Try again")
+        views.awaitWindow()
         call.check()
         views.emit(view)
         return buildJsonObject { put("sent", true) }

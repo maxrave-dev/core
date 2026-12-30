@@ -19,6 +19,7 @@
 
 package com.maxrave.domain.repository
 
+import com.maxrave.domain.data.model.aitools.AiCaller
 import com.maxrave.domain.data.model.aitools.AiTool
 import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.aitools.AiToolAnswer
@@ -36,10 +37,10 @@ import kotlinx.serialization.json.JsonObject
 interface AiToolsRepository {
     val settings: Flow<AiToolsSettings>
 
-    suspend fun update(settings: AiToolsSettings)
+    suspend fun update(change: (AiToolsSettings) -> AiToolsSettings)
 
-    /** The tools allowed now, none while the main switch is off. */
-    val tools: Flow<List<AiTool>>
+    /** The tools [caller] may use now, none while its main switch is off. */
+    fun tools(caller: AiCaller): Flow<List<AiTool>>
 
     /** Every call that went well, as it ends, and every change as it is made. */
     val uses: SharedFlow<AiToolUse>
@@ -55,14 +56,21 @@ interface AiToolsRepository {
      * before it changes anything, and before the answer goes out; so is [stillOpen], which says whether the way the
      * call came by is still there.
      *
-     * [granted] counts beside the switches, while the main one is on. It is for the app's own code alone, where the user has
-     * asked for this very thing in person, and never for a caller from outside.
+     * [granted] counts beside what is ticked, while the main switch is on, and [agreed] says that the user has seen this very
+     * change and said yes, so that it is not shown once more. Both are for the app's own code alone, where the user has asked
+     * for the thing in person, and never for a caller from outside.
+     *
+     * [onAdded] hears how many of how many songs a playlist has got so far.
      */
     suspend fun call(
         name: String,
         arguments: JsonObject,
         caller: String,
+        from: AiCaller = AiCaller.OUTSIDE,
         stillOpen: () -> Boolean = { true },
         granted: Set<AiToolAccess> = emptySet(),
+        agreed: Boolean = false,
+        extendsQueue: Boolean = false,
+        onAdded: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): AiToolAnswer
 }

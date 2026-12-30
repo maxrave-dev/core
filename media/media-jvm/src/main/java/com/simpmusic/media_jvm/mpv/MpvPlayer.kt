@@ -26,6 +26,7 @@ import com.maxrave.logger.Logger
 import com.sun.jna.Memory
 import com.sun.jna.Pointer
 import java.util.Locale
+import kotlin.math.cbrt
 
 private const val TAG = "MpvPlayer"
 
@@ -151,6 +152,9 @@ class MpvPlayer private constructor(
 
         /** `@label:` of the rubberband entry that carries the AutoMix pitch match. */
         private const val PITCH_LABEL = "simpDjPitch"
+
+        /** `@label:` of the tempo filter of a handle that is mixed on the beat, see [holdBeat]. */
+        private const val BEAT_LABEL = "simpBeatTempo"
 
         /**
          * `@label:` of the equalizer entry, kept apart from the crossfade labels because the two
@@ -833,10 +837,11 @@ class MpvPlayer private constructor(
     private fun applyVolume() =
         synchronized(volumeLock) {
             val master = masterPercent * sleepPercent / 100.0
+            val fade = softwareVolumeOf(fadePercent)
             if (setPropertyDouble("ao-volume", master, logFailure = false) >= 0) {
-                setPropertyDouble("volume", fadePercent.toDouble())
+                setPropertyDouble("volume", fade)
             } else {
-                setPropertyDouble("volume", master * fadePercent / 100.0)
+                setPropertyDouble("volume", master * fade / 100.0)
             }
         }
 
@@ -1055,6 +1060,21 @@ class MpvPlayer private constructor(
         return CrossfadeChain.NONE
     }
 
+    private var beatEntry: String? = null
+
+    /**
+     * Has this handle change its tempo without moving the hits off the beat. The filter mpv puts in by itself looks for the
+     * best joint within 40 ms, so each hit comes up to 20 ms early or late; within 12 ms all of them are the same 6 ms off
+     * (measured on kicks and hi-hats at 0.93 and 1.07). It is not heard as it comes in at speed 1, nor does it change a
+     * sample there, and it stays for as long as the handle does: as it is taken out 15 ms of the song are lost.
+     * Where rubberband shifts the pitch it stands behind this one and takes the speed as well, which it does within 1 ms.
+     */
+    fun holdBeat() {
+        if (isReleased || beatEntry != null) return
+        beatEntry = "@$BEAT_LABEL:scaletempo2=search-interval=12"
+        if (!applyAudioFilters()) beatEntry = null
+    }
+
     /**
      * The equalizer entry, or null while the equalizer is off or flat.
      *
@@ -1157,7 +1177,7 @@ class MpvPlayer private constructor(
             // scaletempo2 before 8D so seconds/turn is independent of playback speed.
             // Existing rubberband already consumes SET_SPEED during AutoMix/pitch, so
             // leave that owner untouched when present (mpv f_output_chain.c:484-502).
-            if (crossfadeEntries.none { it.startsWith("@$PITCH_LABEL:") }) {
+            if (beatEntry == null && crossfadeEntries.none { it.startsWith("@$PITCH_LABEL:") }) {
                 add("@$EIGHT_D_TEMPO_LABEL:scaletempo2")
             }
             val mode = when {
@@ -1181,7 +1201,7 @@ class MpvPlayer private constructor(
      * mpv's own speed filter follows this whole list; a fixed gain per channel sounds the same on either side.
      */
     private fun applyAudioFilters(): Boolean {
-        val others = listOfNotNull(eqEntry) + fxEntries + crossfadeEntries
+        val others = listOfNotNull(eqEntry) + fxEntries + listOfNotNull(beatEntry) + crossfadeEntries
         val last = listOfNotNull(outputMixEntry)
         val eightD = eightDEntries()
         if (writeAf((others + eightD + last).joinToString(","))) {
@@ -1476,6 +1496,10 @@ class MpvPlayer private constructor(
     val time: Long
         get() = if (isReleased) 0L else secondsToMs(soundTime() ?: getPropertyDouble("time-pos"))
 
+    /** Where the sound is, to the millisecond. `time-pos` only moves a few times a second. Null while nothing sounds. */
+    val heardMs: Double?
+        get() = if (isReleased) null else getPropertyDouble("audio-pts").takeIf { it > 0 }?.times(1000)
+
     /** Where the sound is, which a video in a file of its own can fall behind on a slow network. `time-pos` is the picture's. */
     private fun soundTime(): Double? = if (hasOwnVideo) getPropertyDouble("audio-pts").takeIf { it > 0 } else null
 
@@ -1637,6 +1661,9 @@ class MpvPlayer private constructor(
  * that does nothing for numbers formatted on the Java side.)
  */
 internal fun mpvNumber(value: Float): String = String.format(Locale.ROOT, "%.4f", value)
+
+/** mpv's `volume` for a level of [percent] of the amplitude: mpv cubes that number, so 71 would come out as 36. */
+internal fun softwareVolumeOf(percent: Int): Double = 100 * cbrt(percent / 100.0)
 
 /** When a googlevideo link stops working, in seconds since 1970, as it says itself. */
 internal fun linkExpiresAt(url: String): Long? = EXPIRES.find(url)?.groupValues?.get(1)?.toLongOrNull()

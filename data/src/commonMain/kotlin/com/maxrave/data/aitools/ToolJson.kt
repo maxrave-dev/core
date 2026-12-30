@@ -138,6 +138,9 @@ internal fun takesDecimals(count: Int, range: ClosedFloatingPointRange<Double>, 
         put("maxItems", count)
     }
 
+/** Of what a tool answers, the part that says what it cannot tell. */
+internal const val NOT_KNOWN = "not_known_here"
+
 internal fun takesWord(words: List<String>, description: String) = taking("string", description) { put("enum", texts(words)) }
 
 internal fun takesTexts(max: Int, description: String) =
@@ -162,8 +165,18 @@ internal fun takesWanted(max: Int, description: String) =
         put("maxItems", max)
     }
 
-/** Without a type of its own: a number, a word or an object, as the description says. */
-internal fun takesAny(description: String) = buildJsonObject { put("description", description) }
+/** One of several [shapes], as the description says. Some providers refuse an argument that tells no type at all. */
+internal fun takesAny(description: String, vararg shapes: JsonObject) =
+    buildJsonObject {
+        put("description", description)
+        put("anyOf", JsonArray(shapes.toList()))
+    }
+
+internal fun shape(type: String, more: JsonObjectBuilder.() -> Unit = {}) =
+    buildJsonObject {
+        put("type", type)
+        more()
+    }
 
 private fun taking(type: String, description: String, more: JsonObjectBuilder.() -> Unit = {}) =
     buildJsonObject {

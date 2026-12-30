@@ -26,6 +26,7 @@ import com.maxrave.data.db.MusicDatabase
 import com.maxrave.data.librarysync.SyncChangeRecorder
 import com.maxrave.data.librarysync.SyncKind
 import com.maxrave.data.librarysync.newSyncId
+import com.maxrave.domain.data.entities.AgentMemoryEntity
 import com.maxrave.domain.data.entities.AlbumEntity
 import com.maxrave.domain.data.entities.ArtistEntity
 import com.maxrave.domain.data.entities.ArtistMotionEntity
@@ -663,6 +664,14 @@ internal class LocalDataSource(
     ) = databaseDao.deleteRecognizedSong(title, artist)
 
     suspend fun deleteRecognizedSongs() = databaseDao.deleteRecognizedSongs()
+
+    fun getAgentMemories() = databaseDao.getAgentMemories()
+
+    suspend fun insertAgentMemory(memory: AgentMemoryEntity): Long = databaseDao.insertAgentMemory(memory)
+
+    suspend fun deleteAgentMemory(id: Long) = databaseDao.deleteAgentMemory(id)
+
+    suspend fun deleteAgentMemories() = databaseDao.deleteAgentMemories()
 
     fun getEqualizerPresets() = databaseDao.getEqualizerPresets()
 

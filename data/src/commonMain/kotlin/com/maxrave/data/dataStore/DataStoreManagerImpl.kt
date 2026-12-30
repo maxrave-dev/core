@@ -49,6 +49,7 @@ import com.maxrave.domain.manager.DataStoreManager.Values.AI_PROVIDER_GEMINI
 import com.maxrave.domain.manager.DataStoreManager.Values.FALSE
 import com.maxrave.domain.manager.DataStoreManager.Values.GITHUB
 import com.maxrave.domain.manager.DataStoreManager.Values.LOCAL_PLAYLIST_FILTER_OLDER_FIRST
+import com.maxrave.domain.manager.DataStoreManager.Values.LONGEST_AGENT_INSTRUCTIONS
 import com.maxrave.domain.manager.DataStoreManager.Values.PROXY_TYPE_HTTP
 import com.maxrave.domain.manager.DataStoreManager.Values.PROXY_TYPE_SOCKS
 import com.maxrave.domain.manager.DataStoreManager.Values.REPEAT_ALL
@@ -1544,6 +1545,32 @@ internal class DataStoreManagerImpl(
             preferences[AI_API_KEY] ?: ""
         }
 
+    override suspend fun setExaApiKey(apiKey: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[EXA_API_KEY] = apiKey
+            }
+        }
+    }
+
+    override val exaApiKey: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[EXA_API_KEY] ?: ""
+        }
+
+    override suspend fun setAgentInstructions(instructions: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[AGENT_INSTRUCTIONS] = instructions.trim().take(LONGEST_AGENT_INSTRUCTIONS)
+            }
+        }
+    }
+
+    override val agentInstructions: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[AGENT_INSTRUCTIONS] ?: ""
+        }
+
     override val useAITranslation: Flow<String> =
         settingsDataStore.data.map { preferences ->
             preferences[USE_AI_TRANSLATION] ?: FALSE
@@ -2346,6 +2373,8 @@ internal class DataStoreManagerImpl(
         val VISITOR_DATA = stringPreferencesKey("visitor_data")
         val AI_PROVIDER = stringPreferencesKey("ai_provider")
         val AI_API_KEY = stringPreferencesKey("ai_gemini_api_key")
+        val EXA_API_KEY = stringPreferencesKey("exa_api_key")
+        val AGENT_INSTRUCTIONS = stringPreferencesKey("agent_instructions")
 
         val CUSTOM_MODEL_ID = stringPreferencesKey("custom_model_id")
         val CUSTOM_OPENAI_BASE_URL = stringPreferencesKey("custom_openai_base_url")

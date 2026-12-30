@@ -109,20 +109,28 @@ class LibraryEdits(
         return songsOf(ids).filterNot { it.videoId in already }
     }
 
-    fun add(playlistId: Long, picked: List<SongEntity>, words: PlaylistWords): Flow<PlaylistEdit> = flow {
+    /** [before] runs before each song, and ends the rest by throwing. */
+    fun add(playlistId: Long, picked: List<SongEntity>, words: PlaylistWords, before: suspend () -> Unit = {}): Flow<PlaylistEdit> = flow {
         picked.forEachIndexed { index, song ->
+            before()
             localPlaylists.addTrackToLocalPlaylist(playlistId, song, words.done, words.onYouTube, words.failed)
                 .collect { emit(PlaylistEdit(index, it)) }
         }
     }
 
     /** Null when none of the songs could be found, before any playlist change begins. */
-    suspend fun remove(playlistId: Long, rows: List<Pair<Int, String>>, words: PlaylistWords): Flow<PlaylistEdit>? {
+    suspend fun remove(
+        playlistId: Long,
+        rows: List<Pair<Int, String>>,
+        words: PlaylistWords,
+        before: suspend () -> Unit = {},
+    ): Flow<PlaylistEdit>? {
         val stored = songs.getSongsByListVideoId(rows.map { it.second }.distinct()).first().associateBy { it.videoId }
         if (stored.isEmpty()) return null
         return flow {
             rows.forEachIndexed { index, (row, videoId) ->
                 val song = stored[videoId] ?: return@forEachIndexed
+                before()
                 localPlaylists.removeTrackFromLocalPlaylist(playlistId, song, row, words.done, words.onYouTube, words.failed)
                     .collect { emit(PlaylistEdit(index, it)) }
             }

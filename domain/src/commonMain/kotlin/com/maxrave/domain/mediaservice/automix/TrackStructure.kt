@@ -19,6 +19,7 @@
 
 package com.maxrave.domain.mediaservice.automix
 
+import kotlin.math.round
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -63,12 +64,14 @@ data class TrackStructure(
      * for a beat or more) that splits the drop in two. Null when no rest is found in the drop.
      */
     val lastDropSecondHalfMs: Long? = null,
+    /** Null when the track keeps no even beat, as music played by hand does. */
+    val grid: BeatGrid? = null,
 ) {
     fun encode(): String = json.encodeToString(serializer(), this)
 
     companion object {
         /** Bump whenever the analysis changes, so results stored by an older build are measured again. */
-        const val VERSION = 4
+        const val VERSION = 5
 
         private val json =
             Json {
@@ -81,6 +84,23 @@ data class TrackStructure(
             runCatching { json.decodeFromString(serializer(), text) }
                 .getOrNull()
                 ?.takeIf { it.version == VERSION }
+    }
+}
+
+/**
+ * The beat of a track as one even grid from its first second to its last, which is how music made on a computer runs. It
+ * also holds where no drum plays, unlike [TrackStructure.downbeatsMs], which wander there.
+ */
+@Serializable
+data class BeatGrid(
+    val beatMs: Double,
+    /** Where a bar starts, close to the start of the track. */
+    val barMs: Double,
+) {
+    /** The bar line closest to [ms]. */
+    fun barNear(ms: Double): Double {
+        val bar = beatMs * 4
+        return barMs + round((ms - barMs) / bar) * bar
     }
 }
 

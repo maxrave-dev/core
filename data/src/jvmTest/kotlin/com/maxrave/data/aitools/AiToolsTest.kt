@@ -21,6 +21,8 @@ package com.maxrave.data.aitools
 
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import com.maxrave.common.Config
 import com.maxrave.common.LOCAL_PLAYLIST_ID
@@ -38,6 +40,10 @@ import com.maxrave.domain.data.entities.PodcastsEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.entities.analytics.query.SongPlaySample
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedTracks
+import com.maxrave.domain.data.model.aitools.AiCaller
+import com.maxrave.domain.data.model.aitools.AiPreview
+import com.maxrave.domain.data.model.aitools.AiPreviewAnswer
+import com.maxrave.domain.data.model.aitools.AiPreviewKind
 import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.aitools.AiToolChange
 import com.maxrave.domain.data.model.aitools.AiToolUse
@@ -53,6 +59,7 @@ import com.maxrave.domain.data.model.browse.playlist.PlaylistBrowse
 import com.maxrave.domain.data.model.home.Content
 import com.maxrave.domain.data.model.home.HomeItem
 import com.maxrave.domain.data.model.listentogether.ListenTogetherRoom
+import com.maxrave.domain.data.model.mediaService.QueueSource
 import com.maxrave.domain.data.model.mood.Mood
 import com.maxrave.domain.data.model.mood.MoodItem
 import com.maxrave.domain.data.model.mood.MoodSection
@@ -121,6 +128,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
@@ -202,11 +210,14 @@ class AiToolsTest {
     private var outputs: List<AudioOutput>? = null
     private var isCasting = false
 
+    private val provider = MutableStateFlow(DataStoreManager.AI_PROVIDER_GEMINI)
+
     /** What YouTube Music finds, by the whole query. */
     private var found: suspend (String) -> Result<List<Track>> = { Result.success(emptyList()) }
 
     /** How long one song takes to be added. */
     private var addingTakes = 0L
+    private var youTubeSays: suspend () -> LocalResource<String> = { LocalResource.Success("") }
 
     private inline fun <reified T : Any> fake(crossinline answer: (name: String, args: List<Any?>) -> Any?): T {
         val type = T::class.java
@@ -331,7 +342,7 @@ class AiToolsTest {
                         calls += "added ${song.videoId}"
                         emit(LocalResource.Success(""))
                         // YouTube's part, which must not count the song twice.
-                        emit(LocalResource.Success(""))
+                        emit(youTubeSays())
                     }
                 }
                 else -> unexpected(name)
@@ -345,6 +356,7 @@ class AiToolsTest {
                 "getExplicitContentEnabled" -> flowOf(DataStoreManager.TRUE)
                 "getLocalTrackingEnabled" -> flowOf(if (plays == null) DataStoreManager.FALSE else DataStoreManager.TRUE)
                 "getLoggedIn" -> flowOf(DataStoreManager.FALSE)
+                "getAiProvider" -> provider
                 "setPlayerVolume" -> Unit
                 else ->
                     when {
@@ -377,7 +389,7 @@ class AiToolsTest {
                 "getRadio" -> flowOf(Resource.Success(page(args[0] as String, listOf(one, two)) to null))
                 "getPlaylistData" -> flowOf(Resource.Error<Any>("offline"))
                 "getPlaylist" -> flowOf(null)
-                "getLinkedPage" -> linkedPages[args[0]] ?: LinkedPage(LinkedPage.Kind.PLAYLIST, "VL${args[0]}")
+                "getLinkedPage" -> (linkedPages[args[0]] ?: LinkedPage(LinkedPage.Kind.PLAYLIST, "VL${args[0]}")).also { runBlocking { meanwhile() } }
                 else -> unexpected(name)
             }
         }
@@ -398,15 +410,24 @@ class AiToolsTest {
         }
     private val starter = QueueStarter(handler, songs, playlists, localPlaylists)
 
+    private val store =
+        object : DataStore<Preferences> {
+            override val data = MutableStateFlow(emptyPreferences())
+
+            override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences) =
+                transform(data.value).also { data.value = it }
+        }
+
+    private val previews = AiPreviewsImpl()
+
+    /** The changes the user was shown, and what they say to each. Null: nothing yet. */
+    private val shown = CopyOnWriteArrayList<AiPreview>()
+    private var says: (AiPreview) -> AiPreviewAnswer? = { AiPreviewAnswer(accepted = true) }
+
     private val tools =
         AiToolsRepositoryImpl(
-            store =
-                object : DataStore<Preferences> {
-                    override val data = MutableStateFlow(emptyPreferences())
-
-                    override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences) =
-                        transform(data.value).also { data.value = it }
-                },
+            store = store,
+            previews = previews,
             handler = handler,
             queueStarter = starter,
             libraryEdits = LibraryEdits(songs, localPlaylists, playlists),
@@ -550,12 +571,21 @@ class AiToolsTest {
 
     private fun with(settings: AiToolsSettings, test: suspend CoroutineScope.() -> Unit) =
         runBlocking {
-            tools.update(settings)
+            tools.update { settings }
+            val user =
+                launch(Dispatchers.Default, CoroutineStart.UNDISPATCHED) {
+                    previews.pending.collect { preview ->
+                        if (preview == null) return@collect
+                        shown += preview
+                        says(preview)?.let { previews.answer(preview.id, it) }
+                    }
+                }
             test()
+            user.cancel()
         }
 
     private suspend fun ask(name: String, arguments: String = "{}", stillOpen: () -> Boolean = { true }) =
-        tools.call(name, Json.parseToJsonElement(arguments).jsonObject, "Claude", stillOpen)
+        tools.call(name, Json.parseToJsonElement(arguments).jsonObject, "Claude", stillOpen = stillOpen)
 
     private suspend fun told(name: String, arguments: String = "{}"): JsonObject {
         val answer = ask(name, arguments)
@@ -573,10 +603,10 @@ class AiToolsTest {
 
     @Test
     fun nothingIsAllowedUntilTheMainSwitchIsOn() =
-        with(AiToolsSettings(library = true, history = true)) {
-            assertEquals(emptyList(), tools.tools.first())
+        with(AiToolsSettings(ticked = AiToolAccess.entries.toSet())) {
+            assertEquals(emptyList(), tools.tools(AiCaller.OUTSIDE).first())
             for (name in listOf("search", "library", "listening_stats", "playback_control")) {
-                assertTrue("Let AI apps control SimpMusic" in refusal(name), name)
+                assertTrue("switched this off" in refusal(name), name)
             }
             assertEquals(emptyList<String>(), calls.toList())
         }
@@ -584,16 +614,16 @@ class AiToolsTest {
     @Test
     fun eachSwitchBringsItsOwnTools() =
         with(LISTEN) {
-            suspend fun names() = tools.tools.first().map { it.name }
+            suspend fun names() = tools.tools(AiCaller.OUTSIDE).first().map { it.name }
             val always =
                 listOf(
                     "search", "find_songs", "discover", "open_item", "now_playing", "lyrics", "play", "start_radio", "playback_control", "edit_queue",
                     "sound", "outputs", "show_in_app",
                 )
             assertEquals(always, names())
-            assertTrue("Change my library" in refusal("library", """{"kind":"artists"}"""))
-            assertTrue("Read my listening history" in refusal("listening_stats"))
-            tools.update(LIBRARY)
+            assertTrue("My library" in refusal("library", """{"kind":"artists"}"""))
+            assertTrue("Listening history" in refusal("listening_stats"))
+            tools.update { LIBRARY }
             assertEquals(listOf("library", "save_item", "edit_playlist"), names().drop(always.size))
         }
 
@@ -601,14 +631,14 @@ class AiToolsTest {
     fun aPlaylistIsOpenOnlyOnceASearchHasShownIt() =
         with(LISTEN) {
             shownPlaylists = listOf("VLPLshown", "VLRDTMown", "VLPLsecond").map { PlaylistsResult("Someone", it, "", "", "Playlist", emptyList(), "A list") }
-            assertTrue("Change my library" in refusal("open_item", """{"id":"playlist:PLshown"}"""))
+            assertTrue("My library" in refusal("open_item", """{"id":"playlist:PLshown"}"""))
             assertEquals("true", told("search", """{"query":"a list","kind":"playlists","limit":2}""").text("more"))
-            assertTrue("Change my library" in refusal("open_item", """{"id":"playlist:PLsecond"}"""), "never shown")
+            assertTrue("My library" in refusal("open_item", """{"id":"playlist:PLsecond"}"""), "never shown")
             // Allowed from here on, so what is left to go wrong is the network.
-            assertTrue("YouTube Music" in refusal("open_item", """{"id":"playlist:PLshown"}"""))
+            assertTrue("SimpMusic found no answer" in refusal("open_item", """{"id":"playlist:PLshown"}"""))
             for (own in listOf("playlist:RDTMown", "playlist:LM", "my_playlist:7")) {
-                assertTrue("Change my library" in refusal("open_item", """{"id":"$own"}"""), own)
-                assertTrue("Change my library" in refusal("play", """{"ids":["$own"]}"""), own)
+                assertTrue("My library" in refusal("open_item", """{"id":"$own"}"""), own)
+                assertTrue("My library" in refusal("play", """{"ids":["$own"]}"""), own)
             }
         }
 
@@ -636,8 +666,16 @@ class AiToolsTest {
             assertNull(answer["from"])
             assertNull(told("now_playing")["from"])
             assertEquals("RDAMVMaaaaaaaaaaa", queue.value?.data?.playlistId)
-            tools.update(LIBRARY)
+            tools.update { LIBRARY }
             assertEquals("radio", told("now_playing").getValue("from").jsonObject.text("kind"))
+            // Replay Mix says what was listened to.
+            queue.update { it?.copy(data = it.data.copy(playlistId = REPLAY_MIX_PLAYLIST_ID)) }
+            assertNull(told("now_playing")["from"])
+            tools.update { it.copy(ticked = it.ticked + AiToolAccess.HISTORY) }
+            assertTrue(ask("now_playing").tellsHistory)
+            // It goes on as the radio of its last song, under the same name.
+            queue.update { it?.copy(data = it.data.copy(playlistId = "RDAMVMaaaaaaaaaaa", playlistName = "Replay Mix")) }
+            assertEquals("""{"kind":"radio"}""", told("now_playing")["from"].toString())
         }
 
     @Test
@@ -664,12 +702,21 @@ class AiToolsTest {
         }
 
     @Test
+    fun whatIsPutOnWhileALinkIsLookedUpStaysOn() =
+        with(LISTEN) {
+            linkedPages["OLAK5uy_1"] = LinkedPage(LinkedPage.Kind.ALBUM, "MPREb_1")
+            meanwhile = { starter.start { radio(three) }.join() }
+            assertTrue("Something else" in refusal("play", """{"ids":["https://music.youtube.com/playlist?list=OLAK5uy_1"]}"""))
+            assertEquals("Three", queue.value?.data?.playing?.title)
+        }
+
+    @Test
     fun aSwitchThatGoesOffMeanwhileLeavesTheQueueAlone() =
         with(LISTEN) {
             network = CompletableDeferred()
             val answer = async { ask("play", """{"ids":["song:aaaaaaaaaaa"]}""") }
             delay(200)
-            tools.update(AiToolsSettings())
+            tools.update { AiToolsSettings() }
             network.complete(Unit)
             assertTrue("Not allowed" in answer.await().text)
             assertFalse("reset" in calls)
@@ -748,6 +795,29 @@ class AiToolsTest {
         }
 
     @Test
+    fun whatTheUserQueuedIsLeftAloneByWhoNobodyAsked() =
+        with(LISTEN) {
+            told("play", """{"ids":["song:aaaaaaaaaaa","song:bbbbbbbbbbb"]}""")
+            queue.update { it?.copy(data = it.data.copy(listTracks = it.data.listTracks.map { track -> track.copy(queueSource = QueueSource.QUEUED) })) }
+            val order = """{"action":"remove","rows":["${queue.value!!.data.listTracks.last().rowId}"]}"""
+            val answer = tools.call("edit_queue", Json.parseToJsonElement(order).jsonObject, "SimpMusic", extendsQueue = true)
+            assertTrue("queued that by hand" in answer.text, answer.text)
+            assertFalse(ask("edit_queue", order).isError)
+        }
+
+    @Test
+    fun songsPutIntoAnEmptyQueueBeginToPlayAndNeedThatTick() =
+        with(AiToolsSettings(isOutsideOn = true, ticked = setOf(AiToolAccess.QUEUE))) {
+            assertTrue("Play music" in refusal("edit_queue", """{"action":"add","ids":["song:aaaaaaaaaaa"]}"""))
+            assertEquals(emptyList<String>(), calls.toList())
+            tools.update { LISTEN }
+            told("play", """{"ids":["song:aaaaaaaaaaa"]}""")
+            tools.update { it.copy(ticked = setOf(AiToolAccess.QUEUE)) }
+            told("edit_queue", """{"action":"add","ids":["song:bbbbbbbbbbb"]}""")
+            assertEquals("add 1", calls.last())
+        }
+
+    @Test
     fun aGuestOfARoomDoesNotSteerIt() =
         with(LISTEN) {
             told("play", """{"ids":["song:aaaaaaaaaaa"]}""")
@@ -756,7 +826,10 @@ class AiToolsTest {
             assertTrue("guest" in refusal("playback_control", """{"action":"next"}"""))
             assertTrue("guest" in refusal("edit_queue", """{"action":"clear"}"""))
             told("playback_control", """{"action":"pause"}""")
-            told("edit_queue", """{"action":"add","ids":["song:bbbbbbbbbbb"]}""")
+            val add = """{"action":"add","ids":["song:bbbbbbbbbbb"]}"""
+            told("edit_queue", add)
+            val unasked = tools.call("edit_queue", Json.parseToJsonElement(add).jsonObject, "SimpMusic", extendsQueue = true)
+            assertTrue("guest" in unasked.text, unasked.text)
             assertEquals("guest", told("now_playing").text("room"))
         }
 
@@ -806,6 +879,29 @@ class AiToolsTest {
         }
 
     @Test
+    fun whatYouTubeDidNotTakeIsToldByTheAppWhateverBecomesOfTheAnswer() =
+        with(LIBRARY.copy(isAgentOn = true)) {
+            val uses = CopyOnWriteArrayList<AiToolUse>()
+            val listening = launch(Dispatchers.Default, CoroutineStart.UNDISPATCHED) { tools.uses.collect { uses += it } }
+            val add = Json.parseToJsonElement("""{"action":"add","id":"my_playlist:7","ids":["song:aaaaaaaaaaa"]}""").jsonObject
+
+            fun told() = uses.count { it.change == AiToolChange.PLAYLIST_NOT_ON_YOUTUBE }
+            youTubeSays = { LocalResource.Error("offline") }
+            assertTrue("not_on_youtube" in tools.call("edit_playlist", add, "SimpMusic", AiCaller.AGENT).text)
+            delay(200)
+            assertEquals(1, told())
+            // Unticked while YouTube is asked, so there is no answer.
+            youTubeSays = {
+                tools.update { LISTEN.copy(isAgentOn = true) }
+                LocalResource.Error("offline")
+            }
+            assertTrue(tools.call("edit_playlist", add, "SimpMusic", AiCaller.AGENT).isError)
+            delay(200)
+            assertEquals(2, told())
+            listening.cancel()
+        }
+
+    @Test
     fun aLongListAnswersWithHowFarItIsAndKeepsItsTurn() =
         with(LIBRARY) {
             val uses = CopyOnWriteArrayList<AiToolUse>()
@@ -818,7 +914,7 @@ class AiToolsTest {
             assertTrue("still changing" in refusal("save_item", """{"id":"song:aaaaaaaaaaa","saved":true}"""))
             delay(3_000)
             assertEquals(listOf("added aaaaaaaaaaa", "added bbbbbbbbbbb"), calls.filter { it.startsWith("added") })
-            assertEquals(AiToolUse("Claude", AiToolChange.PLAYLIST_ADDED, 2, "Mine"), uses.last { it.change != null })
+            assertEquals(AiToolUse(AiCaller.OUTSIDE, "Claude", AiToolChange.PLAYLIST_ADDED, 2, "Mine"), uses.last { it.change != null })
             assertEquals(1, uses.count { it.change == null }, "a call is told once")
             listening.cancel()
         }
@@ -833,7 +929,7 @@ class AiToolsTest {
 
     @Test
     fun whatIsMissingIsSaidInWords() =
-        with(AiToolsSettings(enabled = true, library = true, history = true)) {
+        with(ticking(AiToolAccess.LIBRARY, AiToolAccess.HISTORY)) {
             assertTrue("Local tracking" in refusal("listening_stats"))
             assertTrue("not signed in" in refusal("library", """{"kind":"youtube_playlists"}"""))
             assertTrue("go together" in refusal("listening_stats", """{"from":"2026-01-01"}"""))
@@ -936,13 +1032,17 @@ class AiToolsTest {
                     card("Page", browseId = "FEmusic_charts"),
                     null,
                 )
-            homeShelves = listOf(HomeItem(contents = cards, title = "For you"), HomeItem(contents = listOf(null), title = "Empty"))
+            val again = HomeItem(contents = cards, title = "Listen again", moreEndpoint = HomeItem.MoreEndpoint("FEmusic_listen_again"))
+            homeShelves = listOf(again, HomeItem(contents = cards, title = "For you"), HomeItem(contents = listOf(null), title = "Empty"))
             val shelf = (told("discover", """{"kind":"for_you"}""")["shelves"] as JsonArray).single().jsonObject
             val ids = (shelf["items"] as JsonArray).map { it.jsonObject.text("id") }
             assertEquals(listOf<String?>("song:aaaaaaaaaaa", "album:MPREb_1", "artist:UC1", "playlist:RDCLAK1"), ids)
-            tools.update(LISTEN)
-            assertTrue("Change my library" in refusal("discover", """{"kind":"for_you"}"""))
-            assertTrue("Change my library" in refusal("open_item", """{"id":"playlist:RDCLAK1"}"""))
+            // What was played takes the tick for that.
+            tools.update { it.copy(ticked = it.ticked + AiToolAccess.HISTORY) }
+            assertEquals(2, (told("discover", """{"kind":"for_you"}""")["shelves"] as JsonArray).size)
+            tools.update { LISTEN }
+            assertTrue("My library" in refusal("discover", """{"kind":"for_you"}"""))
+            assertTrue("My library" in refusal("open_item", """{"id":"playlist:RDCLAK1"}"""))
         }
 
     @Test
@@ -953,7 +1053,7 @@ class AiToolsTest {
             val shelf = (told("discover", """{"kind":"moods","mood":"NGU"}""")["shelves"] as JsonArray).single().jsonObject
             assertEquals("playlist:RDCLAK1", (shelf["items"] as JsonArray).single().jsonObject.text("id"))
             // Shown to anyone, so anyone may open it: what is left to go wrong is the network.
-            assertTrue("YouTube Music" in refusal("open_item", """{"id":"playlist:RDCLAK1"}"""))
+            assertTrue("SimpMusic found no answer" in refusal("open_item", """{"id":"playlist:RDCLAK1"}"""))
             assertTrue("no mood" in refusal("discover", """{"kind":"moods","mood":"tax"}"""))
             assertTrue("goes with" in refusal("discover", """{"kind":"charts","mood":"ngu"}"""))
         }
@@ -975,7 +1075,8 @@ class AiToolsTest {
         with(LISTEN) {
             told("play", """{"ids":["song:aaaaaaaaaaa","song:bbbbbbbbbbb"]}""")
             val row = queue.value!!.data.listTracks.last().rowId
-            told("edit_queue", """{"action":"play","row":"$row"}""")
+            // What the agent has put on itself is told, or it would take it for something the user chose.
+            assertEquals(starter.count + 1, ask("edit_queue", """{"action":"play","row":"$row"}""").startedAs)
             assertEquals("jump $row", calls.last())
             calls.clear()
             assertTrue("queue has changed" in refusal("edit_queue", """{"action":"play","row":"1"}"""))
@@ -989,7 +1090,7 @@ class AiToolsTest {
             val song = told("open_item", """{"id":"song:aaaaaaaaaaa"}""")
             assertEquals(2, (song["similar"] as JsonArray).size)
             assertNull(song["liked"])
-            tools.update(LIBRARY)
+            tools.update { LIBRARY }
             assertEquals("true", told("open_item", """{"id":"song:aaaaaaaaaaa"}""").text("liked"))
         }
 
@@ -1021,12 +1122,12 @@ class AiToolsTest {
             // What was played most lately is the history's to tell, unless the user has asked for it in person.
             mix = listOf(two.videoId)
             for (call in listOf("play" to """{"ids":["library:replay_mix"]}""", "library" to """{"kind":"replay_mix"}""", "library" to """{"kind":"most_played"}""")) {
-                assertTrue("Read my listening history" in refusal(call.first, call.second), call.second)
+                assertTrue("Listening history" in refusal(call.first, call.second), call.second)
             }
             val inPerson = Json.parseToJsonElement("""{"ids":["library:replay_mix"],"shuffle":true}""").jsonObject
             assertFalse(tools.call("play", inPerson, "Siri", granted = setOf(AiToolAccess.HISTORY)).isError)
             assertEquals(REPLAY_MIX_PLAYLIST_ID, queue.value!!.data.playlistId)
-            tools.update(AiToolsSettings())
+            tools.update { AiToolsSettings() }
             assertTrue(tools.call("play", inPerson, "Siri", granted = AiToolAccess.entries.toSet()).isError)
         }
 
@@ -1035,8 +1136,8 @@ class AiToolsTest {
         with(LIBRARY) {
             val kept = three.toSongEntity().copy(inLibrary = Config.REMOVED_SONG_DATE_TIME)
             recentRows = listOf(kept, one.toSongEntity(), albumRow(), two.toSongEntity())
-            assertTrue("Read my listening history" in refusal("library", """{"kind":"recent"}"""))
-            tools.update(LIBRARY.copy(history = true))
+            assertTrue("Listening history" in refusal("library", """{"kind":"recent"}"""))
+            tools.update { ticking(AiToolAccess.LIBRARY, AiToolAccess.HISTORY) }
             val ids = (told("library", """{"kind":"recent"}""")["items"] as JsonArray).map { it.jsonObject.text("id") }
             assertEquals(listOf<String?>("song:bbbbbbbbbbb", "album:MPREb_1", "song:aaaaaaaaaaa"), ids)
         }
@@ -1055,7 +1156,7 @@ class AiToolsTest {
 
     @Test
     fun playsAreToldNewestFirstAndCountedByTheirOwnDay() =
-        with(AiToolsSettings(enabled = true, history = true)) {
+        with(ticking(AiToolAccess.HISTORY)) {
             rows[one.videoId] = one.toSongEntity()
             plays =
                 listOf(
@@ -1223,13 +1324,13 @@ class AiToolsTest {
         with(LIBRARY) {
             rows[one.videoId] = one.toSongEntity()
             myRows = listOf(PairSongLocalPlaylist(id = 1, playlistId = 7, songId = one.videoId, position = 0))
-            meanwhile = { tools.update(LISTEN) }
-            assertTrue("Change my library" in refusal("edit_playlist", """{"action":"order","id":"my_playlist:7","by":"title"}"""))
+            meanwhile = { tools.update { LISTEN } }
+            assertTrue("Change playlists" in refusal("edit_playlist", """{"action":"order","id":"my_playlist:7","by":"title"}"""))
             assertEquals(emptyList<String>(), calls.toList())
         }
 
     @Test
-    fun anOpenPlaylistHearsOfItsSongsAndOfNoNewName() =
+    fun anOpenPlaylistHearsOfItsSongs() =
         with(LIBRARY) {
             val heard = CopyOnWriteArrayList<Long>()
             val listening = launch(start = CoroutineStart.UNDISPATCHED) { tools.reordered.collect { heard += it } }
@@ -1270,9 +1371,9 @@ class AiToolsTest {
 
             val late = async { refusal("show_in_app", """{"id":"my_playlist:7"}""") }
             delay(100)
-            tools.update(LISTEN)
+            tools.update { LISTEN }
             val second = window()
-            assertTrue("Change my library" in late.await())
+            assertTrue("My library" in late.await())
             delay(100)
             assertEquals(4, shown.size)
             second.cancelAndJoin()
@@ -1287,7 +1388,7 @@ class AiToolsTest {
             assertTrue("Local tracking" in refusal("show_in_app", """{"page":"analytics"}"""))
             assertTrue("Nothing is playing" in refusal("show_in_app", """{"page":"queue"}"""))
             assertTrue("no video" in refusal("show_in_app", """{"page":"video"}"""))
-            assertTrue("Change my library" in refusal("show_in_app", """{"id":"my_playlist:7"}"""))
+            assertTrue("My library" in refusal("show_in_app", """{"id":"my_playlist:7"}"""))
         }
 
     @Test
@@ -1299,8 +1400,106 @@ class AiToolsTest {
             assertEquals("Mine", told("edit_playlist", """{"action":"delete","id":"my_playlist:7","name":"Mine"}""").text("deleted"))
         }
 
+    @Test
+    fun aPlaylistStaysAsItIsUntilTheUserHasSaidYes() =
+        with(LIBRARY) {
+            says = { null }
+            val late = async { ask("edit_playlist", """{"action":"add","id":"my_playlist:7","ids":["song:aaaaaaaaaaa","song:bbbbbbbbbbb"]}""") }
+            val preview = previews.pending.first { it != null }!!
+            assertEquals(listOf(AiPreviewKind.ADD, "Mine", "Claude"), listOf(preview.kind, preview.name, preview.caller))
+            assertEquals(listOf("One", "Two"), preview.songs.map { it.title })
+            assertTrue("another change" in refusal("edit_playlist", """{"action":"rename","id":"my_playlist:7","name":"Other"}"""))
+            assertEquals(emptyList<String>(), calls.toList())
+            // Nothing else waits for the user: the player still does what it is told.
+            told("playback_control", """{"action":"volume","value":10}""")
+            previews.answer(preview.id - 1, AiPreviewAnswer(accepted = true))
+            previews.answer(preview.id, AiPreviewAnswer(accepted = true, without = setOf(0)))
+            val answer = Json.parseToJsonElement(late.await().text).jsonObject
+            assertEquals(listOf("added bbbbbbbbbbb"), calls.filter { it.startsWith("added") })
+            assertEquals("""["song:aaaaaaaaaaa"]""", answer["left_out_by_user"].toString())
+            assertNull(previews.pending.value)
+        }
+
+    @Test
+    fun aChangeThatMayNoLongerBeMadeIsNotShownOn() =
+        with(LIBRARY) {
+            says = { null }
+            val refused = async { refusal("edit_playlist", """{"action":"add","id":"my_playlist:7","ids":["song:aaaaaaaaaaa"]}""") }
+            previews.pending.first { it != null }
+            tools.update { it.copy(ticked = it.ticked - AiToolAccess.PLAYLISTS) }
+            assertTrue("Change playlists" in refused.await())
+            previews.pending.first { it == null }
+            assertEquals(emptyList<String>(), calls.toList())
+        }
+
+    @Test
+    fun aNoLeavesEverythingAsItWasAndTellsTheAiToStop() =
+        with(LIBRARY) {
+            rows[one.videoId] = one.toSongEntity()
+            myRows = listOf(PairSongLocalPlaylist(id = 1, playlistId = 7, songId = one.videoId, position = 0))
+            says = { AiPreviewAnswer(accepted = false) }
+            for (action in listOf(
+                """"action":"create","name":"New","ids":["song:aaaaaaaaaaa"]""", """"action":"add","id":"my_playlist:7","ids":["song:bbbbbbbbbbb"]""",
+                """"action":"remove","id":"my_playlist:7","rows":["1"]""", """"action":"rename","id":"my_playlist:7","name":"Other"""",
+                """"action":"move","id":"my_playlist:7","row":"1"""", """"action":"order","id":"my_playlist:7","by":"title"""",
+                """"action":"delete","id":"my_playlist:7","name":"Mine"""",
+            )) {
+                assertEquals(REFUSED, refusal("edit_playlist", "{$action}"), action)
+            }
+            assertEquals(AiPreviewKind.entries.toSet(), shown.map { it.kind }.toSet())
+            assertEquals(emptyList<String>(), calls.toList())
+            // All of it left out is a no as well.
+            says = { AiPreviewAnswer(accepted = true, without = setOf(0)) }
+            assertEquals(REFUSED, refusal("edit_playlist", """{"action":"add","id":"my_playlist:7","ids":["song:bbbbbbbbbbb"]}"""))
+        }
+
+    @Test
+    fun aChangeTheUserMadeInPersonIsNotShownAgain() =
+        with(LIBRARY) {
+            says = { null }
+            val asked = Json.parseToJsonElement("""{"action":"add","id":"my_playlist:7","ids":["song:aaaaaaaaaaa"]}""").jsonObject
+            assertFalse(tools.call("edit_playlist", asked, "Siri", agreed = true).isError)
+            assertEquals(emptyList<AiPreview>(), shown.toList())
+        }
+
+    @Test
+    fun whatIsTickedCountsForTheAgentAndForAiApps() =
+        with(AiToolsSettings(isAgentOn = true, isOutsideOn = true, ticked = setOf(AiToolAccess.LIBRARY, AiToolAccess.HISTORY))) {
+            val always = listOf("search", "find_songs", "discover", "open_item", "now_playing", "lyrics")
+            for (caller in AiCaller.entries) {
+                assertEquals(always + listOf("library", "listening_stats"), tools.tools(caller).first().map { it.name })
+            }
+            val pause = Json.parseToJsonElement("""{"action":"pause"}""").jsonObject
+            assertTrue("Play music" in tools.call("playback_control", pause, "SimpMusic", AiCaller.AGENT).text)
+            // Kilo may keep what it is sent.
+            provider.value = DataStoreManager.AI_PROVIDER_KILO
+            assertEquals(always + "library", tools.tools(AiCaller.AGENT).first().map { it.name })
+            // Each has a switch of its own.
+            tools.update { it.copy(isOutsideOn = false) }
+            assertEquals(emptyList(), tools.tools(AiCaller.OUTSIDE).first())
+            assertEquals(always + "library", tools.tools(AiCaller.AGENT).first().map { it.name })
+        }
+
+    @Test
+    fun whatTheOldSwitchesAllowedStaysAllowed() =
+        runBlocking {
+            assertEquals(AiToolsSettings(), tools.settings.first())
+            store.edit {
+                it[booleanPreferencesKey("enabled")] = true
+                it[booleanPreferencesKey("library")] = true
+            }
+            assertEquals(LIBRARY, tools.settings.first())
+            tools.update { LISTEN }
+            assertEquals(LISTEN, tools.settings.first())
+        }
+
     private companion object {
-        val LISTEN = AiToolsSettings(enabled = true)
-        val LIBRARY = AiToolsSettings(enabled = true, library = true)
+        val WHAT_PLAYS = setOf(AiToolAccess.PLAY, AiToolAccess.QUEUE, AiToolAccess.SOUND, AiToolAccess.OUTPUTS, AiToolAccess.VIEW)
+
+        /** Everything about what plays, and [more]. */
+        fun ticking(vararg more: AiToolAccess) = AiToolsSettings(isOutsideOn = true, ticked = WHAT_PLAYS + more)
+
+        val LISTEN = ticking()
+        val LIBRARY = ticking(AiToolAccess.LIBRARY, AiToolAccess.SAVE, AiToolAccess.PLAYLISTS)
     }
 }

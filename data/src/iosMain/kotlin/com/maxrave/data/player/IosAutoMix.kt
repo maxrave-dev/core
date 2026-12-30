@@ -101,6 +101,8 @@ internal class IosAutoMix(
                             Logger.w(TAG, "AutoMix: could not measure $id: ${e.message}")
                             null
                         } ?: continue
+                    // Measuring it can be what has fetched the track, and with it its tempo and key.
+                    loadAudioMetaIfNeeded(id)
                     trackStructures[id] = structure
                 }
             }
@@ -122,6 +124,8 @@ internal class IosAutoMix(
                 incoming,
                 resolveAutoCrossfadeDurationMs(currentVideoId, nextVideoId).toLong(),
                 calculateBpmSpeedRatio(currentVideoId, nextVideoId),
+                audioMetaCache[currentVideoId]?.bpm,
+                audioMetaCache[nextVideoId]?.bpm,
             )
         if (plan != null) transitionPlans[key] = plan else pairsWithoutPlan.add(key)
         Logger.d(TAG, "AutoMix plan $key: ${plan ?: "no clear drop, plain fade at the end"}")

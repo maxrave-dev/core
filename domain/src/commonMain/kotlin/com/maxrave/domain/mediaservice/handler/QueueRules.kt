@@ -35,12 +35,19 @@ object QueueRules {
         current: Int,
         added: List<GenericMediaItem>,
         next: Boolean,
+        source: QueueSource = QUEUED,
     ): List<GenericMediaItem> {
         if (added.isEmpty()) return rows
-        val at = if (next) current + 1 else queuedEnd(rows, current)
+        val at =
+            when {
+                // Only what the user queues goes in front of what they have queued.
+                next && source == QUEUED -> current + 1
+                next || source == QUEUED -> queuedEnd(rows, current)
+                else -> recommendedStart(rows, current)
+            }
         return buildList(rows.size + added.size) {
             addAll(rows.subList(0, at))
-            for (row in added) add(row.withSource(QUEUED))
+            for (row in added) add(row.withSource(source))
             addAll(rows.subList(at, rows.size))
         }
     }

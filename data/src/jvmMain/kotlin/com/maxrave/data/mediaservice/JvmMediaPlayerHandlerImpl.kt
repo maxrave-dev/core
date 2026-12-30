@@ -1852,16 +1852,16 @@ class JvmMediaPlayerHandlerImpl(
         _currentSongIndex.value = index
     }
 
-    override suspend fun addToQueue(tracks: List<Track>, next: Boolean): Boolean {
+    override suspend fun addToQueue(tracks: List<Track>, next: Boolean, source: QueueSource): Boolean {
         if (tracks.isEmpty()) return false
         var added = false
         coroutineScope.launch {
             if (player.mediaItemCount == 0) {
                 loadMoreCatalog(listOf(tracks.first()), CONTEXT)
                 added = player.mediaItemCount > 0
-                queue.add(tracks.subList(1, tracks.size), next)
+                queue.add(tracks.subList(1, tracks.size), next, source)
             } else {
-                added = queue.add(tracks, next)
+                added = queue.add(tracks, next, source)
             }
         }.join()
         return added

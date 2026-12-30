@@ -544,6 +544,16 @@ interface DataStoreManager {
 
     val aiApiKey: Flow<String>
 
+    /** The user's own key for exa.ai, with which the agent searches the web. Empty without one. */
+    suspend fun setExaApiKey(apiKey: String)
+
+    val exaApiKey: Flow<String>
+
+    /** What the user wants of the agent in every chat, in their own words. At most [LONGEST_AGENT_INSTRUCTIONS] characters. */
+    suspend fun setAgentInstructions(instructions: String)
+
+    val agentInstructions: Flow<String>
+
     val useAITranslation: Flow<String>
 
     suspend fun setUseAITranslation(use: Boolean)
@@ -892,12 +902,18 @@ interface DataStoreManager {
         /** Kilo's gateway: lyrics translation works with no key, and it has a default model. */
         const val AI_PROVIDER_KILO = "kilo"
 
+        /** They are sent with every request, on the user's own key. */
+        const val LONGEST_AGENT_INSTRUCTIONS = 1_500
+
         /** Kilo's own router over its free models, the one model that needs no account. */
         const val AI_KILO_MODEL = "kilo-auto/free"
 
+        /** The model of Apple Intelligence, on the device ([OnDeviceAi]). It is offered only where there is one. */
+        const val AI_PROVIDER_APPLE = "apple"
+
         /**
          * OpenAI-compatible providers the AI client has a preset base URL for, as stored setting →
-         * provider name. None but [AI_PROVIDER_KILO] has a default model, so Settings asks for a model ID.
+         * provider name. None but [AI_PROVIDER_KILO] and [AI_PROVIDER_APPLE] has a default model, so Settings asks for a model ID.
          */
         val AI_PROVIDER_PRESETS: Map<String, String> =
             linkedMapOf(
@@ -911,6 +927,7 @@ interface DataStoreManager {
                 "cerebras" to "Cerebras",
                 "anthropic" to "Anthropic",
                 AI_PROVIDER_KILO to "Kilo (free, no API key)",
+                AI_PROVIDER_APPLE to "Apple Intelligence (free, on this device)",
             )
 
         const val LOCAL_PLAYLIST_FILTER_OLDER_FIRST = "older_first"

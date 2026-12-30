@@ -21,33 +21,79 @@ package com.maxrave.domain.data.model.aitools
 
 import kotlinx.serialization.json.JsonObject
 
-/** What an AI app may do with SimpMusic. [LISTEN] comes with the main switch, the others have one each. */
+/** Who asks for a tool. An install has one kind of caller from outside: AI apps on Desktop, Siri on iPhone. */
+enum class AiCaller {
+    /** The agent inside the app. */
+    AGENT,
+    OUTSIDE,
+}
+
+/**
+ * What an AI may do with SimpMusic. [LISTEN] comes with the main switch, the user ticks each of the others. Their names
+ * are what is stored: never rename one.
+ */
 enum class AiToolAccess {
-    /** Find and play music, see what plays and comes next, change the queue. */
+    /** Find music, read about it, and see what plays and comes next. */
     LISTEN,
 
-    /** See and change the library: playlists, likes, saved lists, followed artists. */
+    /** See the library: playlists, likes, saved lists, followed artists. */
     LIBRARY,
 
     /** Read what has been listened to. */
     HISTORY,
+
+    /** Play something, and the player's own buttons. */
+    PLAY,
+    QUEUE,
+
+    /** Like, save and follow. */
+    SAVE,
+    PLAYLISTS,
+    SOUND,
+    OUTPUTS,
+
+    /** Open pages in the window. */
+    VIEW,
+    ;
+
+    companion object {
+        /** What is read, and so goes to the company behind the AI. */
+        val DATA = listOf(LIBRARY, HISTORY)
+        val TOOLS = listOf(PLAY, QUEUE, SAVE, PLAYLISTS, SOUND, OUTPUTS, VIEW)
+    }
 }
 
-/** The user's switches. They are this install's own and in no backup. */
-data class AiToolsSettings(
+/** What one caller may do. */
+data class AiAllowance(
     val enabled: Boolean = false,
-    val library: Boolean = false,
-    val history: Boolean = false,
+    /** What is ticked, [AiToolAccess.LISTEN] never among it. */
+    val ticked: Set<AiToolAccess> = emptySet(),
+) {
+    fun allows(access: AiToolAccess): Boolean = enabled && (access == AiToolAccess.LISTEN || access in ticked)
+}
+
+/** The user's choices. They are this install's own and in no backup. Each caller has a switch, and what is ticked counts for all. */
+data class AiToolsSettings(
+    val isAgentOn: Boolean = false,
+    /** AI apps on Desktop, Siri on iPhone. */
+    val isOutsideOn: Boolean = false,
+    /** [AiToolAccess.LISTEN] never among it. */
+    val ticked: Set<AiToolAccess> = AT_FIRST,
     /** AI apps on other devices may connect too, with a key. */
     val otherDevices: Boolean = false,
 ) {
-    fun allows(access: AiToolAccess): Boolean =
-        enabled &&
-            when (access) {
-                AiToolAccess.LISTEN -> true
-                AiToolAccess.LIBRARY -> library
-                AiToolAccess.HISTORY -> history
-            }
+    fun of(caller: AiCaller) = AiAllowance(if (caller == AiCaller.AGENT) isAgentOn else isOutsideOn, ticked)
+
+    /** With [now] as what is ticked of [group], and the rest as it was. */
+    fun ticking(
+        group: List<AiToolAccess>,
+        now: Collection<AiToolAccess>,
+    ) = copy(ticked = ticked - group.toSet() + now.filter { it in group })
+
+    companion object {
+        /** Before anything was ticked: everything but what was listened to. */
+        val AT_FIRST = AiToolAccess.TOOLS.toSet() + AiToolAccess.LIBRARY
+    }
 }
 
 /** One thing an AI can ask of the app. [description] and the JSON schema [input] are what the AI reads. */
@@ -66,6 +112,10 @@ data class AiTool(
 data class AiToolAnswer(
     val text: String,
     val isError: Boolean = false,
+    /** Something in it comes from the listening history. */
+    val tellsHistory: Boolean = false,
+    /** What it has put on, by the number QueueStarter gave it, also when that then failed. */
+    val startedAs: Int? = null,
 )
 
 /** What an AI changed that the user may not see happen, for the app to say so. */
@@ -89,6 +139,7 @@ enum class AiToolChange {
 
 /** A call that went well, or something an AI changed. [caller] is what the AI app calls itself: a label, not a permission. */
 data class AiToolUse(
+    val from: AiCaller,
     val caller: String,
     /** Null for the call itself, which is told once as it ends. A change is told by itself, and may come after that. */
     val change: AiToolChange?,

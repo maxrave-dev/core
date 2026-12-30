@@ -531,7 +531,8 @@ internal class IosAudioCache(
 
         val structure =
             try {
-                TrackStructureAnalyzer.analyze(pcm)
+                // Of a longer track only the start is here, which does not tell where it ends.
+                if (pcm.size < MAX_ANALYSIS_SECONDS * rate) TrackStructureAnalyzer.analyze(pcm) else null
             } catch (error: Exception) {
                 null
             }

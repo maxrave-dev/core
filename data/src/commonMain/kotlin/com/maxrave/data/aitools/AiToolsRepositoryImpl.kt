@@ -23,11 +23,14 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import com.maxrave.data.library.LibraryEdits
 import com.maxrave.data.lyrics.SourceLyrics
 import com.maxrave.data.mediaservice.OutputChoice
 import com.maxrave.data.mediaservice.QueueStarter
 import com.maxrave.data.search.SongFinder
+import com.maxrave.domain.data.model.aitools.AiAllowance
+import com.maxrave.domain.data.model.aitools.AiCaller
 import com.maxrave.domain.data.model.aitools.AiTool
 import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.aitools.AiToolAnswer
@@ -66,6 +69,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonObject
@@ -74,18 +78,35 @@ private const val TAG = "AiTools"
 private const val LONGEST_NAME = 40
 
 private val ENABLED = booleanPreferencesKey("enabled")
+private val TICKED = stringPreferencesKey("ticked")
+private val AGENT_ENABLED = booleanPreferencesKey("agent_enabled")
+private val OTHER_DEVICES = booleanPreferencesKey("other_devices")
+
+/** The two switches there were before each thing had its own tick. */
 private val LIBRARY = booleanPreferencesKey("library")
 private val HISTORY = booleanPreferencesKey("history")
-private val OTHER_DEVICES = booleanPreferencesKey("other_devices")
+
+/** What was allowed by them stays allowed. */
+private fun Preferences.tickedBefore(): Set<AiToolAccess> =
+    buildSet {
+        addAll(listOf(AiToolAccess.PLAY, AiToolAccess.QUEUE, AiToolAccess.SOUND, AiToolAccess.OUTPUTS, AiToolAccess.VIEW))
+        if (this@tickedBefore[LIBRARY] == true) addAll(listOf(AiToolAccess.LIBRARY, AiToolAccess.SAVE, AiToolAccess.PLAYLISTS))
+        if (this@tickedBefore[HISTORY] == true) add(AiToolAccess.HISTORY)
+    }
+
+private fun String.toTicked(): Set<AiToolAccess> = split(',').mapNotNullTo(mutableSetOf()) { name -> AiToolAccess.entries.find { it.name == name } }
+
+private fun Set<AiToolAccess>.toStored(): String = joinToString(",") { it.name }
 
 internal class AiToolsRepositoryImpl(
     /** This install's own, in no backup: a restored one changes nothing about what is allowed here. */
     private val store: DataStore<Preferences>,
+    private val previews: AiPreviewsImpl,
     handler: MediaPlayerHandler,
     queueStarter: QueueStarter,
     libraryEdits: LibraryEdits,
     sourceLyrics: SourceLyrics,
-    dataStoreManager: DataStoreManager,
+    private val dataStoreManager: DataStoreManager,
     songs: SongRepository,
     streams: StreamRepository,
     search: SearchRepository,
@@ -118,15 +139,26 @@ internal class AiToolsRepositoryImpl(
     override val reordered: SharedFlow<Long> = _reordered.asSharedFlow()
 
     override val settings: Flow<AiToolsSettings> =
-        store.data
-            .map { stored ->
-                AiToolsSettings(
-                    enabled = stored[ENABLED] == true,
-                    library = stored[LIBRARY] == true,
-                    history = stored[HISTORY] == true,
-                    otherDevices = stored[OTHER_DEVICES] == true,
-                )
-            }.distinctUntilChanged()
+        store.data.map { it.toSettings() }.distinctUntilChanged()
+
+    private fun Preferences.toSettings() =
+        AiToolsSettings(
+            isAgentOn = this[AGENT_ENABLED] == true,
+            isOutsideOn = this[ENABLED] == true,
+            ticked = this[TICKED]?.toTicked() ?: if (ENABLED in this) tickedBefore() else AiToolsSettings.AT_FIRST,
+            otherDevices = this[OTHER_DEVICES] == true,
+        )
+
+    /** Kilo may keep what it is sent, so what was listened to never goes there, as with the taste card. */
+    private fun allowance(caller: AiCaller): Flow<AiAllowance> =
+        if (caller == AiCaller.OUTSIDE) {
+            settings.map { it.of(caller) }
+        } else {
+            combine(settings, dataStoreManager.aiProvider) { now, provider ->
+                val agent = now.of(caller)
+                if (provider.equals(DataStoreManager.AI_PROVIDER_KILO, ignoreCase = true)) agent.copy(ticked = agent.ticked - AiToolAccess.HISTORY) else agent
+            }
+        }
 
     private val entries: Map<String, ToolEntry> =
         run {
@@ -149,14 +181,16 @@ internal class AiToolsRepositoryImpl(
             (find.tools + listen.tools + sound.tools + view.tools + library.tools + history.tools).associateBy { it.tool.name }
         }
 
-    override val tools: Flow<List<AiTool>> =
-        settings.map { now -> entries.values.map { it.tool }.filter { now.allows(it.access) } }
+    override fun tools(caller: AiCaller): Flow<List<AiTool>> =
+        allowance(caller).map { now -> entries.values.map { it.tool }.filter { now.allows(it.access) } }
 
-    override suspend fun update(settings: AiToolsSettings) {
+    override suspend fun update(change: (AiToolsSettings) -> AiToolsSettings) {
         store.edit { stored ->
-            stored[ENABLED] = settings.enabled
-            stored[LIBRARY] = settings.library
-            stored[HISTORY] = settings.history
+            // Read in here: of two changes at once, neither may bring back what the other took away.
+            val settings = change(stored.toSettings())
+            stored[ENABLED] = settings.isOutsideOn
+            stored[AGENT_ENABLED] = settings.isAgentOn
+            stored[TICKED] = settings.ticked.toStored()
             stored[OTHER_DEVICES] = settings.otherDevices
         }
     }
@@ -165,15 +199,23 @@ internal class AiToolsRepositoryImpl(
         name: String,
         arguments: JsonObject,
         caller: String,
+        from: AiCaller,
         stillOpen: () -> Boolean,
         granted: Set<AiToolAccess>,
+        agreed: Boolean,
+        extendsQueue: Boolean,
+        onAdded: (done: Int, total: Int) -> Unit,
     ): AiToolAnswer {
         val entry = entries[name] ?: return AiToolAnswer("SimpMusic has no tool of that name", isError = true)
         val label = caller.filterNot { it.isISOControl() }.trim().take(LONGEST_NAME).ifEmpty { "An AI app" }
         val start = TimeSource.Monotonic.markNow()
         var end = "done"
-        return try {
-            val call = ToolCall(ToolArguments(arguments), label, entry.tool.access, settings, stillOpen, told = { _uses.tryEmit(it) }, granted)
+        val call =
+            ToolCall(
+                ToolArguments(arguments), label, from, entry.tool.access, allowance(from), previews, stillOpen,
+                told = { _uses.tryEmit(it) }, granted, agreed, extendsQueue, onAdded,
+            )
+        val given = try {
             val answer =
                 try {
                     call.check()
@@ -185,8 +227,8 @@ internal class AiToolsRepositoryImpl(
                 }
             // What went wrong can name what was found, so it is held to the same.
             call.check()
-            if (!answer.isError) _uses.tryEmit(AiToolUse(label, change = null))
-            answer
+            if (!answer.isError) _uses.tryEmit(AiToolUse(from, label, change = null))
+            if (answer.isError) answer else answer.copy(tellsHistory = call.tellsHistory)
         } catch (failure: ToolFailure) {
             end = "refused"
             AiToolAnswer(failure.message.orEmpty(), isError = true)
@@ -200,6 +242,7 @@ internal class AiToolsRepositoryImpl(
         } finally {
             Logger.i(TAG, "$name for $label: $end, ${start.elapsedNow().inWholeMilliseconds} ms")
         }
+        return given.copy(startedAs = call.startedAs)
     }
 
     private fun AiTool.refuseUnknown(arguments: JsonObject) {
