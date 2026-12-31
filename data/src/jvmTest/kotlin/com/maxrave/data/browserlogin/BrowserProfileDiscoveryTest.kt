@@ -19,12 +19,16 @@
 
 package com.maxrave.data.browserlogin
 
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import com.maxrave.domain.repository.BrowserLoginException
+import com.maxrave.domain.repository.BrowserLoginFailure
 import com.maxrave.domain.repository.BrowserProfileStatus
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 /** Every search root is a synthetic home/application directory; no real browser is inspected. */
@@ -86,6 +90,26 @@ class BrowserProfileDiscoveryTest {
         Files.createDirectories(applications.resolve("Zen.app"))
         val profiles = runBlocking { repository(home, applications).profiles() }
         assertEquals(setOf("Zen"), profiles.map { it.browser }.toSet())
+    }
+
+    /** The key is what an account keeps, and a later run of the app has only that. */
+    @Test
+    fun aProfileIsReadAgainByItsKeyAlone() = fixture { home, applications ->
+        Files.createDirectories(applications.resolve("Zen.app"))
+        val zen = Files.createDirectories(home.resolve("Library/Application Support/zen/Profiles/default"))
+        Files.writeString(zen.resolve("../../profiles.ini").normalize(), "[Profile0]\nName=Default\nIsRelative=1\nPath=Profiles/default\n")
+        BundledSQLiteDriver().open(zen.resolve("cookies.sqlite").toString()).use { database ->
+            listOf(
+                "PRAGMA user_version=16",
+                "CREATE TABLE moz_cookies(host TEXT, name TEXT, value TEXT, path TEXT, expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER, originAttributes TEXT)",
+                "INSERT INTO moz_cookies VALUES ('.youtube.com', 'SAPISID', 'synthetic', '/', 1900000000000, 1, 1, '')",
+            ).forEach { sql -> database.prepare(sql).use { it.step() } }
+        }
+        val profile = runBlocking { repository(home, applications).profiles() }.single()
+        assertEquals(false, profile.keychain)
+        assertEquals("SAPISID=synthetic", runBlocking { repository(home, applications).youTubeCookiesAgain(profile.key) }.cookie)
+        val gone = assertFailsWith<BrowserLoginException> { runBlocking { repository(home, applications).youTubeCookiesAgain("Zen:gone") } }
+        assertEquals(BrowserLoginFailure.NO_COOKIES, gone.reason)
     }
 
     private fun repository(home: Path, applications: Path) = BrowserLoginRepositoryImpl(

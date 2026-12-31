@@ -52,12 +52,13 @@ data class AccountMenuResponse(
                         data class ActiveAccountHeaderRenderer(
                             val accountName: Runs,
                             val accountPhoto: Thumbnails,
-                            val channelHandle: Runs,
+                            /** Not there for an account that has no channel. */
+                            val channelHandle: Runs?,
                         ) {
                             fun toAccountInfo() =
                                 AccountInfo(
                                     accountName.runs!!.first().text,
-                                    channelHandle.runs!!.first().text,
+                                    channelHandle?.runs?.firstOrNull()?.text ?: "",
                                     pageId = null,
                                     accountPhoto.thumbnails,
                                 )

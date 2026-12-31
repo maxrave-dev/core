@@ -84,6 +84,9 @@ interface SongRepository {
 
     suspend fun getPendingDownloads(reason: Int): List<PendingDownloadEntity>
 
+    /** The songs whose download failed, oldest first. */
+    fun getFailedDownloads(): Flow<List<Track>>
+
     /** Records [videoId] as paused or failed ([PendingDownloadEntity.PAUSED], [PendingDownloadEntity.FAILED]). */
     suspend fun setPendingDownload(
         videoId: String,

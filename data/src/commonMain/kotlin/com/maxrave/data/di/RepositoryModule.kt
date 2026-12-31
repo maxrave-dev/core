@@ -118,7 +118,7 @@ val repositoryModule =
 
         single<CommonRepository>(createdAtStart = true) {
             CommonRepositoryImpl(get(named(SERVICE_SCOPE)), get(), get(), get(), get(), get()).apply {
-                this.init("${fileDir()}/ytdlp-cookie.txt", get(), get<AppIdentity>().isDevBuild)
+                this.init(get(), get<AppIdentity>().isDevBuild)
             }
         }
 
@@ -269,7 +269,7 @@ val repositoryModule =
         // repository says it is not available, and nothing about a watch shows.
         single {
             WatchRepositoryImpl(
-                getOrNull(), get(), get(), get(), LoginSyncStore(get(), get(), get()), get(), get(), get(), get(),
+                getOrNull(), get(), get(), get(), LoginSyncStore(get(), get()), get(), get(), get(), get(),
                 get<AppIdentity>().versionName,
             )
         } bind WatchRepository::class

@@ -47,7 +47,7 @@ actual fun loadMediaService() {
 actual fun loadLoginSyncModule() {
     loadKoinModules(
         module {
-            single { LoginSyncStore(get(), get(), get()) }
+            single { LoginSyncStore(get(), get()) }
             single<LoginSyncSenderRepository> { LoginSyncSenderRepositoryImpl(get(), LoginSyncClient()) }
             // Library sync (#2663): this phone drives every round with the computer it is paired with.
             single { SyncedSettings(get(), get()) }

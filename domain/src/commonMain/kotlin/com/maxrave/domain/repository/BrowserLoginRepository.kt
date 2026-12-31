@@ -28,6 +28,12 @@ interface BrowserLoginRepository {
 
     /** Reads only YouTube cookies from the explicitly selected profile. */
     suspend fun youTubeCookies(profile: BrowserProfile): BrowserCookies = cookies(profile, BrowserLoginTarget.YOUTUBE)
+
+    /**
+     * Reads the YouTube cookies of the profile with this [BrowserProfile.key] again. The user is asked for nothing:
+     * where the system would have to ask, this fails.
+     */
+    suspend fun youTubeCookiesAgain(key: String): BrowserCookies
 }
 
 enum class BrowserLoginTarget { YOUTUBE, SPOTIFY }
@@ -37,7 +43,12 @@ data class BrowserProfile(
     val browser: String,
     val name: String,
     val status: BrowserProfileStatus,
-)
+    /** macOS asks the user before the cookies of this browser can be read. */
+    val keychain: Boolean = false,
+) {
+    /** The same each time the browsers are read, so it can be kept. */
+    val key: String get() = "$browser:$id"
+}
 
 /** Cookie presence is a hint, not proof that the service will accept the session. */
 enum class BrowserProfileStatus {

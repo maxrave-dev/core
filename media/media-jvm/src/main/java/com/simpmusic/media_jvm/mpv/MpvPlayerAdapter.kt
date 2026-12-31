@@ -42,6 +42,7 @@ import com.maxrave.domain.mediaservice.automix.TransitionPlanner
 import com.maxrave.domain.data.player.PlayerConstants
 import com.maxrave.domain.data.player.PlayerError
 import com.maxrave.domain.extension.isVideo
+import com.maxrave.domain.extension.now
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.handler.QueueRules
 import com.maxrave.domain.mediaservice.player.BassEnvelope
@@ -285,6 +286,12 @@ class MpvPlayerAdapter(
     )
 
     private val precachedPlayers = ConcurrentHashMap<String, PrecachedPlayer>()
+
+    /** When a track that did not load ahead of its turn was last loaded ahead again. */
+    private var precacheReplacedAt: TimeSource.Monotonic.ValueTimeMark? = null
+
+    /** How often each of them was, since the last track began. */
+    private val precacheRetries = HashMap<String, Int>()
 
     /** The track Next plays, as of the last precache. */
     private var nextUpId: String? = null
@@ -2021,11 +2028,7 @@ class MpvPlayerAdapter(
                     stopPositionUpdates()
 
                     // Extract URL on IO thread (network), mpv native calls stay on service thread
-                    val cachedPrecache =
-                        precachedPlayers.remove(videoId)?.takeUnless { cached ->
-                            (cached.player.lacksVideo || cached.player.hasExpired)
-                                .also { if (it) cleanupPlayerInternal(cached.player) }
-                        }
+                    val cachedPrecache = takePrecached(videoId)
                     var resolvedSource: PlayableSource? = null
                     val player =
                         if (cachedPrecache?.player != null) {
@@ -2539,7 +2542,7 @@ class MpvPlayerAdapter(
                     val incomingStartMs = plan?.incomingStartMs ?: 0L
 
                     // Extract URL on IO thread (network), mpv native calls stay on service thread
-                    val cachedPrecache = precachedPlayers.remove(nextVideoId)
+                    val cachedPrecache = takePrecached(nextVideoId)
                     val nextPlayer: MpvPlayer? =
                         if (cachedPrecache?.player != null) {
                             Logger.d(TAG, "Using precached player for crossfade")
@@ -2557,9 +2560,6 @@ class MpvPlayerAdapter(
                                 }
                             }
                         }
-                    // A precached handle sits paused at 0; its cache already holds the intro.
-                    if (cachedPrecache?.player != null && incomingStartMs > 0) nextPlayer?.seekTo(incomingStartMs)
-
                     if (nextPlayer != null) {
                         // Setup secondary player with its OWN listener.
                         // DO NOT call setupPlayerEventsInternal() here - that would remove
@@ -2581,6 +2581,11 @@ class MpvPlayerAdapter(
                                 }
                             },
                         )
+                        // One that is still loading is waited for, or the playing track would fade out into silence.
+                        val outgoing = currentPlayer
+                        while (!nextPlayer.isLoaded && outgoing != null && outgoing.length - outgoing.time > MIN_FADE_MS) delay(20)
+                        // A precached handle sits paused at 0; its cache already holds the intro.
+                        if (cachedPrecache != null && incomingStartMs > 0) nextPlayer.seekTo(incomingStartMs)
                         nextPlayer.setMute(true)
                         nextPlayer.applyPlaybackLevels()
                         // On the outgoing track's tempo from its first beat.
@@ -2670,7 +2675,7 @@ class MpvPlayerAdapter(
                         minOf(
                             resolvedConfigDurationMs.toLong(),
                             actualTimeRemaining,
-                        ).coerceAtLeast(1000L).toInt()
+                        ).coerceAtLeast(MIN_FADE_MS).toInt()
 
                     Logger.d(
                         TAG,
@@ -3446,12 +3451,14 @@ class MpvPlayerAdapter(
             coroutineScope.launch {
                 while (isActive && currentPlayer != null) {
                     try {
+                        replaceFailedPrecache()
                         if (internalState == InternalState.PLAYING ||
                             internalState == InternalState.READY ||
                             internalState == InternalState.PAUSED
                         ) {
-                            // During crossfade, show the incoming track's timeline exclusively
-                            if (isCrossfading) {
+                            // During crossfade, show the incoming track's timeline exclusively, from when it is
+                            // told as the playing one: until then it may still be loading
+                            if (isCrossfading && fadeTarget == null) {
                                 val nextPlayer = secondaryPlayer
                                 if (nextPlayer != null) {
                                     val pos = nextPlayer.time
@@ -3494,7 +3501,7 @@ class MpvPlayerAdapter(
                                     if (dur > 0 && pos > 0) {
                                         val timeRemaining = dur - pos
                                         val nextVideoId = playlist.getOrNull(getNextMediaItemIndex())?.mediaId
-                                        val isPrecached = nextVideoId != null && precachedPlayers.containsKey(nextVideoId)
+                                        val isPrecached = nextVideoId != null && precachedPlayers[nextVideoId]?.player?.hasFailed == false
                                         val preparationBufferMs = if (isPrecached) 0L else 3000L
                                         val isAutoMode = crossfadeDurationMs == DataStoreManager.CROSSFADE_DURATION_AUTO
                                         val currentVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId ?: ""
@@ -3620,6 +3627,51 @@ class MpvPlayerAdapter(
                     }
                 }
             }
+    }
+
+    /** The handle that was loaded ahead for [videoId]. Null when there is none, or none that would play. */
+    private suspend fun takePrecached(videoId: String): PrecachedPlayer? {
+        precacheRetries.clear()
+        val cached = precachedPlayers.remove(videoId) ?: return null
+        val player = cached.player
+        if (!player.hasFailed && !player.lacksVideo && !player.hasExpired) return cached
+        dropPrecached(videoId, player)
+        return null
+    }
+
+    /** Lets go of a handle that was loaded ahead for nothing. What did not load is asked of YouTube anew. */
+    private suspend fun dropPrecached(
+        videoId: String,
+        player: MpvPlayer,
+    ) {
+        val hasFailed = player.hasFailed
+        cleanupPlayerInternal(player)
+        if (!hasFailed) return
+        Logger.w(TAG, "$videoId did not load ahead of its turn")
+        withContext(Dispatchers.IO) {
+            streamRepository.invalidateFormat(videoId)
+            streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$videoId")
+        }
+    }
+
+    /** A track that did not load ahead of its turn is loaded ahead again while the one before it still plays. */
+    private fun replaceFailedPrecache() {
+        if (isCrossfading || internalState != InternalState.PLAYING) return
+        val failed =
+            precachedPlayers.filter { (videoId, cached) ->
+                cached.player.hasFailed && (precacheRetries[videoId] ?: 0) < maxRetryCount
+            }
+        if (failed.isEmpty()) return
+        if (precacheReplacedAt?.let { it.elapsedNow().inWholeMilliseconds < PRECACHE_RETRY_MS } == true) return
+        precacheReplacedAt = TimeSource.Monotonic.markNow()
+        coroutineScope.launch {
+            for ((videoId, cached) in failed) {
+                if (!precachedPlayers.remove(videoId, cached)) continue
+                precacheRetries[videoId] = (precacheRetries[videoId] ?: 0) + 1
+                dropPrecached(videoId, cached.player)
+            }
+            triggerPrecachingInternal()
+        }
     }
 
     private fun cancelPrecaching() {
@@ -3778,7 +3830,8 @@ class MpvPlayerAdapter(
         if (LiveStreamRegistry.isLive(videoId)) return liveStreamSource(videoId, asVideo = shouldFindVideo)
 
         // Try new format API (returns both audio and video URLs)
-        streamRepository.getNewFormat(videoId).lastOrNull()?.let { format ->
+        // Not one that has run out, or that did not play and was marked so: those are asked for anew.
+        streamRepository.getNewFormat(videoId).lastOrNull()?.takeIf { it.expiredTime > now() }?.let { format ->
             // An HLS playlist is only ever stored where no sound file was found then: ask again.
             val audioUrl = format.audioUrl?.takeUnless { isHlsPlaylist(it, null) }
             val videoUrl = format.videoUrl
@@ -3912,6 +3965,12 @@ private fun audioOutputKey(mpvDevice: String): String =
 private const val BASS_RETRY_MS = 30_000L
 private const val NO_URL_RETRY_MS = 1_000L
 private const val MAX_BASS_ENVELOPES = 8
+
+// How long a track that did not load ahead of its turn waits before it is loaded ahead again.
+private const val PRECACHE_RETRY_MS = 30_000L
+
+// The shortest crossfade, however little is left of the playing track.
+private const val MIN_FADE_MS = 1_000L
 
 /**
  * The outputs [driver] can route to, read off mpv's `audio-device-list`, with [activeDevice] marked.

@@ -213,19 +213,33 @@ internal class DownloadUtils(
 
     override suspend fun resumeAll() = requeue(PendingDownloadEntity.PAUSED)
 
-    override suspend fun retryFailed() = requeue(PendingDownloadEntity.FAILED)
+    override suspend fun retryFailed(videoIds: Set<String>?) = requeue(PendingDownloadEntity.FAILED, videoIds)
+
+    override suspend fun cancelFailed(videoIds: Set<String>) {
+        songRepository.getPendingDownloads(PendingDownloadEntity.FAILED).filter { it.videoId in videoIds }.forEach { row ->
+            songRepository.clearPendingDownload(row.videoId)
+            // The part it left behind goes, never the file of a song that is downloaded.
+            if (songRepository.getSongById(row.videoId).lastOrNull()?.downloadState != DownloadState.STATE_DOWNLOADED) {
+                File(getDownloadPath()).listFiles()?.filter { it.name.contains(row.videoId) }?.forEach { it.delete() }
+                publishDownloadTask(row.videoId, null)
+            }
+        }
+    }
 
     /**
      * Resume and Retry, one song at a time as a playlist is downloaded. The rows become QUEUED and
      * each leaves as its song starts (downloadTrack clears it), so quitting midway leaves the rest on
      * the list: the next start pauses them again.
      */
-    private suspend fun requeue(reason: Int) {
+    private suspend fun requeue(
+        reason: Int,
+        only: Set<String>? = null,
+    ) {
         val pausesBefore = pauseCount
         // All of it in the downloads' own scope: a screen closed while the rows are written (its scope
         // cancelled) must not leave rows marked QUEUED that nothing hands over any more.
         coroutineScope.launch {
-            val rows = songRepository.getPendingDownloads(reason)
+            val rows = songRepository.getPendingDownloads(reason).filter { only == null || it.videoId in only }
             rows.forEach { songRepository.setPendingDownload(it.videoId, PendingDownloadEntity.QUEUED, it.title, it.thumbnail) }
             rows.forEach { row ->
                 // Pause all came in while this ran (maybe before every row above was written): what it

@@ -150,7 +150,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import okio.Path
 import kotlin.jvm.JvmInline
 import kotlin.math.abs
 import kotlin.math.round
@@ -179,12 +178,6 @@ class YouTube {
     private val tidalTokenMutex = Mutex()
     private var tidalAccessToken: String? = null
     private var tidalTokenExpiresAt: Long = 0L
-
-    var cookiePath: Path?
-        get() = ytMusic.cookiePath
-        set(value) {
-            ytMusic.cookiePath = value
-        }
 
     /**
      * Set the locale and language for YouTube Music

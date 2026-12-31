@@ -105,6 +105,9 @@ import kotlin.time.TimeSource
 
 private const val TAG = "CrossfadeExoPlayerAdapter"
 
+// The shortest crossfade, however little is left of the playing track.
+private const val MIN_FADE_MS = 1_000L
+
 /**
  * ExoPlayer implementation of [MediaPlayerInterface] with crossfade support.
  *
@@ -1445,7 +1448,7 @@ internal class CrossfadeExoPlayerAdapter(
             }
             // During a crossfade the timeline is the incoming track's, as the position poll and
             // Desktop report it; the outgoing length made its lyrics and canvas fetch twice.
-            val timelinePlayer = if (isCrossfading) secondaryPlayer ?: currentPlayer else currentPlayer
+            val timelinePlayer = if (crossfadeFrom != null) secondaryPlayer ?: currentPlayer else currentPlayer
             return timelinePlayer?.duration ?: cachedDuration
         }
 
@@ -1901,20 +1904,7 @@ internal class CrossfadeExoPlayerAdapter(
                         )
                     }
 
-                    // Use precached player if available — unless it already failed. A precache that
-                    // ran into a live broadcast holds nothing playable (its progressive source threw
-                    // LiveStreamDetectedException while nobody was listening), so it is dropped and
-                    // the track is built afresh, which now gives it an HLS source.
-                    val cachedPlayerEntry =
-                        precachedPlayers.remove(videoId)?.let { cached ->
-                            cached.retryListener?.let { cached.player.removeListener(it) }
-                            if (cached.player.playerError == null) {
-                                cached
-                            } else {
-                                cached.player.release()
-                                null
-                            }
-                        }
+                    val cachedPlayerEntry = takePrecached(videoId)
                     val player: ExoPlayer
                     val playerFilter: CrossfadeFilterAudioProcessor?
                     if (cachedPlayerEntry?.player != null) {
@@ -2099,6 +2089,13 @@ internal class CrossfadeExoPlayerAdapter(
 
                 override fun onPlayerError(error: PlaybackException) {
                     if (player != currentPlayer) {
+                        val incoming = currentMediaItem
+                        if (player === secondaryPlayer && incoming != null) {
+                            // It is told once, and the incoming track would stand still for good after the fade.
+                            Logger.w(TAG, "The next track broke off in the crossfade (${error.errorCodeName}), loading it again")
+                            goTo(incoming.rowId, 0, tapped = false)
+                            return
+                        }
                         Logger.d(TAG, "Ignoring onPlayerError from non-current player")
                         return
                     }
@@ -2475,10 +2472,7 @@ internal class CrossfadeExoPlayerAdapter(
                 val incomingStartMs = plan?.incomingStartMs ?: 0L
 
                 // Get or create secondary player
-                val cachedPlayerEntry =
-                    precachedPlayers.remove(nextVideoId)?.also { cached ->
-                        cached.retryListener?.let { cached.player.removeListener(it) }
-                    }
+                val cachedPlayerEntry = takePrecached(nextVideoId)
                 val nextPlayer: ExoPlayer
                 val nextFilter: CrossfadeFilterAudioProcessor?
                 if (cachedPlayerEntry?.player != null) {
@@ -2496,6 +2490,17 @@ internal class CrossfadeExoPlayerAdapter(
 
                 secondaryPlayer = nextPlayer
                 secondaryPlayerFilter = nextFilter
+
+                // One that is still loading is waited for, or the playing track would fade out into silence.
+                val outgoing = currentPlayer
+                while (secondaryPlayer === nextPlayer &&
+                    nextPlayer.playbackState == Player.STATE_BUFFERING &&
+                    outgoing != null &&
+                    outgoing.duration > 0 &&
+                    outgoing.duration - outgoing.currentPosition > MIN_FADE_MS
+                ) {
+                    delay(20)
+                }
 
                 val currentVideoId = currentMediaItem?.mediaId.orEmpty()
                 if (isAutoMode) {
@@ -2585,7 +2590,7 @@ internal class CrossfadeExoPlayerAdapter(
 
                 val effectiveCrossfadeDurationMs =
                     minOf(resolvedConfigDurationMs.toLong(), actualTimeRemaining)
-                        .coerceAtLeast(1000L)
+                        .coerceAtLeast(MIN_FADE_MS)
                         .toInt()
 
                 Logger.d(
@@ -3393,8 +3398,9 @@ internal class CrossfadeExoPlayerAdapter(
                                 internalState == InternalState.READY ||
                                 internalState == InternalState.PAUSED
                             ) {
-                                // During crossfade, show the incoming track's timeline
-                                val timelinePlayer = if (isCrossfading) secondaryPlayer ?: player else player
+                                // During crossfade, show the incoming track's timeline, from when it is told as the
+                                // playing one: until then it may still be loading
+                                val timelinePlayer = if (crossfadeFrom != null) secondaryPlayer ?: player else player
                                 val pos = timelinePlayer.currentPosition
                                 val dur = timelinePlayer.duration
                                 val buf = timelinePlayer.bufferedPosition
@@ -3427,7 +3433,7 @@ internal class CrossfadeExoPlayerAdapter(
                                     val speed = internalPlaybackSpeed.coerceAtLeast(0.1f)
                                     val timeRemaining = ((dur - pos) / speed).toLong()
                                     val nextVideoId = playlist.getOrNull(getNextMediaItemIndex())?.mediaId
-                                    val isPrecached = nextVideoId != null && precachedPlayers.containsKey(nextVideoId)
+                                    val isPrecached = nextVideoId != null && precachedPlayers[nextVideoId]?.let { it.player.playerError == null } == true
                                     // If next track is precached, trigger at exactly crossfadeDurationMs.
                                     // If NOT precached, trigger 3s earlier to allow preparation time.
                                     val preparationBufferMs = if (isPrecached) 0L else 3000L
@@ -3592,6 +3598,19 @@ internal class CrossfadeExoPlayerAdapter(
         errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
             errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
             errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND
+
+    /**
+     * The player that was loaded ahead for [videoId]. Null when there is none, or when it failed: one that ran into a
+     * live broadcast holds nothing playable (its progressive source threw LiveStreamDetectedException while nobody was
+     * listening), and built afresh the track gets an HLS source.
+     */
+    private fun takePrecached(videoId: String): PrecachedPlayer? {
+        val cached = precachedPlayers.remove(videoId) ?: return null
+        cached.retryListener?.let { cached.player.removeListener(it) }
+        if (cached.player.playerError == null) return cached
+        cached.player.release()
+        return null
+    }
 
     private fun clearPrecacheExceptCurrentInternal() {
         Logger.d(TAG, "Clearing precache")

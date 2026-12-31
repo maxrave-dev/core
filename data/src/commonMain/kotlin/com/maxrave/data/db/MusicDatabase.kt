@@ -80,7 +80,7 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         EqualizerPresetEntity::class, EqualizerOutputEntity::class, PendingDownloadEntity::class,
         CarPinnedPlaylistEntity::class, AgentMemoryEntity::class, WatchItemEntity::class, WatchDeviceEntity::class,
     ],
-    version = 37,
+    version = 38,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3), AutoMigration(
@@ -192,6 +192,16 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         AutoMigration(31, 37),
         AutoMigration(30, 37),
         AutoMigration(29, 37),
+        // 38 adds GoogleAccountEntity.browserProfile, nullable, nothing else: where an imported sign-in is read again.
+        AutoMigration(37, 38),
+        AutoMigration(36, 38),
+        AutoMigration(35, 38),
+        AutoMigration(34, 38),
+        AutoMigration(33, 38),
+        AutoMigration(32, 38),
+        AutoMigration(31, 38),
+        AutoMigration(30, 38),
+        AutoMigration(29, 38),
     ],
 )
 @ConstructedBy(MusicDatabaseConstructor::class)

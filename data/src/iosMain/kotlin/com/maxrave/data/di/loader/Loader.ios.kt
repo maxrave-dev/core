@@ -69,7 +69,7 @@ actual fun loadLoginSyncModule() {
     loadKoinModules(
         module {
             // The iPhone sends sign-ins to the Desktop and drives library sync rounds, as Android does.
-            single { LoginSyncStore(get(), get(), get()) }
+            single { LoginSyncStore(get(), get()) }
             single<LoginSyncSenderRepository> { LoginSyncSenderRepositoryImpl(get(), LoginSyncClient()) }
             single { SyncedSettings(get(), get()) }
             single { SyncEngine(get(), get(), SyncApplier(get(), get()), get()) }

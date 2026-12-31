@@ -38,4 +38,6 @@ data class GoogleAccountEntity(
     val cache: String? = null,
     val isUsed: Boolean = false,
     val netscapeCookie: String? = null,
+    /** The browser profile this sign-in was imported from (BrowserProfile.key), null when it came any other way. */
+    val browserProfile: String? = null,
 )

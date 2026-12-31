@@ -54,7 +54,7 @@ internal object ChromiumCookieReader {
         keyringName: String,
         macOS: Boolean,
         target: BrowserLoginTarget = BrowserLoginTarget.YOUTUBE,
-        passwordLookup: (String, Boolean) -> ByteArray = SafeStorageKey::password,
+        passwordLookup: (String, Boolean) -> ByteArray = { browser, mac -> SafeStorageKey.password(browser, mac, ask = true) },
     ): List<BrowserCookieRecord> {
         val (version, rows) = rows(source, snapshots, includeValues = true, target = target)
         val keys = mutableMapOf<String, ByteArray>()

@@ -34,6 +34,13 @@ interface AccountRepository {
         pageId: String?,
     ): Flow<Resource<Boolean>>
 
+    /** The account this sign-in opens, null when it opens none. Asking changes nothing about the sign-in in use. */
+    fun getYouTubeAccount(
+        cookie: String,
+        authUser: Int,
+        pageId: String?,
+    ): Flow<Resource<AccountInfo?>>
+
     fun getYouTubeCookie(): String?
 
     fun insertGoogleAccount(googleAccountEntity: GoogleAccountEntity): Flow<Long>

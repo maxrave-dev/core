@@ -21,6 +21,7 @@ package com.maxrave.data.repository
 
 import com.maxrave.data.db.MusicDatabase
 import com.maxrave.data.db.datasource.LocalDataSource
+import com.maxrave.data.io.fileDir
 import com.maxrave.data.io.fileSystem
 import com.maxrave.domain.data.entities.NotificationEntity
 import com.maxrave.domain.data.model.cookie.CookieItem
@@ -73,11 +74,13 @@ internal class CommonRepositoryImpl(
     override suspend fun getAiModels(): Result<List<String>> = aiClient.listModels()
 
     override fun init(
-        cookiePath: String,
         dataStoreManager: DataStoreManager,
         isDevBuild: Boolean,
     ) {
-        youTube.cookiePath = cookiePath.toPath()
+        // Older versions left the sign-in cookies in this file, for yt-dlp. Nothing reads it any more.
+        coroutineScope.launch(Dispatchers.IO) {
+            runCatching { fileSystem().delete("${fileDir()}/ytdlp-cookie.txt".toPath()) }
+        }
         // Every connection the app opens reads its proxy, Secure DNS and "Downloaded music only"
         // from AppNetwork, so the saved settings go there the moment they change. Never on this scope's
         // own thread: on Desktop that is the player's, which waits for these settings before it opens
@@ -158,10 +161,6 @@ internal class CommonRepositoryImpl(
                             youTube.cookie = null
                         }
                         Logger.d("YouTube", "New cookie")
-                        localDataSource.getUsedGoogleAccount()?.netscapeCookie?.let {
-                            writeTextToFile(it, cookiePath)
-                            Logger.w("YouTube", "Wrote cookie to file")
-                        }
                     }
                 }
             val pageIdJob =
@@ -169,10 +168,6 @@ internal class CommonRepositoryImpl(
                     dataStoreManager.pageId.distinctUntilChanged().collectLatest { pageId ->
                         youTube.pageId = pageId.ifEmpty { null }
                         Logger.d("YouTube", "New pageId")
-                        localDataSource.getUsedGoogleAccount()?.netscapeCookie?.let {
-                            writeTextToFile(it, cookiePath)
-                            Logger.w("YouTube", "Wrote cookie to file")
-                        }
                     }
                 }
             val authUserJob =

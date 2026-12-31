@@ -56,14 +56,10 @@ class BrowserLoginRepositoryImpl internal constructor(
 
     override suspend fun profiles(target: BrowserLoginTarget): List<BrowserProfile> = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val found = mutableListOf<Source>()
-            if (!windows) chromiumRoots().forEach { (browser, root, keyring) -> discoverChromium(browser, root, keyring, found) }
-            geckoRoots().forEach { (browser, root) -> discoverGecko(browser, root, found) }
-            if (macOS) discoverSafari(found)
-            val unique = found.distinctBy { it.browser to it.path.toAbsolutePath().normalize() }
+            val unique = discover()
             val profiles = unique.map { source ->
                 coroutineContext.ensureActive()
-                BrowserProfile(id(source), source.browser, source.name, inspect(source, target))
+                BrowserProfile(id(source), source.browser, source.name, inspect(source, target), keychain = macOS && source.kind == Kind.CHROMIUM)
             }
             sources.clear()
             unique.forEach { sources[id(it)] = it }
@@ -73,42 +69,66 @@ class BrowserLoginRepositoryImpl internal constructor(
 
     override suspend fun cookies(profile: BrowserProfile, target: BrowserLoginTarget): BrowserCookies = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val source = sources[profile.id] ?: throw BrowserLoginException(BrowserLoginFailure.NO_COOKIES)
-            try {
-                val records = when (source.kind) {
-                    Kind.CHROMIUM -> ChromiumCookieReader.read(source.path, snapshots, source.keyring, macOS, target)
-                    Kind.GECKO -> GeckoCookieReader.read(source.path, snapshots, includeValues = true, target = target)
-                    Kind.SAFARI -> SafariCookieReader.read(source.path, snapshots, includeValues = true, target = target)
-                }
-                // A cancelled screen must not publish credentials after a native authorization UI
-                // returns. OS key-store APIs themselves are synchronous and run off the UI thread.
-                coroutineContext.ensureActive()
-                BrowserCookieRecord.toCookies(records, target)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: BrowserLoginException) {
-                throw error
-            } catch (_: AccessDeniedException) {
-                throw BrowserLoginException(BrowserLoginFailure.FILE_ACCESS_DENIED)
-            } catch (_: SecurityException) {
-                throw BrowserLoginException(BrowserLoginFailure.FILE_ACCESS_DENIED)
-            } catch (_: java.nio.file.NoSuchFileException) {
-                throw BrowserLoginException(BrowserLoginFailure.NO_COOKIES)
-            } catch (error: java.nio.file.FileSystemException) {
-                throw BrowserLoginException(
-                    if (error.reason.orEmpty().contains("permitted", ignoreCase = true) || error.reason.orEmpty().contains("denied", ignoreCase = true)) {
-                        BrowserLoginFailure.FILE_ACCESS_DENIED
-                    } else {
-                        BrowserLoginFailure.INVALID_DATA
-                    },
-                )
-            } catch (_: LinkageError) {
-                throw BrowserLoginException(BrowserLoginFailure.KEY_UNAVAILABLE)
-            } catch (_: Exception) {
-                throw BrowserLoginException(BrowserLoginFailure.INVALID_DATA)
-            }
+            read(sources[profile.id] ?: throw BrowserLoginException(BrowserLoginFailure.NO_COOKIES), target, ask = true)
         }
     }
+
+    override suspend fun youTubeCookiesAgain(key: String): BrowserCookies = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val source = discover(only = key.substringBeforeLast(':')).firstOrNull { "${it.browser}:${id(it)}" == key }
+                ?: throw BrowserLoginException(BrowserLoginFailure.NO_COOKIES)
+            read(source, BrowserLoginTarget.YOUTUBE, ask = false)
+        }
+    }
+
+    /** Of one browser when it is named, so that the files of no other are touched. */
+    private fun discover(only: String? = null): List<Source> {
+        val found = mutableListOf<Source>()
+        fun wanted(browser: String) = only == null || browser == only
+        if (!windows) {
+            chromiumRoots().filter { wanted(it.browser) }.forEach { (browser, root, keyring) -> discoverChromium(browser, root, keyring, found) }
+        }
+        geckoRoots().filter { wanted(it.first) }.forEach { (browser, root) -> discoverGecko(browser, root, found) }
+        if (macOS && wanted("Safari")) discoverSafari(found)
+        return found.distinctBy { it.browser to it.path.toAbsolutePath().normalize() }
+    }
+
+    private suspend fun read(source: Source, target: BrowserLoginTarget, ask: Boolean): BrowserCookies =
+        try {
+            val records = when (source.kind) {
+                Kind.CHROMIUM -> ChromiumCookieReader.read(source.path, snapshots, source.keyring, macOS, target) { browser, mac ->
+                    SafeStorageKey.password(browser, mac, ask)
+                }
+                Kind.GECKO -> GeckoCookieReader.read(source.path, snapshots, includeValues = true, target = target)
+                Kind.SAFARI -> SafariCookieReader.read(source.path, snapshots, includeValues = true, target = target)
+            }
+            // A cancelled screen must not publish credentials after a native authorization UI
+            // returns. OS key-store APIs themselves are synchronous and run off the UI thread.
+            coroutineContext.ensureActive()
+            BrowserCookieRecord.toCookies(records, target)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: BrowserLoginException) {
+            throw error
+        } catch (_: AccessDeniedException) {
+            throw BrowserLoginException(BrowserLoginFailure.FILE_ACCESS_DENIED)
+        } catch (_: SecurityException) {
+            throw BrowserLoginException(BrowserLoginFailure.FILE_ACCESS_DENIED)
+        } catch (_: java.nio.file.NoSuchFileException) {
+            throw BrowserLoginException(BrowserLoginFailure.NO_COOKIES)
+        } catch (error: java.nio.file.FileSystemException) {
+            throw BrowserLoginException(
+                if (error.reason.orEmpty().contains("permitted", ignoreCase = true) || error.reason.orEmpty().contains("denied", ignoreCase = true)) {
+                    BrowserLoginFailure.FILE_ACCESS_DENIED
+                } else {
+                    BrowserLoginFailure.INVALID_DATA
+                },
+            )
+        } catch (_: LinkageError) {
+            throw BrowserLoginException(BrowserLoginFailure.KEY_UNAVAILABLE)
+        } catch (_: Exception) {
+            throw BrowserLoginException(BrowserLoginFailure.INVALID_DATA)
+        }
 
     private fun inspect(source: Source, target: BrowserLoginTarget): BrowserProfileStatus = try {
         if (source.kind == Kind.CHROMIUM) {

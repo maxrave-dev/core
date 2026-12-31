@@ -75,6 +75,18 @@ internal class AccountRepositoryImpl(
                 }
         }.flowOn(Dispatchers.IO)
 
+    override fun getYouTubeAccount(
+        cookie: String,
+        authUser: Int,
+        pageId: String?,
+    ): Flow<Resource<AccountInfo?>> =
+        flow {
+            youTube
+                .accountInfo(cookie, authUser, pageId)
+                .onSuccess { emit(Resource.Success(it?.toDomainAccountInfo())) }
+                .onFailure { emit(Resource.Error<AccountInfo?>(it.errorText ?: "Unknown error")) }
+        }.flowOn(Dispatchers.IO)
+
     override fun insertGoogleAccount(googleAccountEntity: GoogleAccountEntity) =
         flow {
             emit(localDataSource.insertGoogleAccount(googleAccountEntity))

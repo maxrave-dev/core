@@ -425,7 +425,21 @@ internal class DownloadUtils(
     // meanwhile (its scope cancelled) must not stop them between clearing a row and starting its song.
     override suspend fun resumeAll() = coroutineScope.launch { resumeRows() }.join()
 
-    override suspend fun retryFailed() = coroutineScope.launch { retryRows() }.join()
+    override suspend fun retryFailed(videoIds: Set<String>?) = coroutineScope.launch { retryRows(videoIds) }.join()
+
+    override suspend fun cancelFailed(videoIds: Set<String>) =
+        coroutineScope
+            .launch {
+                failedRows(videoIds).forEach { row ->
+                    // Sound there already: only the video failed, and the song stays downloaded.
+                    if (_downloads.value[row.videoId]?.first?.state != Download.STATE_COMPLETED) removeFromManager(row.videoId)
+                    removeFromManager(MERGING_DATA_TYPE.VIDEO + row.videoId)
+                    songRepository.clearPendingDownload(row.videoId)
+                }
+            }.join()
+
+    private suspend fun failedRows(videoIds: Set<String>?) =
+        songRepository.getPendingDownloads(PendingDownloadEntity.FAILED).filter { videoIds == null || it.videoId in videoIds }
 
     private suspend fun resumeRows() {
         val paused = songRepository.getPendingDownloads(PendingDownloadEntity.PAUSED)
@@ -452,8 +466,8 @@ internal class DownloadUtils(
     private var pauseCount = 0
 
     /** Adding a failed download again restarts it in Media3, from the bytes it kept. */
-    private suspend fun retryRows() {
-        val failed = songRepository.getPendingDownloads(PendingDownloadEntity.FAILED)
+    private suspend fun retryRows(videoIds: Set<String>?) {
+        val failed = failedRows(videoIds)
         val pausesBefore = pauseCount
         // Row by row, only those read: a failure recorded meanwhile keeps its row. One left FAILED in
         // Media3 by a process that dies midway gets its row back from the collector.

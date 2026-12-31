@@ -364,7 +364,19 @@ internal class IosDownloads(
 
     override suspend fun resumeAll() = requeue(PendingDownloadEntity.PAUSED)
 
-    override suspend fun retryFailed() = requeue(PendingDownloadEntity.FAILED)
+    override suspend fun retryFailed(videoIds: Set<String>?) = requeue(PendingDownloadEntity.FAILED, videoIds)
+
+    override suspend fun cancelFailed(videoIds: Set<String>) =
+        scope.launch {
+            songs.getPendingDownloads(PendingDownloadEntity.FAILED).filter { it.videoId in videoIds }.forEach { row ->
+                // Audio saved: only the video failed, and the song stays downloaded.
+                if (fileSystem().exists(audioDownloadPath(row.videoId))) {
+                    songs.clearPendingDownload(row.videoId)
+                } else {
+                    removeDownload(row.videoId)
+                }
+            }
+        }.join()
 
     /**
      * Resume and Retry. The rows become QUEUED and each leaves as its song starts (downloadTrack clears
@@ -372,11 +384,11 @@ internal class IosDownloads(
      */
     // In the downloads' own scope, waited for by the caller: a screen closed meanwhile (its scope
     // cancelled) must not leave rows marked QUEUED that nothing hands over any more.
-    private suspend fun requeue(reason: Int) = scope.launch { requeueRows(reason) }.join()
+    private suspend fun requeue(reason: Int, only: Set<String>? = null) = scope.launch { requeueRows(reason, only) }.join()
 
-    private suspend fun requeueRows(reason: Int) = withContext(Dispatchers.Main.immediate) {
+    private suspend fun requeueRows(reason: Int, only: Set<String>?) = withContext(Dispatchers.Main.immediate) {
         val pausesBefore = pauseCount
-        val rows = songs.getPendingDownloads(reason)
+        val rows = songs.getPendingDownloads(reason).filter { only == null || it.videoId in only }
         rows.forEach { songs.setPendingDownload(it.videoId, PendingDownloadEntity.QUEUED, it.title, it.thumbnail) }
         rows.forEach { row ->
             // Pause all came in while this ran (maybe before every row above was written): what it has

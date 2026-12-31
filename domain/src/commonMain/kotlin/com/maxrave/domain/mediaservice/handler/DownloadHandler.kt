@@ -41,8 +41,14 @@ interface DownloadHandler {
     /** Starts every paused download again. */
     suspend fun resumeAll()
 
-    /** Asks again for every download recorded as failed. */
-    suspend fun retryFailed()
+    /** Asks again for the downloads recorded as failed: those of [videoIds], or every one when it is null. */
+    suspend fun retryFailed(videoIds: Set<String>? = null)
+
+    /**
+     * Takes the failed downloads of [videoIds] off the list, and what they left unfinished with them. A
+     * song whose video alone failed keeps the sound it has and stays downloaded.
+     */
+    suspend fun cancelFailed(videoIds: Set<String>)
 
     /**
      * The watch only: downloads asked for wait until this is true, so none goes through the phone's

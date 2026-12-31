@@ -59,6 +59,7 @@ import com.maxrave.domain.utils.YouTubeLikeStatus
 import com.maxrave.domain.utils.isLive
 import com.maxrave.domain.utils.isEndlessQueueId
 import com.maxrave.domain.utils.isRadioQueueId
+import com.maxrave.domain.utils.toTrack
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.kotlinytmusicscraper.models.SongItem
 import com.maxrave.kotlinytmusicscraper.models.WatchEndpoint
@@ -193,6 +194,33 @@ internal class SongRepositoryImpl(
 
     override suspend fun getPendingDownloads(reason: Int): List<PendingDownloadEntity> =
         withContext(Dispatchers.IO) { localDataSource.getPendingDownloadsByReason(reason) }
+
+    override fun getFailedDownloads(): Flow<List<Track>> =
+        localDataSource
+            .getPendingDownloads()
+            .map { rows -> rows.filter { it.reason == PendingDownloadEntity.FAILED } }
+            .distinctUntilChanged()
+            .map { rows ->
+                val songs = localDataSource.getSongByListVideoIdFull(rows.map { it.videoId }).associateBy { it.videoId }
+                // A song cleared with the listening history has only what its download noted.
+                rows.map { row ->
+                    val song =
+                        songs[row.videoId] ?: SongEntity(
+                            videoId = row.videoId,
+                            duration = "",
+                            durationSeconds = 0,
+                            isAvailable = true,
+                            isExplicit = false,
+                            likeStatus = "",
+                            thumbnails = row.thumbnail,
+                            title = row.title,
+                            videoType = "",
+                            category = null,
+                            resultType = null,
+                        )
+                    song.toTrack()
+                }
+            }.flowOn(Dispatchers.IO)
 
     override suspend fun setPendingDownload(
         videoId: String,

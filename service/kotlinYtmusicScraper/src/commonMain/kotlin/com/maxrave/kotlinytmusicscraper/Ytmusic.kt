@@ -158,8 +158,6 @@ class Ytmusic {
             // Note: Don't install Logging plugin for download client
         }.also { downloadClient = it }
 
-    var cookiePath: Path? = null
-
     var locale =
         YouTubeLocale(
             gl = getCountry(),

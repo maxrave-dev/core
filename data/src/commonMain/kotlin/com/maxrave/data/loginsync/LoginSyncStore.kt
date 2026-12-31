@@ -20,12 +20,10 @@
 package com.maxrave.data.loginsync
 
 import com.maxrave.data.db.datasource.LocalDataSource
-import com.maxrave.data.io.fileDir
 import com.maxrave.domain.data.entities.GoogleAccountEntity
 import com.maxrave.domain.data.model.loginsync.LoginSyncService
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.manager.DataStoreManager.Values.TRUE
-import com.maxrave.domain.repository.CommonRepository
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.flow.first
 
@@ -33,7 +31,6 @@ import kotlinx.coroutines.flow.first
 internal class LoginSyncStore(
     private val dataStore: DataStoreManager,
     private val localDataSource: LocalDataSource,
-    private val commonRepository: CommonRepository,
 ) {
     suspend fun signedIn(): List<LoginSyncService> =
         buildList {
@@ -86,18 +83,13 @@ internal class LoginSyncStore(
             }
         }
 
-    /**
-     * Mirrors SettingsViewModel.setUsedAccount. Order matters: the account rows go in BEFORE the
-     * cookie, because CommonRepositoryImpl rewrites the yt-dlp cookie file from the used account the
-     * moment the cookie changes — written the other way round it would write the old account's file.
-     */
+    /** Mirrors SettingsViewModel.setUsedAccount. */
     private suspend fun restoreYouTube(login: YouTubeLogin) {
         localDataSource.getGoogleAccounts().forEach { localDataSource.updateGoogleAccountUsed(it.email, false) }
         login.accounts.forEach { localDataSource.insertGoogleAccount(it.toEntity()) }
         val used = login.accounts.firstOrNull { it.isUsed }
         dataStore.putString("AccountName", used?.name.orEmpty())
         dataStore.putString("AccountThumbUrl", used?.thumbnailUrl.orEmpty())
-        used?.netscapeCookie?.let { commonRepository.writeTextToFile(it, "${fileDir()}/ytdlp-cookie.txt") }
         if (login.dataSyncId.isNotEmpty()) dataStore.setDataSyncId(login.dataSyncId)
         dataStore.setCookie(login.cookie, login.pageId, login.authUser)
         dataStore.setLoggedIn(true)

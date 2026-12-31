@@ -505,6 +505,8 @@ class MpvPlayer private constructor(
 
     fun setEventListener(listener: MpvPlayerEventAdapter?) {
         eventListener = listener
+        // mpv tells once, and nothing any more after that.
+        if (hasFailed) listener?.error(this)
     }
 
     // ================= event pump =================
@@ -558,24 +560,28 @@ class MpvPlayer private constructor(
         val listener = eventListener
         when (event.event_id) {
             MpvEventId.START_FILE -> {
+                hasFailed = false
+                isLoaded = false
                 playbackRestarted = false
                 lastEmittedPlaying = null
                 listener?.opening(this)
             }
 
+            MpvEventId.FILE_LOADED -> isLoaded = true
+
             MpvEventId.END_FILE -> {
+                isLoaded = false
                 playbackRestarted = false
                 lastEmittedPlaying = null
-                val dataPtr = event.data
-                val reason =
-                    if (dataPtr == null) {
-                        MpvEndFileReason.QUIT
-                    } else {
-                        MpvEventEndFile(dataPtr).apply { read() }.reason
-                    }
-                when (reason) {
+                val ended = event.data?.let { MpvEventEndFile(it).apply { read() } }
+                when (ended?.reason ?: MpvEndFileReason.QUIT) {
                     MpvEndFileReason.EOF -> listener?.finished(this)
-                    MpvEndFileReason.ERROR -> listener?.error(this)
+                    MpvEndFileReason.ERROR -> {
+                        Logger.w(TAG, "The file did not play: ${ended?.let { lib.mpv_error_string(it.error) }}")
+                        // Set before the listener is asked for: one that comes meanwhile is told by [setEventListener].
+                        hasFailed = true
+                        eventListener?.error(this)
+                    }
                     MpvEndFileReason.STOP -> listener?.stopped(this)
                     // QUIT / REDIRECT carry no meaning for this backend.
                     else -> Unit
@@ -931,6 +937,19 @@ class MpvPlayer private constructor(
      */
     @Volatile
     private var videoIsRead = true
+
+    /** The file is open, and takes a seek. mpv tells its length a moment before that. */
+    @Volatile
+    var isLoaded = false
+        private set
+
+    /**
+     * The file did not open or broke off, and this handle plays nothing any more. One that is loaded ahead of its turn has
+     * nobody listening by then, so whoever takes it has to look, or is told as soon as it listens.
+     */
+    @Volatile
+    var hasFailed = false
+        private set
 
     /** The file of the video did not open, and mpv would play the sound alone. Told as an error once somebody listens. */
     @Volatile
