@@ -31,6 +31,9 @@ kotlin {
                 // same route listenTogether and kizzy take, so the engine choice stays in one place.
                 // iOS is the exception: see syncHttpEngine (SyncHttpEngine.kt).
                 implementation(projects.ktorExt)
+                // SimpMusic Connect: the relay WebSocket and the SHA-256/HMAC behind its group key.
+                implementation(libs.ktor.client.websockets)
+                implementation(libs.okio)
                 // Logger.
                 implementation(projects.common)
             }

@@ -20,6 +20,7 @@
 package com.maxrave.data.di.loader
 
 import com.maxrave.common.AppIdentity
+import com.maxrave.data.di.connectModule
 import com.maxrave.data.di.databaseModule
 import com.maxrave.data.di.listenTogetherModule
 import com.maxrave.data.di.mediaHandlerModule
@@ -40,6 +41,7 @@ fun loadAllModules(appIdentity: AppIdentity) {
     // unless something injects it, and the bridge exists purely to listen, so nobody would.
     // ListenTogetherViewModel injects and starts it; start() is idempotent.
     loadKoinModules(listenTogetherModule)
+    loadKoinModules(connectModule)
     loadMediaService()
     loadLoginSyncModule()
 }
