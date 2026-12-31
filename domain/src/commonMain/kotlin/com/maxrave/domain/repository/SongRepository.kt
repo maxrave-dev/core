@@ -76,6 +76,9 @@ interface SongRepository {
      */
     suspend fun runSmartDownloads(count: Int): Int
 
+    /** The [count] songs Smart downloads would score highest, whatever this device has downloaded. For the watch. */
+    suspend fun getMostPlayedLately(count: Int): List<String>
+
     /** Downloads paused by Pause all or failed, waiting for Resume or Retry, oldest first. */
     fun getPendingDownloads(): Flow<List<PendingDownloadEntity>>
 

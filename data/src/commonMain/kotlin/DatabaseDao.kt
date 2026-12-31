@@ -81,6 +81,9 @@ import com.maxrave.domain.utils.LIVE_RESULT_TYPE
 import kotlinx.coroutines.flow.Flow
 import kotlinx.datetime.LocalDateTime
 import com.maxrave.domain.data.entities.PendingDownloadEntity
+import com.maxrave.domain.data.entities.WatchDeviceEntity
+import com.maxrave.domain.data.entities.WatchItemEntity
+import com.maxrave.domain.data.entities.keeping
 
 /**
  * The album name older builds stored when they could not find a real one.
@@ -929,6 +932,113 @@ interface DatabaseDao {
         insertCarPinnedPlaylists(playlists)
     }
 
+    // What the Wear OS app holds. Each column is written on its own: the user, the phone's lookups and
+    // the watch's progress write to the same rows at the same time.
+    @Query("SELECT * FROM watch_item ORDER BY position")
+    fun getWatchItemsAsFlow(): Flow<List<WatchItemEntity>>
+
+    @Query("SELECT * FROM watch_item ORDER BY position")
+    suspend fun getWatchItems(): List<WatchItemEntity>
+
+    @Query("SELECT * FROM watch_item WHERE itemKey = :key")
+    suspend fun getWatchItem(key: String): WatchItemEntity?
+
+    @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
+    suspend fun insertWatchItem(item: WatchItemEntity)
+
+    @Query("DELETE FROM watch_item WHERE itemKey = :key")
+    suspend fun deleteWatchItem(key: String)
+
+    @Query("UPDATE watch_item SET shown = :shown WHERE itemKey = :key")
+    suspend fun updateWatchItemShown(
+        key: String,
+        shown: Boolean,
+    )
+
+    /**
+     * The user's own switch, on this device. Newer than what was there even when the other device's
+     * clock is ahead; what is switched off has nothing left on the watch.
+     */
+    @Query(
+        "UPDATE watch_item SET download = :download, changedAt = MAX(:changedAt, changedAt + 1), " +
+            "readyCount = CASE WHEN :download THEN readyCount ELSE 0 END, " +
+            "readyBytes = CASE WHEN :download THEN readyBytes ELSE 0 END WHERE itemKey = :key",
+    )
+    suspend fun updateWatchItemDownload(
+        key: String,
+        download: Boolean,
+        changedAt: Long,
+    )
+
+    /** The other device's switch, taken over only when it is newer than the one here. Returns the rows changed. */
+    @Query("UPDATE watch_item SET download = :download, changedAt = :changedAt WHERE itemKey = :key AND changedAt < :changedAt")
+    suspend fun takeOverWatchItemDownload(
+        key: String,
+        download: Boolean,
+        changedAt: Long,
+    ): Int
+
+    @Query("UPDATE watch_item SET readyCount = :readyCount, readyBytes = :readyBytes WHERE itemKey = :key")
+    suspend fun updateWatchItemProgress(
+        key: String,
+        readyCount: Int,
+        readyBytes: Long,
+    )
+
+    @Query(
+        "UPDATE watch_item SET title = :title, subtitle = :subtitle, thumbnail = :thumbnail, tracks = :tracks, " +
+            "tracksAt = :tracksAt WHERE itemKey = :key AND sourceId = :sourceId",
+    )
+    suspend fun updateWatchItemTracks(
+        key: String,
+        sourceId: String,
+        title: String,
+        subtitle: String?,
+        thumbnail: String?,
+        tracks: List<String>,
+        tracksAt: Long,
+    )
+
+    @Query("UPDATE watch_item SET position = :position WHERE itemKey = :key")
+    suspend fun updateWatchItemPosition(
+        key: String,
+        position: Int,
+    )
+
+    @Transaction
+    suspend fun orderWatchItems(keys: List<String>) {
+        keys.forEachIndexed { index, key -> updateWatchItemPosition(key, index) }
+    }
+
+    /** On the watch: makes the list the phone's [items]. In one go, so no switch made here meanwhile is written over. */
+    @Transaction
+    suspend fun followWatchItems(items: List<WatchItemEntity>) {
+        val local = getWatchItems().associateBy { it.itemKey }
+        items.forEach { item ->
+            val row = item.keeping(local[item.itemKey])
+            if (row != local[item.itemKey]) insertWatchItem(row)
+        }
+        local.keys.minus(items.map { it.itemKey }.toSet()).forEach { deleteWatchItem(it) }
+    }
+
+    @Query("SELECT * FROM watch_device ORDER BY lastSyncAt DESC LIMIT 1")
+    fun getWatchDeviceAsFlow(): Flow<WatchDeviceEntity?>
+
+    @Query("SELECT * FROM watch_device ORDER BY lastSyncAt DESC LIMIT 1")
+    suspend fun getWatchDevice(): WatchDeviceEntity?
+
+    @Query("SELECT * FROM watch_device WHERE nodeId = :nodeId")
+    suspend fun getWatchDevice(nodeId: String): WatchDeviceEntity?
+
+    @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
+    suspend fun insertWatchDevice(device: WatchDeviceEntity)
+
+    @Query("UPDATE watch_device SET updateError = :error WHERE nodeId = :nodeId")
+    suspend fun updateWatchUpdateError(
+        nodeId: String,
+        error: String?,
+    )
+
     // Songs recognized through the microphone, newest first
     @Query("SELECT * FROM recognized_song ORDER BY recognizedAt DESC")
     fun getRecognizedSongs(): Flow<List<RecognizedSongEntity>>
@@ -1588,7 +1698,10 @@ interface DatabaseDao {
      * literal "referenced by nothing" reading would wipe out both libraries. `downloadState = 0`
      * also covers a download still in flight, which would otherwise be deleted mid-transfer.
      *
-     * The last five conditions search columns that hold a JSON array rather than an id. Matching the
+     * A song picked for the watch counts as well: the phone sends its title and artist from this row,
+     * and the watch may not have been near since.
+     *
+     * The last six conditions search columns that hold a JSON array rather than an id. Matching the
      * id **with its surrounding quotes** is what makes that safe: ids live in the JSON as `"abc123"`,
      * so the quotes pin the match to a whole token and it cannot land inside a longer id. It is a
      * table scan, but those tables hold tens of rows, not thousands — and it replaces deserialising
@@ -1609,6 +1722,8 @@ interface DatabaseDao {
             "NOT EXISTS (SELECT 1 FROM podcast_table WHERE podcast_table.listEpisodes LIKE " +
             "'%\"' || replace(replace(replace(song.videoId, '\\', '\\\\'), '_', '\\_'), '%', '\\%') || '\"%' ESCAPE '\\') AND " +
             "NOT EXISTS (SELECT 1 FROM queue WHERE queue.listTrack LIKE " +
+            "'%\"' || replace(replace(replace(song.videoId, '\\', '\\\\'), '_', '\\_'), '%', '\\%') || '\"%' ESCAPE '\\') AND " +
+            "NOT EXISTS (SELECT 1 FROM watch_item WHERE watch_item.tracks LIKE " +
             "'%\"' || replace(replace(replace(song.videoId, '\\', '\\\\'), '_', '\\_'), '%', '\\%') || '\"%' ESCAPE '\\')",
     )
     suspend fun getOrphanedSongIds(): List<String>
@@ -1637,6 +1752,8 @@ interface DatabaseDao {
             "NOT EXISTS (SELECT 1 FROM podcast_table WHERE podcast_table.listEpisodes LIKE " +
             "'%\"' || replace(replace(replace(song.videoId, '\\', '\\\\'), '_', '\\_'), '%', '\\%') || '\"%' ESCAPE '\\') AND " +
             "NOT EXISTS (SELECT 1 FROM queue WHERE queue.listTrack LIKE " +
+            "'%\"' || replace(replace(replace(song.videoId, '\\', '\\\\'), '_', '\\_'), '%', '\\%') || '\"%' ESCAPE '\\') AND " +
+            "NOT EXISTS (SELECT 1 FROM watch_item WHERE watch_item.tracks LIKE " +
             "'%\"' || replace(replace(replace(song.videoId, '\\', '\\\\'), '_', '\\_'), '%', '\\%') || '\"%' ESCAPE '\\')",
     )
     suspend fun deleteSongsByIds(videoIds: List<String>): Int

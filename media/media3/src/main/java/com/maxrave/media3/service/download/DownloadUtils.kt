@@ -59,6 +59,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -67,6 +68,8 @@ import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import com.maxrave.ktorext.network.applyAppNetwork
 import okhttp3.OkHttpClient
 import java.io.ByteArrayInputStream
@@ -82,6 +85,11 @@ internal class DownloadUtils(
     private val streamRepository: StreamRepository,
     private val songRepository: SongRepository,
     databaseProvider: DatabaseProvider,
+    /**
+     * The watch: downloads run in the process that asks for them, without [MusicDownloadService].
+     * They are asked for while the app is closed, and Android 12+ refuses a service started then.
+     */
+    private val inProcess: Boolean = false,
 ) : DownloadHandler {
     private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -238,7 +246,7 @@ internal class DownloadUtils(
             dataSourceFactory,
             Executor(Runnable::run),
         ).apply {
-            maxParallelDownloads = 20
+            maxParallelDownloads = if (inProcess) 2 else 20
             minRetryCount = 3
             addListener(
                 MusicDownloadService.TerminalStateNotificationHelper(
@@ -246,8 +254,9 @@ internal class DownloadUtils(
                     notificationHelper = downloadNotificationHelper,
                     nextNotificationId = MusicDownloadService.NOTIFICATION_ID + 1,
                     scope = coroutineScope,
+                    // The watch says nothing per song either: whole playlists arrive on their own there.
                     isSmartDownload = { videoId ->
-                        songRepository.getSongById(videoId).lastOrNull()?.category == SongEntity.SMART_DOWNLOAD
+                        inProcess || songRepository.getSongById(videoId).lastOrNull()?.category == SongEntity.SMART_DOWNLOAD
                     },
                 ),
             )
@@ -265,6 +274,55 @@ internal class DownloadUtils(
     private val pendingRows = MutableStateFlow<Map<String, Int>>(emptyMap())
 
     private var stoppedRowsChecked = false
+
+    /** DownloadManager answers only on the thread it was made on, which is the main one. */
+    private fun onManager(action: DownloadManager.() -> Unit) {
+        coroutineScope.launch(Dispatchers.Main) { downloadManager.action() }
+    }
+
+    /** The manager starts out held: elsewhere the service lets it go, here whoever has the Wi-Fi does. */
+    override suspend fun setDownloadsAllowed(allowed: Boolean) {
+        if (!inProcess) return
+        withContext(Dispatchers.Main) {
+            if (allowed) {
+                downloadManager.resumeDownloads()
+            } else {
+                downloadManager.pauseDownloads()
+                // The caller lets go of the Wi-Fi next: a download still ending would go on without it.
+                withTimeoutOrNull(STOP_WAIT_MS) { while (!downloadManager.isIdle) delay(STOP_POLL_MS) }
+            }
+        }
+    }
+
+    private fun addDownload(
+        request: DownloadRequest,
+        stopReason: Int,
+    ) {
+        if (inProcess) {
+            onManager { addDownload(request, stopReason) }
+        } else {
+            DownloadService.sendAddDownload(context, MusicDownloadService::class.java, request, stopReason, false)
+        }
+    }
+
+    private fun setStopReason(
+        id: String,
+        reason: Int,
+    ) {
+        if (inProcess) {
+            onManager { setStopReason(id, reason) }
+        } else {
+            DownloadService.sendSetStopReason(context, MusicDownloadService::class.java, id, reason, false)
+        }
+    }
+
+    private fun removeFromManager(id: String) {
+        if (inProcess) {
+            onManager { removeDownload(id) }
+        } else {
+            DownloadService.sendRemoveDownload(context, MusicDownloadService::class.java, id, false)
+        }
+    }
 
     /**
      * Use thumbnail to check video or audio. The video stream is fetched only while
@@ -330,13 +388,7 @@ internal class DownloadUtils(
                 .setData(title.toByteArray())
                 .setCustomCacheKey(videoId)
                 .build()
-        DownloadService.sendAddDownload(
-            context,
-            MusicDownloadService::class.java,
-            downloadRequest,
-            stopReason,
-            false,
-        )
+        addDownload(downloadRequest, stopReason)
         if (isVideo) {
             val id = MERGING_DATA_TYPE.VIDEO + videoId
             val downloadRequestVideo =
@@ -345,13 +397,7 @@ internal class DownloadUtils(
                     .setData("Video $title".toByteArray())
                     .setCustomCacheKey(id)
                     .build()
-            DownloadService.sendAddDownload(
-                context,
-                MusicDownloadService::class.java,
-                downloadRequestVideo,
-                stopReason,
-                false,
-            )
+            addDownload(downloadRequestVideo, stopReason)
         }
     }
 
@@ -369,7 +415,7 @@ internal class DownloadUtils(
             .forEach { videoId ->
                 listOf(videoId, MERGING_DATA_TYPE.VIDEO + videoId).forEach { id ->
                     // A stop reason for an id Media3 does not have is ignored.
-                    DownloadService.sendSetStopReason(context, MusicDownloadService::class.java, id, STOP_REASON_PAUSED, false)
+                    setStopReason(id, STOP_REASON_PAUSED)
                 }
                 songRepository.setPendingDownload(videoId, PendingDownloadEntity.PAUSED)
             }
@@ -390,7 +436,7 @@ internal class DownloadUtils(
                 val held = row.videoId in _downloads.value
                 if (held) {
                     listOf(row.videoId, MERGING_DATA_TYPE.VIDEO + row.videoId).forEach { id ->
-                        DownloadService.sendSetStopReason(context, MusicDownloadService::class.java, id, Download.STOP_REASON_NONE, false)
+                        setStopReason(id, Download.STOP_REASON_NONE)
                     }
                 }
                 !held
@@ -425,19 +471,8 @@ internal class DownloadUtils(
     }
 
     override fun removeDownload(videoId: String) {
-        DownloadService.sendRemoveDownload(
-            context,
-            MusicDownloadService::class.java,
-            videoId,
-            false,
-        )
-        val id = MERGING_DATA_TYPE.VIDEO + videoId
-        DownloadService.sendRemoveDownload(
-            context,
-            MusicDownloadService::class.java,
-            id,
-            false,
-        )
+        removeFromManager(videoId)
+        removeFromManager(MERGING_DATA_TYPE.VIDEO + videoId)
         coroutineScope.launch { songRepository.clearPendingDownload(videoId) }
     }
 
@@ -658,6 +693,10 @@ internal class DownloadUtils(
 
 /** The stop reason Pause all sets on a download; any value but STOP_REASON_NONE keeps it stopped. */
 private const val STOP_REASON_PAUSED = 1
+
+/** How long the running downloads get to end once they are held (the watch), and how often that is looked at. */
+private const val STOP_WAIT_MS = 5_000L
+private const val STOP_POLL_MS = 50L
 
 /** Download states with work still to come (or a removal under way), so not yet a failure to retry. */
 private val UNSETTLED_STATES =

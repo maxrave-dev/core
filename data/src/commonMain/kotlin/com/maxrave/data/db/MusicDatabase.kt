@@ -59,6 +59,8 @@ import com.maxrave.domain.data.entities.SetVideoIdEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.entities.SongInfoEntity
 import com.maxrave.domain.data.entities.TranslatedLyricsEntity
+import com.maxrave.domain.data.entities.WatchDeviceEntity
+import com.maxrave.domain.data.entities.WatchItemEntity
 import com.maxrave.domain.data.entities.YourYouTubePlaylistList
 import com.maxrave.domain.data.entities.analytics.EventArtistEntity
 import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
@@ -76,9 +78,9 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         ArtistMotionEntity::class, SyncChangeEntity::class, DeletedLyricsEntity::class,
         BlockedSongEntity::class, BlockedArtistEntity::class, PlaybackPositionEntity::class, RecognizedSongEntity::class,
         EqualizerPresetEntity::class, EqualizerOutputEntity::class, PendingDownloadEntity::class,
-        CarPinnedPlaylistEntity::class, AgentMemoryEntity::class,
+        CarPinnedPlaylistEntity::class, AgentMemoryEntity::class, WatchItemEntity::class, WatchDeviceEntity::class,
     ],
-    version = 36,
+    version = 37,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3), AutoMigration(
@@ -181,6 +183,15 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         AutoMigration(31, 36),
         AutoMigration(30, 36),
         AutoMigration(29, 36),
+        // 37 adds watch_item and watch_device, what the Wear OS app holds. Two new tables and nothing else.
+        AutoMigration(36, 37),
+        AutoMigration(35, 37),
+        AutoMigration(34, 37),
+        AutoMigration(33, 37),
+        AutoMigration(32, 37),
+        AutoMigration(31, 37),
+        AutoMigration(30, 37),
+        AutoMigration(29, 37),
     ],
 )
 @ConstructedBy(MusicDatabaseConstructor::class)

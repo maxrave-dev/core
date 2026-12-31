@@ -44,6 +44,13 @@ interface DownloadHandler {
     /** Asks again for every download recorded as failed. */
     suspend fun retryFailed()
 
+    /**
+     * The watch only: downloads asked for wait until this is true, so none goes through the phone's
+     * Bluetooth. Switched off, it returns once nothing is running any more. Everywhere else downloads
+     * run as they are asked for.
+     */
+    suspend fun setDownloadsAllowed(allowed: Boolean) {}
+
     val downloads: StateFlow<Map<String, Pair<Download?, Download?>>>
 
     val downloadTask: StateFlow<Map<String, Int>>

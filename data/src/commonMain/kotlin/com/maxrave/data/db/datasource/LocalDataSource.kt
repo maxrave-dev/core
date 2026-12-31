@@ -64,6 +64,8 @@ import com.maxrave.domain.utils.FilterState
 import com.maxrave.domain.utils.isLive
 import kotlinx.datetime.LocalDateTime
 import com.maxrave.domain.data.entities.PendingDownloadEntity
+import com.maxrave.domain.data.entities.WatchDeviceEntity
+import com.maxrave.domain.data.entities.WatchItemEntity
 
 /** SQLite caps bind parameters per statement; stay well under it when deleting in bulk. */
 private const val DELETE_BATCH_SIZE = 400
@@ -646,6 +648,63 @@ internal class LocalDataSource(
     fun getCarPinnedPlaylists() = databaseDao.getCarPinnedPlaylists()
 
     suspend fun replaceCarPinnedPlaylists(playlists: List<CarPinnedPlaylistEntity>) = databaseDao.replaceCarPinnedPlaylists(playlists)
+
+    fun getWatchItemsAsFlow() = databaseDao.getWatchItemsAsFlow()
+
+    suspend fun getWatchItems() = databaseDao.getWatchItems()
+
+    suspend fun getWatchItem(key: String) = databaseDao.getWatchItem(key)
+
+    suspend fun insertWatchItem(item: WatchItemEntity) = databaseDao.insertWatchItem(item)
+
+    suspend fun deleteWatchItem(key: String) = databaseDao.deleteWatchItem(key)
+
+    suspend fun updateWatchItemShown(
+        key: String,
+        shown: Boolean,
+    ) = databaseDao.updateWatchItemShown(key, shown)
+
+    suspend fun updateWatchItemDownload(
+        key: String,
+        download: Boolean,
+        changedAt: Long,
+    ) = databaseDao.updateWatchItemDownload(key, download, changedAt)
+
+    suspend fun takeOverWatchItemDownload(
+        key: String,
+        download: Boolean,
+        changedAt: Long,
+    ): Boolean = databaseDao.takeOverWatchItemDownload(key, download, changedAt) > 0
+
+    suspend fun followWatchItems(items: List<WatchItemEntity>) = databaseDao.followWatchItems(items)
+
+    suspend fun updateWatchItemProgress(
+        key: String,
+        readyCount: Int,
+        readyBytes: Long,
+    ) = databaseDao.updateWatchItemProgress(key, readyCount, readyBytes)
+
+    /**
+     * Writes what a fresh lookup of [item] found; the user's choices and the watch's progress stay as they
+     * are. Nothing is written when another number of most played songs was chosen meanwhile.
+     */
+    suspend fun updateWatchItemTracks(item: WatchItemEntity) =
+        databaseDao.updateWatchItemTracks(item.itemKey, item.sourceId, item.title, item.subtitle, item.thumbnail, item.tracks, item.tracksAt)
+
+    suspend fun orderWatchItems(keys: List<String>) = databaseDao.orderWatchItems(keys)
+
+    fun getWatchDeviceAsFlow() = databaseDao.getWatchDeviceAsFlow()
+
+    suspend fun getWatchDevice() = databaseDao.getWatchDevice()
+
+    suspend fun getWatchDevice(nodeId: String) = databaseDao.getWatchDevice(nodeId)
+
+    suspend fun insertWatchDevice(device: WatchDeviceEntity) = databaseDao.insertWatchDevice(device)
+
+    suspend fun updateWatchUpdateError(
+        nodeId: String,
+        error: String?,
+    ) = databaseDao.updateWatchUpdateError(nodeId, error)
 
     fun getRecognizedSongs() = databaseDao.getRecognizedSongs()
 

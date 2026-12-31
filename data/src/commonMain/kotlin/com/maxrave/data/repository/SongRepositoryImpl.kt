@@ -27,6 +27,7 @@ import com.maxrave.data.audioanalysis.AudioAnalysisContributor
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.extension.getFullDataFromDB
+import com.maxrave.data.librarysync.nowMillis
 import com.maxrave.data.mapping.toListTrack
 import com.maxrave.data.mapping.toYouTubeComment
 import com.maxrave.data.mapping.toYouTubeCommentsPage
@@ -34,6 +35,7 @@ import com.maxrave.data.mapping.toSongItemForDownload
 import com.maxrave.data.mapping.toWatchEndpoint
 import com.maxrave.data.radio.AiArtistFilter
 import com.maxrave.data.radio.withoutBlocked
+import com.maxrave.data.watch.HISTORY_CLEARED_KEY
 import com.maxrave.domain.data.entities.QueueEntity
 import com.maxrave.domain.data.entities.DownloadState
 import com.maxrave.domain.data.entities.SongEntity
@@ -218,6 +220,19 @@ internal class SongRepositoryImpl(
             if (reason == null) localDataSource.deleteAllPendingDownloads() else localDataSource.deletePendingDownloadsByReason(reason)
         }
 
+    override suspend fun getMostPlayedLately(count: Int): List<String> =
+        withContext(Dispatchers.IO) {
+            val nowTime = now()
+            val since = LocalDateTime(nowTime.date.minus(SMART_DOWNLOADS_WINDOW_DAYS, DateTimeUnit.DAY), nowTime.time)
+            val top = mutableListOf<String>()
+            for (videoId in rankBySmartDownloadScore(localDataSource.getSongPlaysSince(since), nowTime)) {
+                if (top.size >= count) break
+                val song = localDataSource.getSong(videoId) ?: continue
+                if (MusicVideoType.isAudio(song.videoType) && !song.isLive) top += videoId
+            }
+            top
+        }
+
     override suspend fun runSmartDownloads(count: Int): Int =
         withContext(Dispatchers.IO) {
             // Downloaded music only holds every automatic download, Smart downloads' removals included.
@@ -323,6 +338,8 @@ internal class SongRepositoryImpl(
     override suspend fun clearHistoryAndOrphanedSongs(): Int =
         withContext(Dispatchers.IO) {
             persistLiveQueueBeforeSweep()
+            // A watch may still hold plays from before, and hands them over when it is next in reach.
+            dataStoreManager.putString(HISTORY_CLEARED_KEY, nowMillis().toString())
             localDataSource.deleteAllPlaybackEvents()
             val artists = localDataSource.deleteUnfollowedArtists()
             val notifications = localDataSource.deleteNotificationsOfUnfollowedArtists()

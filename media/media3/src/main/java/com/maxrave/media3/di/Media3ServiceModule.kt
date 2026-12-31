@@ -62,6 +62,7 @@ import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.mp4.Mp4Extractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
+import com.maxrave.common.AppIdentity
 import com.maxrave.common.Config.CANVAS_CACHE
 import com.maxrave.common.Config.DOWNLOAD_CACHE
 import com.maxrave.common.Config.MAIN_PLAYER
@@ -176,6 +177,7 @@ private val mediaServiceModule =
                 databaseProvider = get(),
                 streamRepository = get(),
                 songRepository = get(),
+                inProcess = get<AppIdentity>().isWatch,
             )
         }
 
@@ -241,6 +243,7 @@ private val mediaServiceModule =
                 audioAttributes = get(),
                 streamRepository = get(),
                 waveformReader = get(),
+                lean = get<AppIdentity>().isWatch,
             )
         }
 

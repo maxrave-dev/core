@@ -34,4 +34,7 @@ interface CacheRepository {
 
     /** Drops a song's cached audio, and its cached video if there is one, from the player cache. */
     suspend fun removeCachedSong(videoId: String)
+
+    /** Bytes on disk per downloaded song. Android only, for the watch. */
+    suspend fun getDownloadedSizes(): Map<String, Long> = emptyMap()
 }

@@ -60,6 +60,8 @@ import com.maxrave.data.repository.StreamRepositoryImpl
 import com.maxrave.data.repository.TasteRepositoryImpl
 import com.maxrave.data.repository.UpdateRepositoryImpl
 import com.maxrave.data.repository.UsageStatisticsRepositoryImpl
+import com.maxrave.data.watch.WatchRepositoryImpl
+import com.maxrave.data.loginsync.LoginSyncStore
 import com.maxrave.data.dataStore.createLocalDataStore
 import com.maxrave.domain.repository.AccountRepository
 import com.maxrave.domain.manager.AgentChat
@@ -92,6 +94,7 @@ import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.repository.TasteRepository
 import com.maxrave.domain.repository.UpdateRepository
 import com.maxrave.domain.repository.UsageStatisticsRepository
+import com.maxrave.domain.repository.WatchRepository
 import kotlinx.coroutines.flow.combine
 import org.koin.core.qualifier.named
 import org.koin.dsl.bind
@@ -178,7 +181,7 @@ val repositoryModule =
         single<OutputSwitcher> { LanCastManager(get(), get(), get()) }
         single<OutputChoice> { OutputChoice(get(), get()) }
         single<StreamRepository>(createdAtStart = true) {
-            StreamRepositoryImpl(get(), get())
+            StreamRepositoryImpl(get(), get(), aacOnly = get<AppIdentity>().isWatch)
         }
 
         single<UpdateRepository>(createdAtStart = true) {
@@ -261,6 +264,16 @@ val repositoryModule =
         single<CarRepository> {
             CarRepositoryImpl(get())
         }
+
+        // WatchTransport comes from :watchLink, which only the Full Android build carries. Without it the
+        // repository says it is not available, and nothing about a watch shows.
+        single {
+            WatchRepositoryImpl(
+                getOrNull(), get(), get(), get(), LoginSyncStore(get(), get(), get()), get(), get(), get(), get(),
+                get<AppIdentity>().versionName,
+            )
+        } bind WatchRepository::class
+
         single<RecognitionHistoryRepository> {
             RecognitionHistoryRepositoryImpl(get())
         }

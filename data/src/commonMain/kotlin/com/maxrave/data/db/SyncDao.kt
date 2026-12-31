@@ -33,6 +33,7 @@ import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.entities.analytics.EventArtistEntity
 import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
 import com.maxrave.domain.data.entities.sync.SyncChangeEntity
+import kotlinx.coroutines.flow.Flow
 import kotlinx.datetime.LocalDateTime
 
 /**
@@ -58,6 +59,9 @@ interface SyncDao {
 
     @Query("SELECT * FROM sync_change WHERE serverSeq IS NULL ORDER BY changedAt LIMIT :limit")
     suspend fun pending(limit: Int): List<SyncChangeEntity>
+
+    @Query("SELECT COUNT(*) FROM sync_change WHERE serverSeq IS NULL")
+    fun pendingCount(): Flow<Int>
 
     @Query("SELECT * FROM sync_change WHERE serverSeq IS NULL AND entity = :entity AND entityKey = :entityKey LIMIT 1")
     suspend fun pendingFor(
@@ -348,8 +352,11 @@ interface SyncDao {
         syncId: String,
     )
 
-    /** This device's own plays (deviceId is null on them) from [from] on that carry a syncId. */
-    @Query("SELECT syncId FROM playback_event WHERE timestamp >= :from AND deviceId IS NULL AND syncId IS NOT NULL")
+    /** This device's own plays (deviceId is null on them) and its watch's, from [from] on, that carry a syncId. */
+    @Query(
+        "SELECT syncId FROM playback_event WHERE timestamp >= :from AND syncId IS NOT NULL AND " +
+            "(deviceId IS NULL OR playback_event.deviceId IN (SELECT w.deviceId FROM watch_device w))",
+    )
     suspend fun ownEventSyncIdsSince(from: LocalDateTime): List<String>
 
     @Query("SELECT * FROM playback_event WHERE syncId IN (:syncIds)")

@@ -26,6 +26,8 @@ data class AppIdentity(
     val platform: String,
     /** Debug builds and Gradle runs. They read the test remote config and keep their cached copy of it apart. */
     val isDevBuild: Boolean = false,
+    /** The Wear OS app: plays without effects, downloads without a service, takes AAC only. */
+    val isWatch: Boolean = false,
 ) {
     val userAgent: String
         get() = "SimpMusic/$versionName ($applicationId; $platform)"

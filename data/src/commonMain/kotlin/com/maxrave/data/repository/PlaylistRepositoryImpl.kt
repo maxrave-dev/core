@@ -532,6 +532,8 @@ internal class PlaylistRepositoryImpl(
                         var continueParam =
                             result.getPlaylistContinuation()
                         var count = 0
+                        val hasMorePages = continueParam != null
+                        var complete = true
                         Logger.d("getPlaylistData", "playlist data: ${listContent.size}")
                         Logger.d("getPlaylistData", "continueParam: $continueParam")
 //                        else {
@@ -561,12 +563,16 @@ internal class PlaylistRepositoryImpl(
                                                 )
                                             } ?: emptyList()
                                     listContent.addAll(dataMore.map { it.toTrack() })
+                                    // Answered, but with nothing this can read. The page of suggestions many
+                                    // playlists end with (sectionListContinuation) holds none of its songs.
+                                    if (dataMore.isEmpty() && values.continuationContents?.sectionListContinuation == null) complete = false
                                     continueParam =
                                         values.getPlaylistContinuation()
                                     count++
                                 }.onFailure {
                                     Logger.e("getPlaylistData", "Error: ${it.message}")
                                     continueParam = null
+                                    complete = false
                                     count++
                                 }
                         }
@@ -580,6 +586,8 @@ internal class PlaylistRepositoryImpl(
                                                 addAll(listContent)
                                             },
                                         trackCount = (playlist.trackCount + listContent.size),
+                                        // More pages, but no song read on the first: the ones that belong there are missing.
+                                        complete = complete && (!hasMorePages || playlist.tracks.isNotEmpty()),
                                     ),
                                 ),
                             )

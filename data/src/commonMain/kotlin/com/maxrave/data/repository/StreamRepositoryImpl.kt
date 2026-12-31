@@ -56,6 +56,8 @@ import kotlinx.coroutines.flow.update
 internal class StreamRepositoryImpl(
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
+    /** The watch: AAC is what its audio chip can play by itself. */
+    private val aacOnly: Boolean = false,
 ) : StreamRepository {
     /**
      * The quality the links stored in a song's row were resolved for, so a quality changed on the same
@@ -218,6 +220,7 @@ internal class StreamRepositoryImpl(
         keepItag: Int?,
     ): Flow<String?> =
         flow {
+            val wantedMimeType = audioMimeType ?: "audio/mp4".takeIf { aacOnly }
             // Playback on mobile data takes the mobile-data quality when one is set (Media quality page).
             val metered = !isDownloading && isOnMeteredNetwork()
             val itag =
@@ -300,10 +303,10 @@ internal class StreamRepositoryImpl(
                     val audioTwinItag = ITAG.highQualityTwinOf(itag)
                     // Only a caller that names a decodable audio type (iOS/AVFoundation) narrows the choice;
                     // with none, Android and Desktop pick exactly as before.
-                    val compatibleAudio = if (audioMimeType == null) formatList else
-                        formatList.filter { it.isAudio && it.mimeType?.startsWith(audioMimeType) == true }
+                    val compatibleAudio = if (wantedMimeType == null) formatList else
+                        formatList.filter { it.isAudio && it.mimeType?.startsWith(wantedMimeType) == true }
                     val audioFormat =
-                        if (audioMimeType == null) {
+                        if (wantedMimeType == null) {
                             formatList.find { it.itag == itag } ?: if (audioTwinItag != null) {
                                 formatList.find { it.itag == audioTwinItag }
                             } else {

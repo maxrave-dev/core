@@ -39,9 +39,11 @@ private const val TAG = "LibrarySync"
 internal class SyncChangeRecorder(
     private val dao: SyncDao,
     private val prefs: SyncPrefs,
+    /** The watch has no pairing of this kind: what it notes goes to the phone it belongs to (WatchLibraryRepository). */
+    private val always: Boolean = false,
 ) {
     /** Whether a change made now would be recorded. Cheap; lets callers skip reads they only need for sync. */
-    suspend fun active(): Boolean = currentCoroutineContext()[SyncApplyingKey] == null && prefs.current().paired
+    suspend fun active(): Boolean = currentCoroutineContext()[SyncApplyingKey] == null && (always || prefs.current().paired)
 
     suspend fun flag(
         kind: String,

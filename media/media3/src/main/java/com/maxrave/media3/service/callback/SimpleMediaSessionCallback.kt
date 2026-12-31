@@ -172,6 +172,7 @@ internal class SimpleMediaSessionCallback(
         playerCommand: Int,
     ): Int {
         Logger.w(TAG, "Player Command $playerCommand")
+        if (mediaPlayerHandler.player.playbackLocked) return SessionError.ERROR_PERMISSION_DENIED
         // Next and Previous go through the handler only, the way the app's own buttons do, and Media3
         // is told not to run them as well. Both used to run: two Previous calls mid-song restarted the
         // song and then, reading the position as 0, went to the song before. The handler path, not
@@ -198,6 +199,7 @@ internal class SimpleMediaSessionCallback(
         customCommand: SessionCommand,
         args: Bundle,
     ): ListenableFuture<SessionResult> {
+        if (mediaPlayerHandler.player.playbackLocked) return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
         when (customCommand.customAction) {
             MEDIA_CUSTOM_COMMAND.LIKE -> {
                 toggleLike()

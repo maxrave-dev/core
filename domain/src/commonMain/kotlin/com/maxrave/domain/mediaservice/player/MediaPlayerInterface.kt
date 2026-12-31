@@ -151,6 +151,9 @@ interface MediaPlayerInterface {
     val isPlaying: Boolean
     val currentPosition: Long
     val duration: Long
+
+    /** How often the position is worth reading. A second on the watch, where every tick wakes the CPU. */
+    val positionIntervalMs: Long get() = 50L
     val bufferedPosition: Long
     val bufferedPercentage: Int
     val currentMediaItem: GenericMediaItem?
@@ -202,6 +205,11 @@ interface MediaPlayerInterface {
      * because Listen Together writes [crossfadeSuppressed] whenever a room opens or closes.
      */
     var crossfadeHeldBySleepTimer: Boolean
+        get() = false
+        set(value) {}
+
+    /** The watch only: while its app waits for an update nothing starts, whoever asks (a headset, the system's controls). */
+    var playbackLocked: Boolean
         get() = false
         set(value) {}
 

@@ -25,6 +25,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
+import com.maxrave.common.AppIdentity
 import com.maxrave.data.dataStore.DataStoreManagerImpl
 import com.maxrave.data.dataStore.createDataStoreInstance
 import com.maxrave.data.dataStore.createLocalDataStore
@@ -90,7 +91,7 @@ val databaseModule =
             SyncPrefs(createLibrarySyncDataStore())
         }
         single(createdAtStart = true) {
-            SyncChangeRecorder(get<SyncDao>(), get<SyncPrefs>())
+            SyncChangeRecorder(get<SyncDao>(), get<SyncPrefs>(), always = get<AppIdentity>().isWatch)
         }
         // LocalDataSource
         single(createdAtStart = true) {

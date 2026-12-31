@@ -97,4 +97,9 @@ internal class CacheRepositoryImpl(
             playerCache.removeResource(videoId)
             playerCache.removeResource(MERGING_DATA_TYPE.VIDEO + videoId)
         }
+
+    override suspend fun getDownloadedSizes(): Map<String, Long> =
+        withContext(Dispatchers.IO) {
+            downloadCache.keys.associateWith { key -> downloadCache.getCachedSpans(key).sumOf { it.length } }
+        }
 }

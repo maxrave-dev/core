@@ -31,6 +31,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences
 import androidx.media3.common.Tracks
 import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.audio.AudioProcessor
@@ -129,6 +130,11 @@ internal class CrossfadeExoPlayerAdapter(
     private val audioAttributes: AudioAttributes,
     private val streamRepository: StreamRepository,
     private val waveformReader: WaveformReader,
+    /**
+     * The watch: no effects, no waveform, and AAC handed to the audio chip where it can decode it, so
+     * the CPU sleeps between buffers. Any audio processor in the chain would rule that out.
+     */
+    private val lean: Boolean = false,
 ) : MediaPlayerInterface {
     // ========== Internal State Enum (same as GstreamerPlayerAdapter) ==========
 
@@ -485,6 +491,14 @@ internal class CrossfadeExoPlayerAdapter(
     @Volatile
     override var crossfadeHeldBySleepTimer: Boolean = false
 
+    /** See MediaPlayerInterface.playbackLocked. */
+    @Volatile
+    override var playbackLocked: Boolean = false
+        set(value) {
+            field = value
+            if (value) currentLoadJob?.cancel()
+        }
+
     @Volatile
     private var crossfadeDurationMs = 5000
 
@@ -795,8 +809,19 @@ internal class CrossfadeExoPlayerAdapter(
                 .setSeekForwardIncrementMs(5000)
                 .setSeekBackIncrementMs(5000)
                 .setMediaSourceFactory(mediaSourceFactory)
-                .setRenderersFactory(perPlayerRenderers)
+                .setRenderersFactory(if (lean) DefaultRenderersFactory(context) else perPlayerRenderers)
                 .build()
+        if (lean) {
+            player.trackSelectionParameters =
+                player.trackSelectionParameters
+                    .buildUpon()
+                    .setAudioOffloadPreferences(
+                        AudioOffloadPreferences
+                            .Builder()
+                            .setAudioOffloadMode(AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED)
+                            .build(),
+                    ).build()
+        }
 
         // The output the user picked, if any: a player built for the next track, a crossfade or a
         // precache starts where the others are playing rather than back on the system's choice.
@@ -822,6 +847,7 @@ internal class CrossfadeExoPlayerAdapter(
 
     override fun play() {
         Logger.d(TAG, "play() called (state: $internalState, playWhenReady: $internalPlayWhenReady)")
+        if (playbackLocked) return
         castRemotePlayer?.let { remote ->
             internalPlayWhenReady = true
             remote.play()
@@ -1406,6 +1432,9 @@ internal class CrossfadeExoPlayerAdapter(
     override val isPlaying: Boolean
         get() = castRemotePlayer?.isPlaying ?: (internalState == InternalState.PLAYING)
 
+    override val positionIntervalMs: Long
+        get() = if (lean) 1000L else 50L
+
     override val currentPosition: Long
         get() = castRemotePlayer?.currentPosition ?: cachedPosition
 
@@ -1588,6 +1617,7 @@ internal class CrossfadeExoPlayerAdapter(
     override var playWhenReady: Boolean
         get() = internalPlayWhenReady
         set(value) {
+            if (value && playbackLocked) return
             internalPlayWhenReady = value
             if (value) play() else pause()
         }
@@ -1840,7 +1870,7 @@ internal class CrossfadeExoPlayerAdapter(
         startPositionMs: Long,
         shouldPlay: Boolean,
     ) {
-        if (index !in playlist.indices) return
+        if (playbackLocked || index !in playlist.indices) return
 
         val mediaItem = playlist[index]
         val videoId = mediaItem.mediaId
@@ -3436,7 +3466,7 @@ internal class CrossfadeExoPlayerAdapter(
                         // Ignore query errors - don't log to avoid spam
                     }
 
-                    delay(50) // Update every 50ms
+                    delay(positionIntervalMs)
                 }
             }
     }
