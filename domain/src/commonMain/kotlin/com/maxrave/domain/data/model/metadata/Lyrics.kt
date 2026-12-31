@@ -29,6 +29,8 @@ data class Lyrics(
     val simpMusicLyrics: SimpMusicLyrics? = null,
     /** The provider's id for these lyrics, or [lyricsContentId] for one that gives none; null for the user's own. */
     val id: String? = null,
+    /** Who gave them to SimpMusic Lyrics, for lyrics that come from there under a name. */
+    val contributor: String? = null,
 )
 
 /** The id of lyrics whose provider gives none: their timing and text, so a changed copy gets a new id. */

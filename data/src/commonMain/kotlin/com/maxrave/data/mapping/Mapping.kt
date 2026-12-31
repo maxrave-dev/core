@@ -327,7 +327,7 @@ internal fun LyricsResponse.toLyrics(): Lyrics? =
                     null
                 }
             )
-    )?.toLyrics()?.copy(id = this.id)
+    )?.toLyrics()?.copy(id = this.id, contributor = this.contributor.trim().ifEmpty { null })
 
 internal fun TranslatedLyricsResponse.toLyrics(): Lyrics = parseSyncedLyrics(this.translatedLyric).toLyrics()
 
