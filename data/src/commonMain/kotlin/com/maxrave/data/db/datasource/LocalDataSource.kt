@@ -56,6 +56,7 @@ import com.maxrave.domain.data.entities.SearchHistory
 import com.maxrave.domain.data.entities.SetVideoIdEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.entities.SongInfoEntity
+import com.maxrave.domain.data.entities.SpeedDialPinEntity
 import com.maxrave.domain.data.entities.TranslatedLyricsEntity
 import com.maxrave.domain.data.entities.YourYouTubePlaylistList
 import com.maxrave.domain.data.player.LiveStreamRegistry
@@ -648,6 +649,12 @@ internal class LocalDataSource(
     fun getCarPinnedPlaylists() = databaseDao.getCarPinnedPlaylists()
 
     suspend fun replaceCarPinnedPlaylists(playlists: List<CarPinnedPlaylistEntity>) = databaseDao.replaceCarPinnedPlaylists(playlists)
+
+    fun getSpeedDialPins() = databaseDao.getSpeedDialPins()
+
+    suspend fun insertSpeedDialPin(pin: SpeedDialPinEntity) = databaseDao.insertSpeedDialPin(pin)
+
+    suspend fun deleteSpeedDialPin(pinKey: String) = databaseDao.deleteSpeedDialPin(pinKey)
 
     fun getWatchItemsAsFlow() = databaseDao.getWatchItemsAsFlow()
 

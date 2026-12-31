@@ -58,6 +58,7 @@ import com.maxrave.domain.data.entities.SearchHistory
 import com.maxrave.domain.data.entities.SetVideoIdEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.entities.SongInfoEntity
+import com.maxrave.domain.data.entities.SpeedDialPinEntity
 import com.maxrave.domain.data.entities.TranslatedLyricsEntity
 import com.maxrave.domain.data.entities.WatchDeviceEntity
 import com.maxrave.domain.data.entities.WatchItemEntity
@@ -79,8 +80,9 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         BlockedSongEntity::class, BlockedArtistEntity::class, PlaybackPositionEntity::class, RecognizedSongEntity::class,
         EqualizerPresetEntity::class, EqualizerOutputEntity::class, PendingDownloadEntity::class,
         CarPinnedPlaylistEntity::class, AgentMemoryEntity::class, WatchItemEntity::class, WatchDeviceEntity::class,
+        SpeedDialPinEntity::class,
     ],
-    version = 38,
+    version = 39,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3), AutoMigration(
@@ -202,6 +204,17 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         AutoMigration(31, 38),
         AutoMigration(30, 38),
         AutoMigration(29, 38),
+        // 39 adds speed_dial_pin, what is pinned to Home's Speed dial. One new table and nothing else.
+        AutoMigration(38, 39),
+        AutoMigration(37, 39),
+        AutoMigration(36, 39),
+        AutoMigration(35, 39),
+        AutoMigration(34, 39),
+        AutoMigration(33, 39),
+        AutoMigration(32, 39),
+        AutoMigration(31, 39),
+        AutoMigration(30, 39),
+        AutoMigration(29, 39),
     ],
 )
 @ConstructedBy(MusicDatabaseConstructor::class)

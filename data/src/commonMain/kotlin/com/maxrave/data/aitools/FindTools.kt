@@ -29,6 +29,7 @@ import com.maxrave.domain.data.model.aitools.AiToolAccess
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.home.Content
 import com.maxrave.domain.data.model.home.HomeItem
+import com.maxrave.domain.data.model.home.isListenAgain
 import com.maxrave.domain.data.model.home.chart.Chart
 import com.maxrave.domain.data.model.home.chart.ItemArtist
 import com.maxrave.domain.data.model.mood.moodmoments.Item
@@ -233,7 +234,7 @@ internal class FindTools(
             when (kind) {
                 "for_you" ->
                     home.getHomeData(viewString = VIEWS, songString = "Song").firstOrNull().found().second
-                        .let { shelves -> if (shelves.none { it.isHistory } || call.sees(AiToolAccess.HISTORY)) shelves else shelves.filterNot { it.isHistory } }
+                        .let { shelves -> if (shelves.none { it.isListenAgain } || call.sees(AiToolAccess.HISTORY)) shelves else shelves.filterNot { it.isListenAgain } }
                         .asSequence().map { it.toShelf(isPublic = false) }
                 "new_releases" ->
                     home.getNewRelease("New release", "Music video").firstOrNull().found().asSequence().map { it.toShelf(isPublic = true) }
@@ -261,9 +262,6 @@ internal class FindTools(
                 put("items", JsonArray(items))
             }
         }
-
-    /** "Listen again", by where its More button leads: its title is in the user's language. */
-    private val HomeItem.isHistory get() = moreEndpoint?.browseId?.endsWith("listen_again") == true
 
     /** The playlists of a shelf that [isPublic] can be opened by anyone from then on. */
     private fun HomeItem.toShelf(isPublic: Boolean): JsonObject? {

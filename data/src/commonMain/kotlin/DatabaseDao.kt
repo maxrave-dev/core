@@ -57,6 +57,7 @@ import com.maxrave.domain.data.entities.SearchHistory
 import com.maxrave.domain.data.entities.SetVideoIdEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.entities.SongInfoEntity
+import com.maxrave.domain.data.entities.SpeedDialPinEntity
 import com.maxrave.domain.data.entities.TranslatedLyricsEntity
 import com.maxrave.domain.data.entities.YourYouTubePlaylistList
 import com.maxrave.domain.data.entities.analytics.EventArtistEntity
@@ -931,6 +932,26 @@ interface DatabaseDao {
         deleteCarPinnedPlaylists()
         insertCarPinnedPlaylists(playlists)
     }
+
+    // Pinned to Home's Speed dial. A playlist of this app is read under the name and cover it has now, and one that
+    // was deleted stays out: its number is never given to another.
+    @Query(
+        """
+        SELECT pin.pinKey, pin.kind, pin.id, COALESCE(mine.title, pin.title) AS title, pin.artistNames, pin.artistIds,
+            CASE WHEN mine.id IS NULL THEN pin.thumbnail ELSE mine.thumbnail END AS thumbnail, pin.playlistId, pin.pinnedAt
+        FROM speed_dial_pin AS pin
+        LEFT JOIN local_playlist AS mine ON pin.kind = 'LOCAL_PLAYLIST' AND mine.id = CAST(pin.id AS INTEGER)
+        WHERE pin.kind != 'LOCAL_PLAYLIST' OR mine.id IS NOT NULL
+        ORDER BY pin.pinnedAt
+        """,
+    )
+    fun getSpeedDialPins(): Flow<List<SpeedDialPinEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.Companion.IGNORE)
+    suspend fun insertSpeedDialPin(pin: SpeedDialPinEntity)
+
+    @Query("DELETE FROM speed_dial_pin WHERE pinKey = :pinKey")
+    suspend fun deleteSpeedDialPin(pinKey: String)
 
     // What the Wear OS app holds. Each column is written on its own: the user, the phone's lookups and
     // the watch's progress write to the same rows at the same time.

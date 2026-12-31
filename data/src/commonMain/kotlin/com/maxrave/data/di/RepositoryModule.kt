@@ -56,6 +56,7 @@ import com.maxrave.data.repository.AgentMemoryRepositoryImpl
 import com.maxrave.data.repository.RecognitionHistoryRepositoryImpl
 import com.maxrave.data.repository.SearchRepositoryImpl
 import com.maxrave.data.repository.SongRepositoryImpl
+import com.maxrave.data.repository.SpeedDialRepositoryImpl
 import com.maxrave.data.repository.StreamRepositoryImpl
 import com.maxrave.data.repository.TasteRepositoryImpl
 import com.maxrave.data.repository.UpdateRepositoryImpl
@@ -90,6 +91,7 @@ import com.maxrave.domain.repository.CarRepository
 import com.maxrave.domain.repository.RecognitionHistoryRepository
 import com.maxrave.domain.repository.SearchRepository
 import com.maxrave.domain.repository.SongRepository
+import com.maxrave.domain.repository.SpeedDialRepository
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.repository.TasteRepository
 import com.maxrave.domain.repository.UpdateRepository
@@ -263,6 +265,10 @@ val repositoryModule =
 
         single<CarRepository> {
             CarRepositoryImpl(get())
+        }
+
+        single<SpeedDialRepository> {
+            SpeedDialRepositoryImpl(get())
         }
 
         // WatchTransport comes from :watchLink, which only the Full Android build carries. Without it the
