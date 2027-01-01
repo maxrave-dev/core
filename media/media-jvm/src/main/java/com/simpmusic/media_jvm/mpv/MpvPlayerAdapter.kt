@@ -471,6 +471,32 @@ class MpvPlayerAdapter(
                     cachedIsLoading = false
                 }
 
+                // A failed track does nothing until it is loaded again (SimpMusic#2741): Play used to
+                // be ignored here, so a track that failed while offline stayed dead after the
+                // network came back, until the user skipped away and back. Load it again where it
+                // stopped, with a fresh stream URL, and give it its retries back.
+                InternalState.ERROR -> {
+                    val videoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId
+                    if (videoId == null) {
+                        Logger.w(TAG, "Play: in ERROR with no current track to load again")
+                        return@launch
+                    }
+                    internalPlayWhenReady = true
+                    retryVideoId = videoId
+                    retryCount = 0
+                    val positionMs = if (isCurrentTrackLive()) 0L else cachedPosition.coerceAtLeast(0L)
+                    Logger.w(TAG, "Play: loading $videoId again at ${positionMs}ms after an error")
+                    try {
+                        streamRepository.invalidateFormat(videoId)
+                        streamRepository.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$videoId")
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        Logger.e(TAG, "Play: could not invalidate the format of $videoId: ${e.message}", e)
+                    }
+                    precachedPlayers.remove(videoId)?.player?.release()
+                    loadAndPlayTrackInternal(localCurrentMediaItemIndex, positionMs, shouldPlay = true)
+                }
+
                 else -> {
                     Logger.w(TAG, "Play: Called in invalid state: $internalState")
                 }
@@ -2006,6 +2032,11 @@ class MpvPlayerAdapter(
             return
         }
 
+        // The position belongs to this track from now on. It used to be set only once the load had
+        // succeeded, so a track that failed to load kept the last one's position, and Play in ERROR
+        // then started the new track that far in.
+        cachedPosition = startPositionMs.coerceAtLeast(0L)
+
         currentLoadJob =
             coroutineScope.launch {
                 try {
@@ -2232,7 +2263,12 @@ class MpvPlayerAdapter(
                             }
                             if (retryCount < maxRetryCount) {
                                 retryCount++
-                                Logger.w(TAG, "Retrying playback (attempt $retryCount/$maxRetryCount) for $currentVideoId")
+                                // Go on where it failed, as Android's retry does, not from the start.
+                                val resumePositionMs = if (isCurrentTrackLive()) 0L else cachedPosition.coerceAtLeast(0L)
+                                Logger.w(
+                                    TAG,
+                                    "Retrying playback (attempt $retryCount/$maxRetryCount) for $currentVideoId at ${resumePositionMs}ms",
+                                )
                                 try {
                                     // Invalidate cached format so fresh URL is fetched
                                     streamRepository.invalidateFormat(currentVideoId)
@@ -2240,7 +2276,7 @@ class MpvPlayerAdapter(
                                     // Evict stale precache
                                     precachedPlayers.remove(currentVideoId)?.player?.release()
                                     // Reload the track
-                                    loadAndPlayTrackInternal(localCurrentMediaItemIndex, 0L, shouldPlay = true)
+                                    loadAndPlayTrackInternal(localCurrentMediaItemIndex, resumePositionMs, shouldPlay = true)
                                     return@launch
                                 } catch (e: Exception) {
                                     if (e is CancellationException) throw e
