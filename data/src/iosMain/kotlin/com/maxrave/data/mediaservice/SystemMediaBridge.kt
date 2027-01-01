@@ -60,7 +60,11 @@ interface SystemMediaBridge {
     fun initialize(): Boolean
     fun setRemoteCommandListener(listener: SystemRemoteCommandListener)
     fun updateNowPlayingInfo(info: SystemNowPlayingInfo)
-    suspend fun loadAndSetArtwork(url: String)
+    /** [storedFile] is the cover's file in the app's own store, when it is there: a downloaded song has it offline too. */
+    suspend fun loadAndSetArtwork(
+        url: String,
+        storedFile: String?,
+    )
     fun updatePlaybackState(isPlaying: Boolean)
     fun updateCommandsEnabled(hasNext: Boolean, hasPrevious: Boolean, canSeek: Boolean)
     fun updateElapsedTime(seconds: Double, rate: Double, durationSeconds: Double)

@@ -341,6 +341,10 @@ interface SyncDao {
         thumbnail: String?,
     )
 
+    /** Covers the user picked, as their rows name them: an address of the store, or the path of a file from before it. */
+    @Query("SELECT DISTINCT thumbnail FROM local_playlist WHERE thumbnail LIKE 'simpmusic-artwork:%' OR thumbnail LIKE 'file:%'")
+    suspend fun pickedCovers(): List<String>
+
     // ===== Listening history =====
 
     @Query("SELECT * FROM playback_event WHERE timestamp >= :from AND syncId IS NULL")

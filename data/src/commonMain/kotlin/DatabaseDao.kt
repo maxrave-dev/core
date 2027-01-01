@@ -26,6 +26,7 @@ import androidx.room.RawQuery
 import androidx.room.RoomRawQuery
 import androidx.room.Transaction
 import androidx.room.Update
+import com.maxrave.data.artwork.DownloadCover
 import com.maxrave.domain.data.entities.AgentMemoryEntity
 import com.maxrave.domain.data.entities.AlbumEntity
 import com.maxrave.domain.data.entities.ArtistEntity
@@ -457,6 +458,15 @@ interface DatabaseDao {
 
     @Query("SELECT thumbnails FROM song WHERE downloadState = 3 AND thumbnails IS NOT NULL ORDER BY downloadedAt DESC LIMIT :limit")
     fun getDownloadedSongThumbnails(limit: Int): Flow<List<String?>>
+
+    /** The cover of everything downloaded or on its way, for the store that keeps them (ArtworkKeeper). */
+    @Query(
+        "SELECT thumbnails AS address, downloadState FROM song WHERE downloadState != 0 AND thumbnails IS NOT NULL " +
+            "UNION SELECT thumbnails AS address, downloadState FROM album WHERE downloadState != 0 AND thumbnails IS NOT NULL " +
+            "UNION SELECT thumbnails AS address, downloadState FROM playlist WHERE downloadState != 0 AND thumbnails != '' " +
+            "UNION SELECT thumbnail AS address, downloadState FROM local_playlist WHERE downloadState != 0 AND thumbnail IS NOT NULL",
+    )
+    fun getDownloadCovers(): Flow<List<DownloadCover>>
 
     @Query("SELECT COUNT(*) FROM artist WHERE followed = 1")
     fun countFollowedArtists(): Flow<Int>

@@ -35,6 +35,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.statement.readRawBytes
 import kotlinx.coroutines.CancellationException
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -758,8 +759,13 @@ class MacOSMediaIntegration private constructor() {
     /**
      * Load artwork from URL and update Now Playing info
      * This should be called from a coroutine
+     *
+     * @param storedFile the cover's file in the app's own store, when it is there: a downloaded song has it offline too
      */
-    suspend fun loadAndSetArtwork(artworkUrl: String?) {
+    suspend fun loadAndSetArtwork(
+        artworkUrl: String?,
+        storedFile: String?,
+    ) {
         if (artworkUrl.isNullOrEmpty()) {
             Logger.d(TAG, "No artwork URL provided")
             return
@@ -775,7 +781,7 @@ class MacOSMediaIntegration private constructor() {
             // Download image data on IO dispatcher
             val imageData =
                 withContext(Dispatchers.IO) {
-                    downloadImageData(artworkUrl)
+                    storedFile?.let(::File)?.takeIf { it.isFile }?.readBytes() ?: downloadImageData(artworkUrl)
                 }
 
             if (imageData == null) {

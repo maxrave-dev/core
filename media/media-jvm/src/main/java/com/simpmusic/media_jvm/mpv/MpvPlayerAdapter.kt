@@ -71,7 +71,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.serialization.json.Json
@@ -203,14 +202,12 @@ class MpvPlayerAdapter(
             }
         }
 
-        // No window on screen, or none that shows a video: stop decoding it on the handles that need not, and pick it
-        // back up when that changes. Handles created meanwhile get the same in applyPlaybackLevels().
+        // Nothing shows a video: stop decoding it on the handles that need not, and pick it back up when that changes.
+        // Handles created meanwhile get the same in applyPlaybackLevels().
         // drop(1): the current value needs nothing done, and acting on it here could run before the
         // handle collections below are initialised.
         coroutineScope.launch {
-            combine(AppOnScreen.onScreen, videoShown) { onScreen, shown -> onScreen to shown }
-                .drop(1)
-                .collect { updateVideoDecoding() }
+            videoShown.drop(1).collect { updateVideoDecoding() }
         }
     }
 
@@ -1323,22 +1320,22 @@ class MpvPlayerAdapter(
      * Whether a handle decodes video now: the playing one, or one loaded ahead for [aheadId]. Where [videoShown] is
      * told, of those ahead only the next one does, and only while a video is shown: so its picture is there with its
      * first sound. The playing one goes on unseen, as it would take seconds to bring its picture back.
+     *
+     * Not a matter of [AppOnScreen]: each swipe to another Space and back would drop the picture, and [MpvPlayer.waitForVideo]
+     * then stops the sound for it. While no window is on screen [MpvVideoFrameSource] only draws nothing.
      */
     private fun decodesVideo(
         aheadId: String? = null,
         source: PlayableSource? = null,
     ): Boolean =
-        AppOnScreen.onScreen.value &&
-            when (videoShown.value) {
-                null -> true
-                // One that has nothing but the video would end at once without it, and the queue with it.
-                false -> aheadId == null || source?.hasSound() == false
-                true -> aheadId == null || aheadId == nextUpId || source?.hasSound() == false
-            }
+        when (videoShown.value) {
+            null -> true
+            // One that has nothing but the video would end at once without it, and the queue with it.
+            false -> aheadId == null || source?.hasSound() == false
+            true -> aheadId == null || aheadId == nextUpId || source?.hasSound() == false
+        }
 
     private fun updateVideoDecoding() {
-        // Back on screen while it plays: the picture would have to be asked for with the old link. Paused, play() sees to it.
-        if (decodesVideo() && internalState == InternalState.PLAYING && loadExpiredAgain(cachedPosition, shouldPlay = true)) return
         currentPlayer?.setVideoSuspended(!decodesVideo())
         secondaryPlayer?.setVideoSuspended(!decodesVideo())
         precachedPlayers.forEach { (id, cached) -> cached.player.setVideoSuspended(!decodesVideo(id, cached.source)) }
@@ -1383,7 +1380,7 @@ class MpvPlayerAdapter(
         // And the output: a fresh handle opens the system default, so without this the next track
         // would quietly leave the device the user picked.
         preferredAudioDevice?.let { setAudioDevice(it) }
-        // A track that starts while no window is on screen starts without video, like the others.
+        // One loaded ahead while nothing shows a video goes without it, like the others.
         setVideoSuspended(!decodesVideo(aheadId, source))
     }
 

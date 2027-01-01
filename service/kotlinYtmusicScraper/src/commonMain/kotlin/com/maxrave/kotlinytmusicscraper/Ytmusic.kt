@@ -67,6 +67,7 @@ import io.ktor.client.plugins.logging.DEFAULT
 import io.ktor.client.plugins.logging.LogLevel
 import io.ktor.client.plugins.logging.Logging
 import io.ktor.client.call.body
+import io.ktor.client.request.HttpRequest
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.accept
 import io.ktor.client.request.get
@@ -94,9 +95,12 @@ import io.ktor.serialization.kotlinx.protobuf.protobuf
 import io.ktor.serialization.kotlinx.xml.xml
 import io.ktor.utils.io.readRemaining
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -137,6 +141,12 @@ private const val CHUNK_SIZE = 1024L * 1024L // 1MB per chunk
 // PipePipe's CONTENT_PLAYBACK_NONCE_ALPHABET.
 private const val PLAYBACK_NONCE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
+// In every answer of YouTube's to somebody who is not signed in, word for word (2027-01-02).
+private const val GUEST_ANSWER = "{\"key\":\"logged_in\",\"value\":\"0\"}"
+
+// They ask whether a sign-in works, so their answers must not make anybody ask it again.
+private val ABOUT_SIGN_IN = listOf("/account/account_menu", "/getAccountSwitcherEndpoint")
+
 class Ytmusic {
     val normalJson =
         Json {
@@ -144,6 +154,12 @@ class Ytmusic {
             explicitNulls = false
             encodeDefaults = true
         }
+
+    private val _signInRefused = MutableSharedFlow<Boolean>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /** Emits when a request that carried the sign-in was answered as a guest's; true when it was for a page. */
+    val signInRefused: SharedFlow<Boolean> = _signInRefused
+
     private var httpClient = createClient()
     private var downloadClient: HttpClient? = null
 
@@ -213,12 +229,21 @@ class Ytmusic {
             // Every rejected sign-in on this client lands in the app log in one place. Host and path
             // only: the query and headers carry the cookie and the account.
             HttpResponseValidator {
+                // A sign-in that stopped working is seldom told by a status: most requests are just answered as a guest's.
+                validateResponse { response ->
+                    val request = response.call.request
+                    if (watched(request) && GUEST_ANSWER in response.bodyAsText()) {
+                        Logger.i("Auth", "YouTube: ${request.url.encodedPath} was answered as a guest's")
+                        noteRefusal(request)
+                    }
+                }
                 handleResponseExceptionWithRequest { cause, request ->
                     val status =
                         (cause as? ClientRequestException)?.response?.status
                             ?: return@handleResponseExceptionWithRequest
                     if (status == HttpStatusCode.Unauthorized || status == HttpStatusCode.Forbidden) {
                         Logger.w("Auth", "YouTube: ${request.url.host}${request.url.encodedPath} answered ${status.value}")
+                        if (watched(request)) noteRefusal(request)
                     }
                 }
             }
@@ -261,6 +286,16 @@ class Ytmusic {
                 url("https://music.youtube.com/youtubei/v1/")
             }
         }
+
+    /** Nobody listens on phones, where no body is read a second time. */
+    private fun watched(request: HttpRequest): Boolean =
+        _signInRefused.subscriptionCount.value > 0 &&
+            request.headers["Cookie"] != null &&
+            ABOUT_SIGN_IN.none { request.url.encodedPath.endsWith(it) }
+
+    private fun noteRefusal(request: HttpRequest) {
+        _signInRefused.tryEmit(request.url.encodedPath.endsWith("/browse"))
+    }
 
     internal fun HttpRequestBuilder.mask(value: String = "*") = header("X-Goog-FieldMask", value)
 

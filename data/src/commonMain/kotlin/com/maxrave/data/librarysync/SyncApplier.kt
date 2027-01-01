@@ -74,12 +74,15 @@ internal class SyncApplier(
      *   same name and songs.
      * @param canAdopt whether a playlist here with the same name and songs may take the other device's
      *   syncId: only one the other device has not been sent under its own.
+     * @param keptCovers collects, by syncId, local playlists that kept the cover picked here against the
+     *   change that was applied, and when that change was made.
      */
     suspend fun applyOne(
         change: ChangeWire,
         events: Map<String, EventWire>,
         ownDeviceId: String,
         sendWhole: MutableSet<Long>,
+        keptCovers: MutableMap<String, Long>,
         canAdopt: suspend (LocalPlaylistEntity) -> Boolean,
     ): Boolean =
         try {
@@ -91,7 +94,7 @@ internal class SyncApplier(
                 SyncKind.ALBUM_LIKE -> dao.setAlbumLiked(change.key, on, at).let { true }
                 SyncKind.PLAYLIST_LIKE -> dao.setPlaylistLiked(change.key, on, at).let { true }
                 SyncKind.PODCAST_FAVORITE -> dao.setPodcastFavorite(change.key, on, at).let { true }
-                SyncKind.LOCAL_PLAYLIST -> if (change.op == SyncOp.DELETE) deletePlaylist(change) else upsertPlaylist(change, sendWhole, canAdopt)
+                SyncKind.LOCAL_PLAYLIST -> if (change.op == SyncOp.DELETE) deletePlaylist(change) else upsertPlaylist(change, sendWhole, keptCovers, canAdopt)
                 SyncKind.LOCAL_PLAYLIST_TRACK -> applyTrack(change, on, sendWhole, canAdopt)
                 SyncKind.LOCAL_PLAYLIST_ORDER -> applyOrder(change, sendWhole, canAdopt)
                 SyncKind.HISTORY -> events[change.key]?.let { addPlay(it, ownDeviceId) } ?: false
@@ -107,6 +110,7 @@ internal class SyncApplier(
     private suspend fun upsertPlaylist(
         change: ChangeWire,
         sendWhole: MutableSet<Long>,
+        keptCovers: MutableMap<String, Long>,
         canAdopt: suspend (LocalPlaylistEntity) -> Boolean,
     ): Boolean {
         val meta = change.value?.let { syncJson.decodeFromString(PlaylistMeta.serializer(), it) } ?: return false
@@ -114,7 +118,9 @@ internal class SyncApplier(
         if (existing == null) {
             ensurePlaylist(change.key, meta, sendWhole, canAdopt)
         } else {
-            dao.setLocalPlaylistMeta(existing.id, meta.title, meta.thumbnail)
+            val cover = coverAfter(existing.thumbnail, meta.thumbnail)
+            if (cover != meta.thumbnail) keptCovers[change.key] = change.at
+            dao.setLocalPlaylistMeta(existing.id, meta.title, cover)
             dao.setLocalPlaylistLink(existing.id, meta.youtubePlaylistId, linkState(meta.youtubePlaylistId))
         }
         return true
@@ -140,14 +146,14 @@ internal class SyncApplier(
         if (twin != null) {
             twin.syncId?.let { old -> dao.deletePlaylistChanges(old, "$old|") }
             dao.setLocalPlaylistSyncId(twin.id, syncId)
-            dao.setLocalPlaylistMeta(twin.id, meta.title, meta.thumbnail)
+            dao.setLocalPlaylistMeta(twin.id, meta.title, coverAfter(twin.thumbnail, meta.thumbnail))
             sendWhole += twin.id
             return dao.localPlaylistBySyncId(syncId)
         }
         local.insertLocalPlaylist(
             LocalPlaylistEntity(
                 title = meta.title,
-                thumbnail = meta.thumbnail,
+                thumbnail = coverAfter(null, meta.thumbnail),
                 tracks = emptyList(),
                 youtubePlaylistId = meta.youtubePlaylistId,
                 syncState = linkState(meta.youtubePlaylistId),

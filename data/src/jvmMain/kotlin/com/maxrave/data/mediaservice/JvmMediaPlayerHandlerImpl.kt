@@ -80,6 +80,7 @@ import com.maxrave.domain.mediaservice.handler.ToastType
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
 import com.maxrave.domain.repository.AnalyticsRepository
+import com.maxrave.domain.repository.ArtworkRepository
 import com.maxrave.domain.repository.DiscordRepository
 import com.maxrave.domain.repository.EqualizerRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
@@ -263,6 +264,8 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override val player: MediaPlayerInterface = getKoin().get()
+
+    private val artwork: ArtworkRepository = getKoin().get()
 
     @Volatile
     private var discordRPC: RichPresenceClient? = null
@@ -2813,7 +2816,8 @@ class JvmMediaPlayerHandlerImpl(
         val artworkUrl = songEntity.thumbnails
         if (!artworkUrl.isNullOrEmpty()) {
             coroutineScope.launch {
-                macOSMediaIntegration?.loadAndSetArtwork(artworkUrl)
+                artwork.awaitReady()
+                macOSMediaIntegration?.loadAndSetArtwork(artworkUrl, artwork.storedPath(artworkUrl))
             }
         }
     }

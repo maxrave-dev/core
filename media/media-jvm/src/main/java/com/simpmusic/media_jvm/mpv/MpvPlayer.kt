@@ -19,6 +19,7 @@
 
 package com.simpmusic.media_jvm.mpv
 
+import com.maxrave.domain.data.player.AppOnScreen
 import com.maxrave.domain.data.player.AudioEffects
 import com.maxrave.domain.data.player.EightDEffect
 import com.maxrave.domain.data.player.EightDOrbit
@@ -875,7 +876,7 @@ class MpvPlayer private constructor(
     }
 
     /**
-     * Stop or resume decoding this handle's video while no window can show it. `vid=no` drops the
+     * Stop or resume decoding this handle's video while nothing shows it. `vid=no` drops the
      * video track outright — no decoding, no software render — while the audio plays on, and [shownVideo]
      * selects it again. Simply not rendering frames would not work: vo_libmpv waits up to 200 ms
      * for each frame to be rendered (`flip_page`), which stalls video playback instead of idling it.
@@ -959,13 +960,14 @@ class MpvPlayer private constructor(
     /**
      * mpv waits for the network where the file it plays runs dry, here the sound, but not where the video beside it
      * does: the picture would fall further behind with every second. Asked again and again while the track plays, this
-     * stops the sound for as long as the picture needs, as it would with both in one source.
+     * stops the sound for as long as the picture needs, as it would with both in one source. Not for one that nobody sees.
      */
     fun waitForVideo() {
         if (isReleased || !hasOwnVideo) return
         val now = System.nanoTime() / 1_000_000
+        val unseen = videoSuspended || !AppOnScreen.onScreen.value
         if (waitsForVideo) {
-            if (now < waitTurnsAt && !videoSuspended) return
+            if (now < waitTurnsAt && !unseen) return
             waitsForVideo = false
             // It shows what has come in meanwhile as fast as it can.
             waitTurnsAt = now + 1000
@@ -973,7 +975,7 @@ class MpvPlayer private constructor(
             eventListener?.buffering(this, 100f)
             return
         }
-        if (pausedFlag || videoSuspended || !videoIsRead) return
+        if (pausedFlag || unseen || !videoIsRead) return
         val behind = getPropertyDouble("avsync")
         if (behind < 0.5) waitedInVain = false
         // One that waiting does not help is not short of data: the machine is too slow for it.

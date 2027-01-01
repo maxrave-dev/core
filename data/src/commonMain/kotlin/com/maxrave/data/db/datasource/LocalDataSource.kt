@@ -340,6 +340,8 @@ internal class LocalDataSource(
 
     fun getDownloadedSongThumbnails(limit: Int) = databaseDao.getDownloadedSongThumbnails(limit)
 
+    fun getDownloadCovers() = databaseDao.getDownloadCovers()
+
     fun countFollowedArtists() = databaseDao.countFollowedArtists()
 
     fun getFollowedArtistThumbnails(limit: Int) = databaseDao.getFollowedArtistThumbnails(limit)

@@ -19,6 +19,7 @@
 
 package com.maxrave.data.librarysync
 
+import com.maxrave.data.artwork.pickedName
 import com.maxrave.data.db.SyncDao
 import com.maxrave.domain.data.entities.LocalPlaylistEntity
 import com.maxrave.domain.data.entities.sync.SyncChangeEntity
@@ -42,8 +43,15 @@ internal class SyncEngine(
     private val prefs: SyncPrefs,
     private val applier: SyncApplier,
     private val settings: SyncedSettings,
+    private val artwork: SyncArtwork,
 ) {
     private val snapshot = SyncSnapshot(dao)
+
+    // Phone: the pictures of this run of rounds. What the computer asked for last, what it was sent, and
+    // what was asked of it; each goes out once in a run, so a run always ends.
+    private var computerWants: List<String> = emptyList()
+    private val sentPictures = mutableSetOf<String>()
+    private val askedFor = mutableSetOf<String>()
 
     // ===== Phone =====
 
@@ -54,7 +62,14 @@ internal class SyncEngine(
         dao.insertChanges(snapshot.build(deviceId, includeHistory = settings.localTracking()))
     }
 
-    suspend fun nextRequest(): SyncRequest {
+    /** [first] of the rounds that follow one another until both sides are drained. */
+    suspend fun nextRequest(first: Boolean): SyncRequest {
+        artwork.awaitReady()
+        if (first) {
+            computerWants = emptyList()
+            sentPictures.clear()
+            askedFor.clear()
+        }
         val deviceId = prefs.deviceId()
         val pending = dao.pending(SYNC_BATCH)
         val (wires, gone) = resolve(pending.map { it.toWire() })
@@ -65,6 +80,12 @@ internal class SyncEngine(
         // left pending it would hold every later round open.
         val nothingLeft = gone + wires.filter { it.entity == SyncKind.HISTORY && it.key !in events.keys }.map { it.id }
         if (nothingLeft.isNotEmpty()) nothingLeft.chunked(CHUNK).forEach { dao.markSent(it, 0) }
+        // Changes first: on a slow link a message full of pictures may not get through, and they must not hold them up.
+        val pictures = if (sendable.isEmpty()) artwork.pictures(computerWants - sentPictures) else emptyMap()
+        // None of them can be sent (unreadable, far too large): asked for again, they would keep the run going.
+        sentPictures += if (sendable.isEmpty() && pictures.isEmpty()) computerWants else pictures.keys
+        val wanted = artwork.missing()
+        askedFor += wanted
         return SyncRequest(
             deviceId = deviceId,
             nonce = newSyncId(),
@@ -73,6 +94,8 @@ internal class SyncEngine(
             events = events.values.toList(),
             refs = refs(sendable, events.values),
             settings = settings.snapshot(),
+            wantedArtwork = wanted,
+            artwork = pictures,
         )
     }
 
@@ -94,6 +117,7 @@ internal class SyncEngine(
         val events = reply.events.associateBy { it.syncId }
         val tracking = settings.localTracking()
         val sendWhole = mutableSetOf<Long>()
+        val keptCovers = mutableMapOf<String, Long>()
         // A playlist here takes the computer's syncId only while none of it has gone out: the computer
         // then knows it under no other id. Sent rows are pruned after 30 days, so one with nothing
         // pending either is treated as sent.
@@ -110,7 +134,7 @@ internal class SyncEngine(
                 // and goes in the next request instead. Checked right before applying, not up front.
                 val mine = dao.pendingFor(change.entity, change.key)
                 if (mine != null && mine.supersedes(change.toEntity())) return@forEach
-                val applied = applier.applyOne(change, events, deviceId, sendWhole, unsent)
+                val applied = applier.applyOne(change, events, deviceId, sendWhole, keptCovers, unsent)
                 if (!applied && change.isPlaylistDelete()) dao.localPlaylistBySyncId(change.key)?.let { sendWhole += it.id }
             }
         }
@@ -123,10 +147,19 @@ internal class SyncEngine(
                 snapshot.playlistChanges(playlist, deviceId, nowMillis()).forEach { dao.recordPending(it) }
             }
         }
+        tellKeptCovers(keptCovers, deviceId) { dao.recordPending(it) }
+        val received = artwork.receive(reply.artwork)
+        computerWants = reply.wantedArtwork
         prefs.update { it.copy(lastServerSeq = reply.newSeq, lastSyncAt = nowMillis()) }
         reply.settings?.let { settings.receive(it, desktopName) }
         dao.pruneSent(nowMillis() - SENT_KEPT_MS)
-        return reply.hasMore || dao.pending(1).isNotEmpty()
+        val missing = artwork.missing()
+        return reply.hasMore ||
+            dao.pending(1).isNotEmpty() ||
+            computerWants.any { it !in sentPictures && artwork.has(it) } ||
+            missing.any { it !in askedFor } ||
+            // Pictures come in replies without changes, and the computer has a change for every song it plays.
+            (missing.isNotEmpty() && (received > 0 || reply.changes.isNotEmpty()))
     }
 
     // ===== Computer =====
@@ -148,6 +181,7 @@ internal class SyncEngine(
         historyFrom: Long,
         backup: suspend () -> Unit,
     ): SyncResponse {
+        artwork.awaitReady()
         val ownId = prefs.deviceId()
         if (request.since == 0L || request.changes.any { it.toEntity().removesSomething }) backup()
         removeDuplicatePlaylists(backup)
@@ -157,6 +191,7 @@ internal class SyncEngine(
         val resend = mutableSetOf<String>()
         val lost = mutableListOf<SyncChangeEntity>()
         val sendWhole = mutableSetOf<Long>()
+        val keptCovers = mutableMapOf<String, Long>()
         // Local tracking off here: plays are neither taken from phones nor handed to them.
         val tracking = settings.localTracking()
         // A playlist here takes the phone's syncId only when nothing of it has reached that phone yet,
@@ -180,7 +215,7 @@ internal class SyncEngine(
             }
             val playlistId = change.playlistSyncId()
             val deletedHere = playlistId != null && dao.latest(SyncKind.LOCAL_PLAYLIST, playlistId)?.op == SyncOp.DELETE
-            val applied = withContext(SyncApplying) { applier.applyOne(change, events, ownId, sendWhole, unseen) }
+            val applied = withContext(SyncApplying) { applier.applyOne(change, events, ownId, sendWhole, keptCovers, unseen) }
             if (applied && deletedHere && dao.localPlaylistBySyncId(playlistId!!) != null) resend += playlistId
             when {
                 // Logged only once it holds here, so no phone is sent a state this computer does not have.
@@ -196,6 +231,8 @@ internal class SyncEngine(
                 snapshot.playlistChanges(playlist, ownId, nowMillis()).forEach { dao.recordLogged(it) }
             }
         }
+        tellKeptCovers(keptCovers, ownId) { dao.recordLogged(it) }
+        artwork.receive(request.artwork)
         request.settings?.let { settings.receive(it, phoneName) }
 
         val rows = dao.since(request.since, SYNC_BATCH)
@@ -221,10 +258,41 @@ internal class SyncEngine(
             hasMore = rows.size == SYNC_BATCH,
             settings = settings.snapshot(),
             resend = resend.toList(),
+            wantedArtwork = artwork.missing(),
+            artwork = if (sendable.isEmpty() && rows.size < SYNC_BATCH) artwork.pictures(request.wantedArtwork) else emptyMap(),
         )
     }
 
     // ===== Both =====
+
+    /**
+     * The other side does not know of a cover that stayed here against its change: that change was the newer
+     * one, and only the newest of a playlist is kept. So the playlist is recorded once more, right after that
+     * change and not at the time of this device's clock, which may run behind the other's and lose again.
+     */
+    private suspend fun tellKeptCovers(
+        kept: Map<String, Long>,
+        deviceId: String,
+        record: suspend (SyncChangeEntity) -> Unit,
+    ) {
+        kept.forEach { (syncId, at) ->
+            val cover = dao.localPlaylistBySyncId(syncId)?.thumbnail?.let(::pickedName) ?: return@forEach
+            if (!artwork.has(cover)) return@forEach
+            // Changed or deleted here since: that is newer, and goes out by itself.
+            if ((dao.latest(SyncKind.LOCAL_PLAYLIST, syncId)?.changedAt ?: 0L) > at) return@forEach
+            record(
+                SyncChangeEntity(
+                    changeId = newSyncId(),
+                    entity = SyncKind.LOCAL_PLAYLIST,
+                    entityKey = syncId,
+                    op = SyncOp.UPSERT,
+                    value = null,
+                    changedAt = at + 1,
+                    deviceId = deviceId,
+                ),
+            )
+        }
+    }
 
     private fun ChangeWire.isPlaylistDelete() = entity == SyncKind.LOCAL_PLAYLIST && op == SyncOp.DELETE
 
@@ -266,7 +334,7 @@ internal class SyncEngine(
 
         suspend fun meta(found: LocalPlaylistEntity) =
             metas.getOrPut(found.id) {
-                PlaylistMeta(found.title, found.thumbnail, found.youtubePlaylistId, songSetKey(dao.playlistOrder(found.id)))
+                PlaylistMeta(found.title, artwork.outgoing(found.thumbnail), found.youtubePlaylistId, songSetKey(dao.playlistOrder(found.id)))
             }
         changes.forEach { change ->
             when (change.entity) {

@@ -19,6 +19,7 @@
 
 package com.simpmusic.media_jvm.mpv
 
+import com.maxrave.domain.data.player.AppOnScreen
 import com.maxrave.logger.Logger
 import com.sun.jna.Memory
 import com.sun.jna.Pointer
@@ -95,7 +96,7 @@ class MpvVideoFrameSource {
     private val readerLock = Any()
     private val readers = mutableListOf<Reader>()
 
-    /** Set for a reader that has just come: a video that stands still draws no frame of its own accord. */
+    /** Set for a reader that has just come, and for a window that will: a video that stands still draws no frame of its own accord. */
     @Volatile
     private var redraw = false
 
@@ -213,6 +214,10 @@ class MpvVideoFrameSource {
         Memory(swFormat.toByteArray(Charsets.UTF_8).size + 1L).apply {
             setString(0, swFormat)
         }
+
+    /** `int` 1 for MPV_RENDER_PARAM_SKIP_RENDERING; [skipParams] points into it. */
+    private val skipMem = Memory(Int.SIZE_BYTES.toLong()).apply { setInt(0, 1) }
+    private val skipParams = buildRenderParams(listOf(MpvRenderParamType.SKIP_RENDERING to skipMem))
 
     /**
      * Strongly held so JNA cannot collect it while mpv still holds the function pointer — the same
@@ -384,13 +389,17 @@ class MpvVideoFrameSource {
                 if (!running) return
 
                 val ctx = renderCtx ?: continue
+                if (!AppOnScreen.onScreen.value) {
+                    skipFrame(library, ctx)
+                    continue
+                }
 
                 val resized = ensureSurface()
                 val target = surface ?: continue
 
                 // Only render when mpv actually has a new frame, or when a resize invalidated the
                 // buffer — SW rendering is CPU-bound, so don't run it more often than needed.
-                val hasFrame = (library.mpv_render_context_update(ctx) and MpvRenderUpdateFlag.FRAME.toLong()) != 0L
+                val hasFrame = library.hasFrame(ctx)
                 val wanted = redraw
                 redraw = false
                 if (!hasFrame && !resized && !wanted) continue
@@ -449,6 +458,25 @@ class MpvVideoFrameSource {
             }
         }
     }
+
+    /**
+     * Takes a new frame without drawing it, for as long as no window is on screen. Left alone mpv waits up to 200 ms for
+     * each, and the video falls behind its sound.
+     */
+    private fun skipFrame(
+        library: MpvLibrary,
+        ctx: Pointer,
+    ) {
+        if (library.hasFrame(ctx)) {
+            hasPicture = true
+            library.mpv_render_context_render(ctx, skipParams)
+        }
+        // A video paused meanwhile would show an older picture once the window is back.
+        redraw = true
+    }
+
+    private fun MpvLibrary.hasFrame(ctx: Pointer) =
+        (mpv_render_context_update(ctx) and MpvRenderUpdateFlag.FRAME.toLong()) != 0L
 
     /**
      * Allocate or reallocate the render target to match the requested size.

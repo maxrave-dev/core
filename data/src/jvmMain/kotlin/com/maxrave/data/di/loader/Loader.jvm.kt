@@ -23,6 +23,7 @@ import com.simpmusic.media_jvm.di.loadDesktopPlayerModule
 import com.maxrave.data.browserlogin.BrowserLoginRepositoryImpl
 import com.maxrave.data.librarysync.LibrarySyncHostRepositoryImpl
 import com.maxrave.data.librarysync.SyncApplier
+import com.maxrave.data.librarysync.SyncArtwork
 import com.maxrave.data.librarysync.SyncEngine
 import com.maxrave.data.librarysync.SyncedSettings
 import com.maxrave.data.loginsync.LoginSyncHostRepositoryImpl
@@ -45,7 +46,7 @@ actual fun loadLoginSyncModule() {
             single<LoginSyncHostRepository> { LoginSyncHostRepositoryImpl(get()) }
             // Library sync (#2663): this computer keeps the log and serves its paired phones.
             single { SyncedSettings(get(), get()) }
-            single { SyncEngine(get(), get(), SyncApplier(get(), get()), get()) }
+            single { SyncEngine(get(), get(), SyncApplier(get(), get()), get(), SyncArtwork(get(), get())) }
             single<LibrarySyncHostRepository> { LibrarySyncHostRepositoryImpl(get(), get(), get(), get(), get(), get()) }
             single<LibrarySyncRepository> { get<LibrarySyncHostRepository>() }
             single<BrowserLoginRepository> { BrowserLoginRepositoryImpl() }

@@ -44,6 +44,8 @@ internal class AccountRepositoryImpl(
 ) : AccountRepository {
     override fun getYouTubeCookie() = youTube.cookie
 
+    override fun signInRefused(): Flow<Boolean> = youTube.signInRefused
+
     override fun getAccountInfo(cookie: String): Flow<List<AccountInfo>> =
         flow {
             youTube.cookie = cookie

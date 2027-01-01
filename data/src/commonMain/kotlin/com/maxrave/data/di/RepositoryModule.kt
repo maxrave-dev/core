@@ -38,6 +38,7 @@ import com.maxrave.data.repository.AccountRepositoryImpl
 import com.maxrave.data.repository.AlbumRepositoryImpl
 import com.maxrave.data.repository.AnalyticsRepositoryImpl
 import com.maxrave.data.repository.ArtistRepositoryImpl
+import com.maxrave.data.repository.ArtworkRepositoryImpl
 import com.maxrave.data.repository.AutoEqRepositoryImpl
 import com.maxrave.data.repository.BlockedContentRepositoryImpl
 import com.maxrave.data.lyrics.LyricsRomanizerRepositoryImpl
@@ -74,6 +75,7 @@ import com.maxrave.domain.repository.AiToolsRepository
 import com.maxrave.domain.repository.AlbumRepository
 import com.maxrave.domain.repository.AnalyticsRepository
 import com.maxrave.domain.repository.ArtistRepository
+import com.maxrave.domain.repository.ArtworkRepository
 import com.maxrave.domain.repository.AutoEqRepository
 import com.maxrave.domain.repository.BlockedContentRepository
 import com.maxrave.domain.repository.LyricsRomanizerRepository
@@ -112,6 +114,10 @@ val repositoryModule =
 
         single<AlbumRepository>(createdAtStart = true) {
             AlbumRepositoryImpl(get(), get())
+        }
+
+        single<ArtworkRepository>(createdAtStart = true) {
+            ArtworkRepositoryImpl(get())
         }
 
         single<ArtistRepository>(createdAtStart = true) {
@@ -157,7 +163,7 @@ val repositoryModule =
         }
 
         single<LocalPlaylistRepository>(createdAtStart = true) {
-            LocalPlaylistRepositoryImpl(get(), get())
+            LocalPlaylistRepositoryImpl(get(), get(), get())
         }
 
         single<LyricsCanvasRepository>(createdAtStart = true) {

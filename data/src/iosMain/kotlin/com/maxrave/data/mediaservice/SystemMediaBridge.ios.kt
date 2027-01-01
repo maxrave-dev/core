@@ -103,8 +103,24 @@ private class IosSystemMediaBridge : SystemMediaBridge {
         }
     }
 
-    override suspend fun loadAndSetArtwork(url: String) {
-        val nsUrl = NSURL.URLWithString(url) ?: return
+    override suspend fun loadAndSetArtwork(
+        url: String,
+        storedFile: String?,
+    ) {
+        val data =
+            storedFile?.let { withContext(Dispatchers.Default) { NSData.dataWithContentsOfFile(it) } }
+                ?: downloadArtwork(url)
+                ?: return
+        withContext(Dispatchers.Main.immediate) {
+            if (artworkUrl != url) return@withContext
+            val image = UIImage.imageWithData(data) ?: return@withContext
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(image.size) { image }
+            publish(systemElapsed())
+        }
+    }
+
+    private suspend fun downloadArtwork(url: String): NSData? {
+        val nsUrl = NSURL.URLWithString(url) ?: return null
         // With "Downloaded music only" on, the artwork comes from the URL cache or not at all.
         val offline = AppNetwork.current.offlineOnly && !isLocalHost(nsUrl.host.orEmpty())
         val request =
@@ -113,18 +129,12 @@ private class IosSystemMediaBridge : SystemMediaBridge {
                 if (offline) NSURLRequestReturnCacheDataDontLoad else NSURLRequestUseProtocolCachePolicy,
                 30.0,
             )
-        val data = suspendCancellableCoroutine<NSData?> { continuation ->
+        return suspendCancellableCoroutine { continuation ->
             val task = AppUrlSession.current().dataTaskWithRequest(request) { bytes, _, _ ->
                 if (continuation.isActive) continuation.resume(bytes)
             }
             continuation.invokeOnCancellation { task.cancel() }
             task.resume()
-        } ?: return
-        withContext(Dispatchers.Main.immediate) {
-            if (artworkUrl != url) return@withContext
-            val image = UIImage.imageWithData(data) ?: return@withContext
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(image.size) { image }
-            publish(systemElapsed())
         }
     }
 

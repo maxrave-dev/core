@@ -212,6 +212,10 @@ class YouTube {
             ytMusic.cookie = value
         }
 
+    /** See [Ytmusic.signInRefused]. */
+    val signInRefused: Flow<Boolean>
+        get() = ytMusic.signInRefused
+
     var pageId: String?
         get() = ytMusic.pageId
         set(value) {

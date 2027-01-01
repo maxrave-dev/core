@@ -77,6 +77,7 @@ import com.maxrave.domain.mediaservice.handler.ToastType
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
 import com.maxrave.domain.repository.AnalyticsRepository
+import com.maxrave.domain.repository.ArtworkRepository
 import com.maxrave.domain.repository.DiscordRepository
 import com.maxrave.domain.repository.EqualizerRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
@@ -227,6 +228,8 @@ class SharedMediaPlayerHandler(
     }
 
     private val systemMedia = createSystemMediaBridge()
+
+    private val artwork: ArtworkRepository = getKoin().get()
 
     override val player: MediaPlayerInterface = getKoin().get()
 
@@ -2756,7 +2759,8 @@ class SharedMediaPlayerHandler(
         val artworkUrl = songEntity.thumbnails
         if (!artworkUrl.isNullOrEmpty()) {
             coroutineScope.launch {
-                systemMedia?.loadAndSetArtwork(artworkUrl)
+                artwork.awaitReady()
+                systemMedia?.loadAndSetArtwork(artworkUrl, artwork.storedPath(artworkUrl))
             }
         }
     }

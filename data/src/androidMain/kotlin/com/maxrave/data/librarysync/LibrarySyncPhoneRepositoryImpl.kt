@@ -177,7 +177,7 @@ internal class LibrarySyncPhoneRepositoryImpl(
                 val target = desktop.toTarget()
                 val at = locate(target) ?: return
                 for (batch in 0 until MAX_BATCHES) {
-                    val request = engine.nextRequest()
+                    val request = engine.nextRequest(first = batch == 0)
                     val body = syncJson.encodeToString(SyncRequest.serializer(), request).encodeToByteArray()
                     val reply = syncJson.decodeFromString(SyncResponse.serializer(), client.sync(target, at, body).decodeToString())
                     val more = engine.applyReply(request, reply, desktop.name) { backupBeforeMerge(database, prefs) }

@@ -36,6 +36,9 @@ import com.maxrave.data.librarysync.SyncChangeRecorder
 import com.maxrave.data.librarysync.SyncPrefs
 import com.maxrave.data.librarysync.createLibrarySyncDataStore
 import com.maxrave.data.radio.AiArtistFilter
+import com.maxrave.data.artwork.ArtworkKeeper
+import com.maxrave.data.artwork.ArtworkStore
+import com.maxrave.data.network.isOnMeteredNetwork
 import com.maxrave.data.audioanalysis.AudioAnalysisContributor
 import com.maxrave.data.genre.SongGenreFetcher
 import com.maxrave.data.db.datasource.AnalyticsDatasource
@@ -47,6 +50,7 @@ import com.maxrave.spotify.Spotify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import org.koin.dsl.module
+import org.koin.dsl.onClose
 import org.simpmusic.aiservice.AiClient
 import org.simpmusic.aiservice.Lookup
 import org.simpmusic.lyrics.SimpMusicLyricsClient
@@ -119,6 +123,18 @@ val databaseModule =
         single(createdAtStart = true) {
             AiArtistFilter(get<YouTube>(), get<DataStoreManager>(), createLocalDataStore("ai_artist_list"))
         }
+
+        // The pictures that stay: covers the user picked, and the covers of downloads. Closed with Koin,
+        // since iOS starts the app over inside the process, and two of them would delete beside each other.
+        single(createdAtStart = true) {
+            ArtworkStore()
+        }.onClose { it?.close() }
+        single(createdAtStart = true) {
+            ArtworkKeeper(get<LocalDataSource>().getDownloadCovers(), get<ArtworkStore>(), ::isOnMeteredNetwork).also {
+                // The watch has its own covers and its own image loader.
+                if (!get<AppIdentity>().isWatch) it.start()
+            }
+        }.onClose { it?.close() }
 
         // The one place genres are looked up and stored (song.genres, database 34).
         single {

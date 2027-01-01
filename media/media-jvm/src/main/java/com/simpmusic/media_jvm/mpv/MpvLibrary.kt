@@ -613,6 +613,7 @@ object MpvRenderParamType {
     const val INVALID = 0
     const val API_TYPE = 1
     const val ADVANCED_CONTROL = 10
+    const val SKIP_RENDERING = 13
     const val SW_SIZE = 17
     const val SW_FORMAT = 18
     const val SW_STRIDE = 19

@@ -31,6 +31,7 @@ import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.repository.CacheRepository
 import com.maxrave.data.librarysync.LibrarySyncPhoneRepositoryImpl
 import com.maxrave.data.librarysync.SyncApplier
+import com.maxrave.data.librarysync.SyncArtwork
 import com.maxrave.data.librarysync.SyncEngine
 import com.maxrave.data.librarysync.SyncedSettings
 import com.maxrave.data.loginsync.LoginSyncSenderRepositoryImpl
@@ -72,7 +73,7 @@ actual fun loadLoginSyncModule() {
             single { LoginSyncStore(get(), get()) }
             single<LoginSyncSenderRepository> { LoginSyncSenderRepositoryImpl(get(), LoginSyncClient()) }
             single { SyncedSettings(get(), get()) }
-            single { SyncEngine(get(), get(), SyncApplier(get(), get()), get()) }
+            single { SyncEngine(get(), get(), SyncApplier(get(), get()), get(), SyncArtwork(get(), get())) }
             single<LibrarySyncPhoneRepository> {
                 LibrarySyncPhoneRepositoryImpl(get(), get(), get(), get(), get(), get(), PairedSyncClient())
             }

@@ -186,6 +186,10 @@ internal data class SyncRequest(
     val events: List<EventWire> = emptyList(),
     val refs: SyncRefs = SyncRefs(),
     val settings: SettingsWire? = null,
+    /** Picked covers whose picture is not on the phone. */
+    val wantedArtwork: List<String> = emptyList(),
+    /** Pictures the computer asked for, name to base64; only in a request without changes. */
+    val artwork: Map<String, String> = emptyMap(),
 )
 
 @Serializable
@@ -203,6 +207,10 @@ internal data class SyncResponse(
      * request: it holds only what the edit carried, so the phone sends each one again whole.
      */
     val resend: List<String> = emptyList(),
+    /** Picked covers whose picture is not on the computer. */
+    val wantedArtwork: List<String> = emptyList(),
+    /** Pictures the phone asked for, name to base64; only in a reply without changes. */
+    val artwork: Map<String, String> = emptyMap(),
 )
 
 internal fun SyncChangeEntity.toWire(): ChangeWire = ChangeWire(changeId, entity, entityKey, op, value, changedAt, deviceId)

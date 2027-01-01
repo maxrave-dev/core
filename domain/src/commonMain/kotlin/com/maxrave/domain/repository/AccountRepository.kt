@@ -34,6 +34,9 @@ interface AccountRepository {
         pageId: String?,
     ): Flow<Resource<Boolean>>
 
+    /** Emits when YouTube answers a request made with the sign-in as it answers a guest; true when it was for a page. */
+    fun signInRefused(): Flow<Boolean>
+
     /** The account this sign-in opens, null when it opens none. Asking changes nothing about the sign-in in use. */
     fun getYouTubeAccount(
         cookie: String,

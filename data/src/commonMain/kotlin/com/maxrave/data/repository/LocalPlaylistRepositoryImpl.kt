@@ -26,6 +26,8 @@ import androidx.paging.PagingConfig
 import androidx.paging.PagingData
 import com.maxrave.data.db.Converters
 import com.maxrave.data.db.datasource.LocalDataSource
+import com.maxrave.data.artwork.ArtworkStore
+import com.maxrave.data.artwork.pickedName
 import com.maxrave.data.io.readLocalImageBytes
 import com.maxrave.data.extension.getFullDataFromDB
 import com.maxrave.data.mapping.toListTrack
@@ -79,6 +81,7 @@ private const val TAG = "LocalPlaylistRepositoryImpl"
 internal class LocalPlaylistRepositoryImpl(
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
+    private val artwork: ArtworkStore,
 ) : LocalPlaylistRepository {
     private val downloadHandler: DownloadHandler by lazy { getKoin().get() }
     override fun getLocalPlaylist(id: Long) =
@@ -440,7 +443,7 @@ internal class LocalPlaylistRepositoryImpl(
             Logger.d(TAG, "Cover push skipped for $playlistId: not a locally picked image ($thumbnail)")
             return null
         }
-        val bytes = readLocalImageBytes(uri)
+        val bytes = pickedName(uri)?.let { artwork.read(it) } ?: readLocalImageBytes(uri)
         if (bytes == null) {
             Logger.w(TAG, "Cover push failed for $playlistId: could not read $uri")
             return "Could not read the selected image"
