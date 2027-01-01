@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -7,6 +26,7 @@ import androidx.room.RawQuery
 import androidx.room.RoomRawQuery
 import androidx.room.Transaction
 import androidx.room.Update
+import com.maxrave.domain.data.entities.AgentMemoryEntity
 import com.maxrave.domain.data.entities.AlbumEntity
 import com.maxrave.domain.data.entities.ArtistEntity
 import com.maxrave.domain.data.entities.ArtistMotionEntity
@@ -31,11 +51,13 @@ import com.maxrave.domain.data.entities.PlaylistEntity
 import com.maxrave.domain.data.entities.PodcastWithEpisodes
 import com.maxrave.domain.data.entities.PodcastsEntity
 import com.maxrave.domain.data.entities.QueueEntity
+import com.maxrave.domain.data.entities.CarPinnedPlaylistEntity
 import com.maxrave.domain.data.entities.RecognizedSongEntity
 import com.maxrave.domain.data.entities.SearchHistory
 import com.maxrave.domain.data.entities.SetVideoIdEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.entities.SongInfoEntity
+import com.maxrave.domain.data.entities.SpeedDialPinEntity
 import com.maxrave.domain.data.entities.TranslatedLyricsEntity
 import com.maxrave.domain.data.entities.YourYouTubePlaylistList
 import com.maxrave.domain.data.entities.analytics.EventArtistEntity
@@ -60,6 +82,9 @@ import com.maxrave.domain.utils.LIVE_RESULT_TYPE
 import kotlinx.coroutines.flow.Flow
 import kotlinx.datetime.LocalDateTime
 import com.maxrave.domain.data.entities.PendingDownloadEntity
+import com.maxrave.domain.data.entities.WatchDeviceEntity
+import com.maxrave.domain.data.entities.WatchItemEntity
+import com.maxrave.domain.data.entities.keeping
 
 /**
  * The album name older builds stored when they could not find a real one.
@@ -558,6 +583,9 @@ interface DatabaseDao {
     @Query("SELECT * FROM album WHERE browseId = :browseId")
     suspend fun getAlbum(browseId: String): AlbumEntity?
 
+    @Query("SELECT * FROM album WHERE audioPlaylistId = :playlistId LIMIT 1")
+    suspend fun getAlbumByPlaylist(playlistId: String): AlbumEntity?
+
     @Query("SELECT * FROM album WHERE browseId = :browseId")
     fun getAlbumAsFlow(browseId: String): Flow<AlbumEntity?>
 
@@ -726,6 +754,17 @@ interface DatabaseDao {
     @Query("DELETE FROM local_playlist WHERE id = :id")
     suspend fun deleteLocalPlaylist(id: Long)
 
+    /** Deletes the playlist if [title] is still its name, and returns what it was. */
+    @Transaction
+    suspend fun deleteLocalPlaylistNamed(
+        id: Long,
+        title: String,
+    ): LocalPlaylistEntity? {
+        val playlist = getLocalPlaylist(id)?.takeIf { it.title == title } ?: return null
+        deleteLocalPlaylist(id)
+        return playlist
+    }
+
     @Query("UPDATE local_playlist SET title = :title WHERE id = :id")
     suspend fun updateLocalPlaylistTitle(
         title: String,
@@ -877,6 +916,150 @@ interface DatabaseDao {
     @Query("DELETE FROM playback_position WHERE videoId NOT IN (SELECT videoId FROM playback_position ORDER BY savedAt DESC LIMIT :limit)")
     suspend fun keepNewestPlaybackPositions(limit: Int)
 
+    // Playlists pinned for Android Auto, in the order the user put them
+    @Query("SELECT * FROM car_pinned_playlist ORDER BY position")
+    fun getCarPinnedPlaylists(): Flow<List<CarPinnedPlaylistEntity>>
+
+    @Query("DELETE FROM car_pinned_playlist")
+    suspend fun deleteCarPinnedPlaylists()
+
+    @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
+    suspend fun insertCarPinnedPlaylists(playlists: List<CarPinnedPlaylistEntity>)
+
+    /** The whole list at once: reordering moves every row, so it is rewritten in one transaction. */
+    @Transaction
+    suspend fun replaceCarPinnedPlaylists(playlists: List<CarPinnedPlaylistEntity>) {
+        deleteCarPinnedPlaylists()
+        insertCarPinnedPlaylists(playlists)
+    }
+
+    // Pinned to Home's Speed dial. A playlist of this app is read under the name and cover it has now, and one that
+    // was deleted stays out: its number is never given to another.
+    @Query(
+        """
+        SELECT pin.pinKey, pin.kind, pin.id, COALESCE(mine.title, pin.title) AS title, pin.artistNames, pin.artistIds,
+            CASE WHEN mine.id IS NULL THEN pin.thumbnail ELSE mine.thumbnail END AS thumbnail, pin.playlistId, pin.pinnedAt
+        FROM speed_dial_pin AS pin
+        LEFT JOIN local_playlist AS mine ON pin.kind = 'LOCAL_PLAYLIST' AND mine.id = CAST(pin.id AS INTEGER)
+        WHERE pin.kind != 'LOCAL_PLAYLIST' OR mine.id IS NOT NULL
+        ORDER BY pin.pinnedAt
+        """,
+    )
+    fun getSpeedDialPins(): Flow<List<SpeedDialPinEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.Companion.IGNORE)
+    suspend fun insertSpeedDialPin(pin: SpeedDialPinEntity)
+
+    @Query("DELETE FROM speed_dial_pin WHERE pinKey = :pinKey")
+    suspend fun deleteSpeedDialPin(pinKey: String)
+
+    // What the Wear OS app holds. Each column is written on its own: the user, the phone's lookups and
+    // the watch's progress write to the same rows at the same time.
+    @Query("SELECT * FROM watch_item ORDER BY position")
+    fun getWatchItemsAsFlow(): Flow<List<WatchItemEntity>>
+
+    @Query("SELECT * FROM watch_item ORDER BY position")
+    suspend fun getWatchItems(): List<WatchItemEntity>
+
+    @Query("SELECT * FROM watch_item WHERE itemKey = :key")
+    suspend fun getWatchItem(key: String): WatchItemEntity?
+
+    @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
+    suspend fun insertWatchItem(item: WatchItemEntity)
+
+    @Query("DELETE FROM watch_item WHERE itemKey = :key")
+    suspend fun deleteWatchItem(key: String)
+
+    @Query("UPDATE watch_item SET shown = :shown WHERE itemKey = :key")
+    suspend fun updateWatchItemShown(
+        key: String,
+        shown: Boolean,
+    )
+
+    /**
+     * The user's own switch, on this device. Newer than what was there even when the other device's
+     * clock is ahead; what is switched off has nothing left on the watch.
+     */
+    @Query(
+        "UPDATE watch_item SET download = :download, changedAt = MAX(:changedAt, changedAt + 1), " +
+            "readyCount = CASE WHEN :download THEN readyCount ELSE 0 END, " +
+            "readyBytes = CASE WHEN :download THEN readyBytes ELSE 0 END WHERE itemKey = :key",
+    )
+    suspend fun updateWatchItemDownload(
+        key: String,
+        download: Boolean,
+        changedAt: Long,
+    )
+
+    /** The other device's switch, taken over only when it is newer than the one here. Returns the rows changed. */
+    @Query("UPDATE watch_item SET download = :download, changedAt = :changedAt WHERE itemKey = :key AND changedAt < :changedAt")
+    suspend fun takeOverWatchItemDownload(
+        key: String,
+        download: Boolean,
+        changedAt: Long,
+    ): Int
+
+    @Query("UPDATE watch_item SET readyCount = :readyCount, readyBytes = :readyBytes WHERE itemKey = :key")
+    suspend fun updateWatchItemProgress(
+        key: String,
+        readyCount: Int,
+        readyBytes: Long,
+    )
+
+    @Query(
+        "UPDATE watch_item SET title = :title, subtitle = :subtitle, thumbnail = :thumbnail, tracks = :tracks, " +
+            "tracksAt = :tracksAt WHERE itemKey = :key AND sourceId = :sourceId",
+    )
+    suspend fun updateWatchItemTracks(
+        key: String,
+        sourceId: String,
+        title: String,
+        subtitle: String?,
+        thumbnail: String?,
+        tracks: List<String>,
+        tracksAt: Long,
+    )
+
+    @Query("UPDATE watch_item SET position = :position WHERE itemKey = :key")
+    suspend fun updateWatchItemPosition(
+        key: String,
+        position: Int,
+    )
+
+    @Transaction
+    suspend fun orderWatchItems(keys: List<String>) {
+        keys.forEachIndexed { index, key -> updateWatchItemPosition(key, index) }
+    }
+
+    /** On the watch: makes the list the phone's [items]. In one go, so no switch made here meanwhile is written over. */
+    @Transaction
+    suspend fun followWatchItems(items: List<WatchItemEntity>) {
+        val local = getWatchItems().associateBy { it.itemKey }
+        items.forEach { item ->
+            val row = item.keeping(local[item.itemKey])
+            if (row != local[item.itemKey]) insertWatchItem(row)
+        }
+        local.keys.minus(items.map { it.itemKey }.toSet()).forEach { deleteWatchItem(it) }
+    }
+
+    @Query("SELECT * FROM watch_device ORDER BY lastSyncAt DESC LIMIT 1")
+    fun getWatchDeviceAsFlow(): Flow<WatchDeviceEntity?>
+
+    @Query("SELECT * FROM watch_device ORDER BY lastSyncAt DESC LIMIT 1")
+    suspend fun getWatchDevice(): WatchDeviceEntity?
+
+    @Query("SELECT * FROM watch_device WHERE nodeId = :nodeId")
+    suspend fun getWatchDevice(nodeId: String): WatchDeviceEntity?
+
+    @Insert(onConflict = OnConflictStrategy.Companion.REPLACE)
+    suspend fun insertWatchDevice(device: WatchDeviceEntity)
+
+    @Query("UPDATE watch_device SET updateError = :error WHERE nodeId = :nodeId")
+    suspend fun updateWatchUpdateError(
+        nodeId: String,
+        error: String?,
+    )
+
     // Songs recognized through the microphone, newest first
     @Query("SELECT * FROM recognized_song ORDER BY recognizedAt DESC")
     fun getRecognizedSongs(): Flow<List<RecognizedSongEntity>>
@@ -895,6 +1078,19 @@ interface DatabaseDao {
 
     @Query("DELETE FROM recognized_song")
     suspend fun deleteRecognizedSongs()
+
+    // What the agent remembers about the user, newest first
+    @Query("SELECT * FROM agent_memory ORDER BY id DESC")
+    fun getAgentMemories(): Flow<List<AgentMemoryEntity>>
+
+    @Insert
+    suspend fun insertAgentMemory(memory: AgentMemoryEntity): Long
+
+    @Query("DELETE FROM agent_memory WHERE id = :id")
+    suspend fun deleteAgentMemory(id: Long)
+
+    @Query("DELETE FROM agent_memory")
+    suspend fun deleteAgentMemories()
 
     // Equalizer curves the user saved, newest first, and the curve of each output
     @Query("SELECT * FROM equalizer_preset ORDER BY savedAt DESC")
@@ -1036,38 +1232,6 @@ interface DatabaseDao {
     ): List<PairSongLocalPlaylist>
 
     @Query(
-        "SELECT * FROM pair_song_local_playlist WHERE playlistId = :playlistId ORDER BY position " +
-            "ASC LIMIT 50 OFFSET :offset",
-    )
-    suspend fun getPlaylistPairSongByOffset(
-        playlistId: Long,
-        offset: Int,
-    ): List<PairSongLocalPlaylist>
-
-    @Query(
-        "SELECT * FROM pair_song_local_playlist WHERE playlistId = :playlistId AND inPlaylist > :cutPoint ORDER BY position " +
-            "ASC LIMIT 50",
-    )
-    suspend fun getPlaylistPairSongByOlderFirst(
-        playlistId: Long,
-        cutPoint: LocalDateTime,
-    ): List<PairSongLocalPlaylist>
-
-    @Query(
-        "SELECT * FROM pair_song_local_playlist WHERE playlistId = :playlistId AND inPlaylist < :cutPoint ORDER BY position " +
-            "DESC LIMIT 50",
-    )
-    suspend fun getPlaylistPairSongByNewerFirst(
-        playlistId: Long,
-        cutPoint: LocalDateTime,
-    ): List<PairSongLocalPlaylist>
-
-    @Query(
-        "SELECT * FROM pair_song_local_playlist WHERE playlistId = :playlistId ORDER BY position DESC LIMIT 1",
-    )
-    suspend fun getNewestPlaylistPairSong(playlistId: Long): PairSongLocalPlaylist?
-
-    @Query(
         "UPDATE pair_song_local_playlist SET position = :newPosition WHERE playlistId = :playlistId AND songId = :videoId",
     )
     suspend fun editPositionOfSongInPlaylist(
@@ -1080,6 +1244,29 @@ interface DatabaseDao {
         "SELECT * FROM pair_song_local_playlist WHERE playlistId = :playlistId ORDER BY position ASC",
     )
     suspend fun getAllPlaylistPairSongByPosition(playlistId: Long): List<PairSongLocalPlaylist>
+
+    @Query("UPDATE pair_song_local_playlist SET position = :position WHERE id = :rowId")
+    suspend fun setPlaylistRowPosition(
+        rowId: Int,
+        position: Int,
+    )
+
+    /**
+     * Puts a playlist in the order of [rowIds], all or nothing.
+     *
+     * @return false when these are not exactly its rows by now, or it is linked to YouTube, where songs move one at a time.
+     */
+    @Transaction
+    suspend fun setPlaylistOrder(
+        playlistId: Long,
+        rowIds: List<Int>,
+    ): Boolean {
+        val playlist = getLocalPlaylist(playlistId) ?: return false
+        if (playlist.syncState != LocalPlaylistEntity.YouTubeSyncState.NotSynced) return false
+        if (getAllPlaylistPairSongByPosition(playlistId).map { it.id }.sorted() != rowIds.sorted()) return false
+        rowIds.forEachIndexed { position, rowId -> setPlaylistRowPosition(rowId, position) }
+        return true
+    }
 
     @Query(
         "UPDATE pair_song_local_playlist SET position = position + 1 WHERE playlistId = :playlistId AND position >= :from AND position < :to",
@@ -1141,12 +1328,9 @@ interface DatabaseDao {
 
     @Query(
         "SELECT p.* FROM pair_song_local_playlist p JOIN song s ON p.songId = s.videoId WHERE" +
-            " p.playlistId = :playlistId ORDER BY s.title ASC LIMIT 50 OFFSET :offset",
+            " p.playlistId = :playlistId ORDER BY s.title ASC",
     )
-    suspend fun getPlaylistPairSongByTitle(
-        playlistId: Long,
-        offset: Int,
-    ): List<PairSongLocalPlaylist>
+    suspend fun getAllPlaylistPairSongByTitle(playlistId: Long): List<PairSongLocalPlaylist>
 
     @Query(
         "DELETE FROM pair_song_local_playlist WHERE id = :pairId AND playlistId = :playlistId AND songId = :videoId",
@@ -1535,7 +1719,10 @@ interface DatabaseDao {
      * literal "referenced by nothing" reading would wipe out both libraries. `downloadState = 0`
      * also covers a download still in flight, which would otherwise be deleted mid-transfer.
      *
-     * The last five conditions search columns that hold a JSON array rather than an id. Matching the
+     * A song picked for the watch counts as well: the phone sends its title and artist from this row,
+     * and the watch may not have been near since.
+     *
+     * The last six conditions search columns that hold a JSON array rather than an id. Matching the
      * id **with its surrounding quotes** is what makes that safe: ids live in the JSON as `"abc123"`,
      * so the quotes pin the match to a whole token and it cannot land inside a longer id. It is a
      * table scan, but those tables hold tens of rows, not thousands — and it replaces deserialising
@@ -1556,6 +1743,8 @@ interface DatabaseDao {
             "NOT EXISTS (SELECT 1 FROM podcast_table WHERE podcast_table.listEpisodes LIKE " +
             "'%\"' || replace(replace(replace(song.videoId, '\\', '\\\\'), '_', '\\_'), '%', '\\%') || '\"%' ESCAPE '\\') AND " +
             "NOT EXISTS (SELECT 1 FROM queue WHERE queue.listTrack LIKE " +
+            "'%\"' || replace(replace(replace(song.videoId, '\\', '\\\\'), '_', '\\_'), '%', '\\%') || '\"%' ESCAPE '\\') AND " +
+            "NOT EXISTS (SELECT 1 FROM watch_item WHERE watch_item.tracks LIKE " +
             "'%\"' || replace(replace(replace(song.videoId, '\\', '\\\\'), '_', '\\_'), '%', '\\%') || '\"%' ESCAPE '\\')",
     )
     suspend fun getOrphanedSongIds(): List<String>
@@ -1584,6 +1773,8 @@ interface DatabaseDao {
             "NOT EXISTS (SELECT 1 FROM podcast_table WHERE podcast_table.listEpisodes LIKE " +
             "'%\"' || replace(replace(replace(song.videoId, '\\', '\\\\'), '_', '\\_'), '%', '\\%') || '\"%' ESCAPE '\\') AND " +
             "NOT EXISTS (SELECT 1 FROM queue WHERE queue.listTrack LIKE " +
+            "'%\"' || replace(replace(replace(song.videoId, '\\', '\\\\'), '_', '\\_'), '%', '\\%') || '\"%' ESCAPE '\\') AND " +
+            "NOT EXISTS (SELECT 1 FROM watch_item WHERE watch_item.tracks LIKE " +
             "'%\"' || replace(replace(replace(song.videoId, '\\', '\\\\'), '_', '\\_'), '%', '\\%') || '\"%' ESCAPE '\\')",
     )
     suspend fun deleteSongsByIds(videoIds: List<String>): Int

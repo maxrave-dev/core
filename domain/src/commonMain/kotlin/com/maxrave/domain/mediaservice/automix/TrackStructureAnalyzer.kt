@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.domain.mediaservice.automix
 
 import kotlin.math.PI
@@ -26,10 +45,18 @@ import kotlin.math.sqrt
  *   loudness changes from bar to bar.
  * - Sections where the mean of four bars differs from the four before by more than 3 dB, and the
  *   intro and last chorus told apart from the rest by the loudness of the parts between them.
+ * - One even beat grid for the whole track, to mix it on the beat; music played by hand has none.
  * - The last drop's second half: house drops run two halves with a rest between, where the kick and
  *   bass stop for a beat or more; found as beats whose low band sits far under the drop's own.
  */
 object TrackStructureAnalyzer {
+    /** The samples of a track, asked for in order: a desktop reads them off a file rather than hold megabytes of them. */
+    interface Pcm {
+        val size: Int
+
+        operator fun get(index: Int): Short
+    }
+
     const val SAMPLE_RATE = 8_000
     private const val HOP = SAMPLE_RATE / 100
     private const val FPS = SAMPLE_RATE.toDouble() / HOP
@@ -48,12 +75,37 @@ object TrackStructureAnalyzer {
     private const val REST_DB = 10.0
     private const val MIN_HALF_BARS = 4
 
+    // The grid is found on energies of 2 ms: a beat that is 10 ms off is heard.
+    private const val FINE = 16
+    private const val FINE_PER_HOP = HOP / FINE
+    private const val FINE_MS = FINE * 1000.0 / SAMPLE_RATE
+    private const val WHOLE_BPM = 0.06
+    private const val ON_GRID_MS = 30.0
+
+    // Of 18 songs with an even beat the worst had 53 % of its tracked beats on the grid, and a wrong tempo leaves 19 %.
+    private const val MIN_ON_GRID = 0.45
+
+    // Where a wrong grid has 14 %, and an intro without drums still had 31 %.
+    private const val MIN_ON_GRID_AT_AN_END = 0.25
+    private const val STARTS_WITHIN_MS = 80.0
+
+    fun analyze(pcm: ShortArray): TrackStructure? =
+        analyze(
+            object : Pcm {
+                override val size = pcm.size
+
+                override fun get(index: Int) = pcm[index]
+            },
+        )
+
     /** Null when the track has under 30 s of sound or too few beats to find a bar in. */
-    fun analyze(pcm: ShortArray): TrackStructure? {
+    fun analyze(pcm: Pcm): TrackStructure? {
         val frames = pcm.size / HOP
-        val full = DoubleArray(frames)
-        val low = DoubleArray(frames)
-        frameEnergies(pcm, full, low)
+        val fineFull = DoubleArray(frames * FINE_PER_HOP)
+        val fineLow = DoubleArray(frames * FINE_PER_HOP)
+        frameEnergies(pcm, fineFull, fineLow)
+        val full = coarse(fineFull)
+        val low = coarse(fineLow)
         val first = full.indexOfFirst { toDb(it) > SILENCE_DB }
         val last = full.indexOfLast { toDb(it) > SILENCE_DB }
         if (first < 0 || last - first < MIN_SOUND_SECONDS * FPS) return null
@@ -85,8 +137,130 @@ object TrackStructureAnalyzer {
             lastChorusStartMs = lastChorusStart?.let { toMs(barLines[it]) },
             lastChorusEndMs = lastChorusEnd?.let { toMs(barLines[it]) },
             lastDropSecondHalfMs = secondHalf?.let { toMs(it) },
+            grid = steadyGrid(bpm, beats, fineFull, fineLow),
         )
     }
+
+    /** The mean of each hop's fine energies. */
+    private fun coarse(fine: DoubleArray) =
+        DoubleArray(fine.size / FINE_PER_HOP) { f ->
+            var sum = 0.0
+            for (i in f * FINE_PER_HOP until (f + 1) * FINE_PER_HOP) sum += fine[i]
+            sum / FINE_PER_HOP
+        }
+
+    /**
+     * One even beat from the first second to the last, or null when the tracked [beats] do not keep to it. Hi-hats of
+     * songs made on a computer stay within about 3 ms of such a grid all the way through, and only at a whole tempo:
+     * at 128.01 instead of 128 they are 13 ms off by the end.
+     */
+    private fun steadyGrid(
+        bpm: Double,
+        beats: IntArray,
+        fineFull: DoubleArray,
+        fineLow: DoubleArray,
+    ): BeatGrid? {
+        val n = fineFull.size
+        val kicks = rises(fineLow)
+        val all = rises(fineFull)
+        for (i in 0 until n) all[i] = kicks[i] + 0.5 * all[i]
+        // A hit counts for a beat it is up to 6 ms away from.
+        val near =
+            DoubleArray(n) { i ->
+                var top = 0.0
+                for (j in max(0, i - 3)..min(n - 1, i + 3)) top = max(top, all[j])
+                top
+            }
+
+        fun periodOf(tempo: Double) = 60_000 / tempo / FINE_MS
+
+        /** The start of the best grid of [tempo], and how strong the hits on it are. */
+        fun best(
+            tempo: Double,
+            step: Int,
+        ): Pair<Int, Double> {
+            val period = periodOf(tempo)
+            var start = 0
+            var top = -1.0
+            for (phase in 0 until period.toInt() step step) {
+                var sum = 0.0
+                var count = 0
+                var t = phase.toDouble()
+                while (t < n) {
+                    sum += near[t.toInt()]
+                    count++
+                    t += period
+                }
+                if (sum / count > top) {
+                    top = sum / count
+                    start = phase
+                }
+            }
+            return start to top
+        }
+        val whole = bpm.roundToInt().toDouble()
+        val tempo = if (abs(whole - bpm) <= WHOLE_BPM) whole else (-6..6).map { bpm + it * 0.01 }.maxBy { best(it, 2).second }
+        val period = periodOf(tempo)
+
+        // The kicks alone, laid over each other, tell to the 2 ms where the beat is.
+        val loudest = kicks.sortedArray()[(n * 0.99).toInt()]
+        val reach = 25
+        val folded = DoubleArray(2 * reach + 1)
+        val rough = best(tempo, 1).first
+        var t = rough.toDouble()
+        while (t < n - reach) {
+            val at = t.toInt()
+            if (at >= reach) for (k in folded.indices) folded[k] += min(kicks[at - reach + k], loudest)
+            t += period
+        }
+        val beatMs = 60_000 / tempo
+        val firstMs = ((rough + folded.indices.maxBy { folded[it] } - reach) * FINE_MS).mod(beatMs)
+
+        val isOnGrid = beats.map { abs((it * 1000 / FPS - firstMs + beatMs / 2).mod(beatMs) - beatMs / 2) <= ON_GRID_MS }
+        if (isOnGrid.count { it } < beats.size * MIN_ON_GRID) return null
+        // Nor may the tempo be another one where the track begins or ends, which is where it is mixed.
+        val third = beats.size / 3
+        if (listOf(isOnGrid.take(third), isOnGrid.takeLast(third)).any { part -> part.count { it } < third * MIN_ON_GRID_AT_AN_END }) return null
+
+        val count = ((n * FINE_MS - firstMs) / beatMs).toInt() - 1
+        if (count < 4 * SECTION_BARS * 2) return null
+
+        fun fine(beat: Int) = ((firstMs + beat * beatMs) / FINE_MS).toInt()
+        val hits = DoubleArray(4)
+        val jumps = DoubleArray(4)
+        for (phase in 0 until 4) {
+            var bars = 0
+            var previous = Double.NaN
+            for (beat in phase until count step 4) {
+                var hit = 0.0
+                for (i in max(0, fine(beat) - 10)..min(n - 1, fine(beat) + 10)) hit = max(hit, kicks[i])
+                hits[phase] += hit
+                bars++
+                if (beat + 4 > count) continue
+                var sum = 0.0
+                for (i in fine(beat) until fine(beat + 4)) sum += fineFull[i]
+                val level = toDb(sum / (fine(beat + 4) - fine(beat)))
+                if (!previous.isNaN()) jumps[phase] += abs(level - previous)
+                previous = level
+            }
+            hits[phase] /= bars
+        }
+        // As in [downbeats], and a file whose first second is on the beat begins with a bar.
+        val start =
+            when {
+                firstMs <= STARTS_WITHIN_MS -> 0
+                beatMs - firstMs <= STARTS_WITHIN_MS -> 3
+                else -> -1
+            }
+        val mostHits = hits.max().takeIf { it > 0 } ?: 1.0
+        val mostJumps = jumps.max().takeIf { it > 0 } ?: 1.0
+        val bar = (0 until 4).maxBy { hits[it] / mostHits + 0.5 * jumps[it] / mostJumps + if (it == start) 0.25 else 0.0 }
+        return BeatGrid(beatMs, firstMs + bar * beatMs)
+    }
+
+    /** How much louder each 2 ms is than the one 8 ms before, on a log scale. */
+    private fun rises(energy: DoubleArray) =
+        DoubleArray(energy.size) { i -> if (i < 4) 0.0 else max(0.0, ln1p(1000 * energy[i]) - ln1p(1000 * energy[i - 4])) }
 
     /**
      * The frame where the second half of the drop between [from] and [until] starts. A rest is a beat
@@ -127,9 +301,9 @@ object TrackStructureAnalyzer {
 
     private fun toDb(energy: Double): Double = 10 * log10(energy + 1e-12)
 
-    /** Mean square per 10 ms frame, of the signal and of its band below [LOW_BAND_HZ]. */
+    /** Mean square per [FINE] samples, of the signal and of its band below [LOW_BAND_HZ]. */
     private fun frameEnergies(
-        pcm: ShortArray,
+        pcm: Pcm,
         full: DoubleArray,
         low: DoubleArray,
     ) {
@@ -151,7 +325,7 @@ object TrackStructureAnalyzer {
         for (f in full.indices) {
             var sumFull = 0.0
             var sumLow = 0.0
-            for (j in f * HOP until (f + 1) * HOP) {
+            for (j in f * FINE until (f + 1) * FINE) {
                 val x = pcm[j] / 32768.0
                 val y = b0 * x + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2
                 x2 = x1
@@ -165,8 +339,8 @@ object TrackStructureAnalyzer {
                 sumFull += x * x
                 sumLow += z * z
             }
-            full[f] = sumFull / HOP
-            low[f] = sumLow / HOP
+            full[f] = sumFull / FINE
+            low[f] = sumLow / FINE
         }
     }
 

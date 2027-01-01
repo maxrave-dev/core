@@ -1,6 +1,26 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.domain.data.model.analytics
 
 import kotlinx.datetime.LocalDate
+import kotlinx.datetime.LocalDateTime
 
 /**
  * Everything the Analytics screen needs about ONE span of time.
@@ -33,6 +53,9 @@ data class AnalyticsPeriodStats(
     val longestSessionSeconds: Long = 0,
     /** The day the longest session started on. */
     val longestSessionDay: LocalDate? = null,
+    /** What names the longest session, to open it: see [ListeningSession.firstPlay]. */
+    val longestSessionFirstPlay: LocalDateTime? = null,
+    val longestSessionLastPlay: LocalDateTime? = null,
 ) {
     /** Plays per day over the days that had any, not over the calendar span. */
     val playsPerActiveDay: Int

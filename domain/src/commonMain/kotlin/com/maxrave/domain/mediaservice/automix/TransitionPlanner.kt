@@ -1,4 +1,26 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.domain.mediaservice.automix
+
+import kotlin.math.abs
+import kotlin.math.roundToLong
 
 /**
  * Where an AutoMix fade happens, in each track's own milliseconds: the outgoing track's window and
@@ -16,6 +38,8 @@ data class TransitionPlan(
     val durationMs: Long,
     /** Where the incoming track starts playing. */
     val incomingStartMs: Long,
+    /** Null when the two are not mixed on the beat: too far apart in tempo, or one of them keeps no even beat. */
+    val beatMatch: BeatMatch? = null,
 ) {
     /**
      * The same plan for a blend that starts with the outgoing track already [outgoingPositionMs] in:
@@ -26,8 +50,12 @@ data class TransitionPlan(
     fun startingAt(outgoingPositionMs: Long): TransitionPlan? {
         if (outgoingPositionMs < outgoingStartMs - TOLERANCE_MS) return null
         val late = (outgoingPositionMs - outgoingStartMs).coerceAtLeast(0)
-        if (durationMs - late < MIN_DURATION_MS) return null
-        return copy(outgoingStartMs = outgoingStartMs + late, durationMs = durationMs - late, incomingStartMs = incomingStartMs + late)
+        // On the beat the outgoing track is played at the mean of the two tempi.
+        val lost = if (beatMatch != null) (late / ((1 + beatMatch.ratio) / 2)).roundToLong() else late
+        if (durationMs - lost < MIN_DURATION_MS) return null
+        val start = outgoingStartMs + late
+        val incoming = beatMatch?.incomingAt(start.toDouble())?.roundToLong() ?: (incomingStartMs + late)
+        return copy(outgoingStartMs = start, durationMs = durationMs - lost, incomingStartMs = incoming)
     }
 
     private companion object {
@@ -46,6 +74,12 @@ object TransitionPlanner {
     // share of the blend on a smoothstep, then holds.
     private const val RAMP_PORTION = 0.6
 
+    // A tenth is where most people begin to mind a changed tempo (Ishizaki et al., ISMIR 2009, 4.2).
+    private const val MOST_STRETCH = 1.1001
+
+    // Between a measured tempo and one that was looked up.
+    private const val SAME_TEMPO = 0.02
+
     /**
      * The outgoing song is mixed out over its outro, as DJs do: the fade ends where its music ends. It
      * never starts before the second half of the last drop (after the rest that splits it, or its
@@ -56,8 +90,13 @@ object TransitionPlanner {
      * track plays from where the end of its intro lands on the fade's end; from 0 when its intro is
      * shorter than the fade, or not told apart.
      *
+     * Two tracks that keep an even beat close enough to each other are mixed on it, see [BeatMatch]: both then start on
+     * the bar line closest by, or on the next one where that would cut into the drop or lie before the track, and
+     * [outgoingSpeedRatio] is not used.
+     *
      * @param durationMs the length the adapters' tempo/key formula gives this pair, used as is.
      * @param outgoingSpeedRatio the speed the outgoing track ramps to over the fade (1.0 = none).
+     * @param outgoingBpm what the tempo was looked up to be, if it was: a grid that says otherwise is not trusted.
      * @return null when the outgoing song is too short to hold the fade.
      */
     fun plan(
@@ -65,10 +104,22 @@ object TransitionPlanner {
         incoming: TrackStructure,
         durationMs: Long,
         outgoingSpeedRatio: Float,
+        outgoingBpm: Int? = null,
+        incomingBpm: Int? = null,
     ): TransitionPlan? {
+        val from = outgoing.grid?.takeIf { it.agreesWith(outgoingBpm) }
+        val to = incoming.grid?.takeIf { it.agreesWith(incomingBpm) }
+        val ratio = if (from != null && to != null) folded(from.beatMs / to.beatMs) else 0.0
+        // The same from the slower to the faster and back.
+        val isMatched = ratio > 0 && maxOf(ratio, 1 / ratio) <= MOST_STRETCH
         // The outgoing track covers more (or less) of its own timeline than the fade lasts, because
         // its speed ramps: smoothstep over RAMP_PORTION averages half way, then holds the target.
-        val outgoingAdvance = (durationMs * (1 + (outgoingSpeedRatio - 1) * (1 - RAMP_PORTION / 2))).toLong()
+        val outgoingAdvance =
+            if (isMatched) {
+                (durationMs * (1 + ratio) / 2).toLong()
+            } else {
+                (durationMs * (1 + (outgoingSpeedRatio - 1) * (1 - RAMP_PORTION / 2))).toLong()
+            }
         val secondHalf =
             outgoing.lastDropSecondHalfMs
                 ?: outgoing.lastChorusStartMs?.let { dropStart ->
@@ -76,6 +127,22 @@ object TransitionPlanner {
                 }
         val start = maxOf(outgoing.musicEndMs - outgoingAdvance, secondHalf ?: Long.MIN_VALUE)
         if (start <= outgoing.firstSoundMs) return null
+        if (isMatched && from != null && to != null) {
+            var bar = from.barNear(start.toDouble())
+            // The first half of the drop is heard to its end here too.
+            if (secondHalf != null && bar < secondHalf - from.beatMs / 2) bar += from.beatMs * 4
+            // Over the fade the incoming track covers what the outgoing one does, at its own tempo.
+            var entry = to.barNear(incoming.introEndMs?.let { (it - outgoingAdvance / ratio).coerceAtLeast(0.0) } ?: 0.0)
+            if (entry < 0) entry += to.beatMs * 4
+            return TransitionPlan(
+                outgoingStartMs = bar.roundToLong(),
+                outgoingEndMs = bar.roundToLong() + outgoingAdvance,
+                durationMs = durationMs,
+                incomingStartMs = entry.roundToLong(),
+                // Where one has two beats to the other's one, half a beat of the slower one is a beat of the pair.
+                beatMatch = BeatMatch(ratio, bar, entry, minOf(to.beatMs, from.beatMs / ratio)),
+            )
+        }
         return TransitionPlan(
             outgoingStartMs = start,
             outgoingEndMs = start + outgoingAdvance,
@@ -83,4 +150,14 @@ object TransitionPlanner {
             incomingStartMs = incoming.introEndMs?.let { (it - durationMs).coerceAtLeast(0) } ?: 0L,
         )
     }
+
+    private fun BeatGrid.agreesWith(bpm: Int?): Boolean = bpm == null || bpm <= 0 || abs(folded(bpm * beatMs / 60_000) - 1) <= SAME_TEMPO
+
+    /** Twice as fast is the same beat. */
+    private fun folded(ratio: Double): Double =
+        when {
+            ratio > 1.5 -> ratio / 2
+            ratio < 0.67 -> ratio * 2
+            else -> ratio
+        }
 }

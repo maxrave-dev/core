@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.domain.mediaservice.automix
 
 import kotlin.math.PI
@@ -26,8 +45,12 @@ class TrackStructureAnalyzerTest {
     /**
      * [restBeats]: beats where the kick and the chord's bass note (110 Hz) stop, as in the rest that
      * splits a house drop in two; the low band there falls about 16 dB under an ordinary beat.
+     * [swaySeconds]: how far the beat runs ahead and falls behind, as it does when nobody plays to a click.
      */
-    private fun synth(restBeats: Set<Int> = emptySet()): ShortArray {
+    private fun synth(
+        restBeats: Set<Int> = emptySet(),
+        swaySeconds: Double = 0.0,
+    ): ShortArray {
         val musicSeconds = bars * 4 * beatSeconds
         val total = ((leadSeconds * 2 + musicSeconds) * rate).toInt()
         val pcm = ShortArray(total)
@@ -35,8 +58,9 @@ class TrackStructureAnalyzerTest {
         for (i in pcm.indices) {
             val t = i.toDouble() / rate - leadSeconds
             if (t < 0 || t >= musicSeconds) continue
-            val beat = (t / beatSeconds).toInt()
-            val sinceBeat = t - beat * beatSeconds
+            val played = (t + swaySeconds * sin(2 * PI * t / 30)).coerceAtLeast(0.0)
+            val beat = (played / beatSeconds).toInt()
+            val sinceBeat = played - beat * beatSeconds
             val loud = beat / 4 >= quietBars
             val accent = if (beat % 4 == 0) 1.0 else 0.6
             val kick =
@@ -86,6 +110,16 @@ class TrackStructureAnalyzerTest {
         val expected = ((leadSeconds + 96 * beatSeconds) * 1000).toLong()
         val secondHalf = assertNotNull(structure.lastDropSecondHalfMs)
         assertTrue(abs(secondHalf - expected) <= 100, "second half $secondHalf, expected $expected")
+    }
+
+    @Test
+    fun `an even beat gives one grid for the whole track, and music played by hand gives none`() {
+        // The Python mirror reads 120 BPM with a bar line at 6 ms: the first kick comes at 2 s, four beats in.
+        val grid = assertNotNull(assertNotNull(TrackStructureAnalyzer.analyze(synth())).grid)
+        assertEquals(500.0, grid.beatMs, 1e-6)
+        assertTrue(abs(grid.barNear(2_000.0) - 2_000) <= 12, "bar line at ${grid.barNear(2_000.0)}")
+
+        assertNull(assertNotNull(TrackStructureAnalyzer.analyze(synth(swaySeconds = 0.4))).grid)
     }
 
     @Test

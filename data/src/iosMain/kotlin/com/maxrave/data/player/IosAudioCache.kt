@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 @file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlinx.cinterop.BetaInteropApi::class)
 
 package com.maxrave.data.player
@@ -11,6 +30,7 @@ import com.maxrave.data.player.engine.FileByteSource
 import com.maxrave.domain.mediaservice.automix.TrackStructure
 import com.maxrave.domain.mediaservice.automix.TrackStructureAnalyzer
 import com.maxrave.domain.mediaservice.player.BassEnvelope
+import com.maxrave.domain.mediaservice.player.MusicLevels
 import com.maxrave.domain.mediaservice.player.WAVEFORM_BARS_PER_SECOND
 import com.maxrave.logger.Logger
 import kotlinx.cinterop.addressOf
@@ -56,6 +76,7 @@ import kotlin.math.sqrt
 internal class TrackAnalysis(
     val waveform: FloatArray,
     val bass: BassEnvelope,
+    val levels: MusicLevels,
     val structure: TrackStructure?,
     /** Silent stretches long enough to skip, as start/end pairs in ms. */
     val silences: LongArray,
@@ -478,8 +499,12 @@ internal class IosAudioCache(
         for (i in bars.indices) bars[i] = bars[i] / loudest
 
         val bass = BassEnvelope()
+        val levels = MusicLevels()
         val microsPerSample = 1_000_000L / rate
-        for (i in pcm.indices) bass.add(i * microsPerSample, pcm[i] / 32768f, rate)
+        for (i in pcm.indices) {
+            bass.add(i * microsPerSample, pcm[i] / 32768f, rate)
+            levels.add(i * microsPerSample, pcm[i] / 32768f, rate)
+        }
 
         // Silence: 20 ms frames under -40 dBFS, kept when a run lasts long enough to be worth a seek.
         val frame = rate / 50
@@ -506,11 +531,12 @@ internal class IosAudioCache(
 
         val structure =
             try {
-                TrackStructureAnalyzer.analyze(pcm)
+                // Of a longer track only the start is here, which does not tell where it ends.
+                if (pcm.size < MAX_ANALYSIS_SECONDS * rate) TrackStructureAnalyzer.analyze(pcm) else null
             } catch (error: Exception) {
                 null
             }
-        return TrackAnalysis(bars, bass, structure, silences.toLongArray())
+        return TrackAnalysis(bars, bass, levels, structure, silences.toLongArray())
     }
 
     private fun addSilence(

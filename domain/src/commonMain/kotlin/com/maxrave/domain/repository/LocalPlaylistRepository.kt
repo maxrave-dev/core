@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.domain.repository
 
 import androidx.paging.PagingData
@@ -10,7 +29,6 @@ import com.maxrave.domain.data.model.browse.playlist.PlaylistState
 import com.maxrave.domain.utils.FilterState
 import com.maxrave.domain.utils.LocalResource
 import kotlinx.coroutines.flow.Flow
-import kotlinx.datetime.LocalDateTime
 
 interface LocalPlaylistRepository {
     fun getLocalPlaylist(id: Long): Flow<LocalResource<LocalPlaylistEntity?>>
@@ -40,20 +58,26 @@ interface LocalPlaylistRepository {
         rowIds: List<Int>,
     ): Flow<List<PairSongLocalPlaylist>?>
 
-    /** Every row of the playlist, one per copy of a song, in playlist order. */
-    suspend fun getPlaylistRows(playlistId: Long): List<PairSongLocalPlaylist>
-
-    fun getPlaylistPairSongByOffset(
+    /** Every row of the playlist, one per copy of a song, in [filterState]'s order. */
+    suspend fun getPlaylistRows(
         playlistId: Long,
-        offset: Int,
-        filterState: FilterState,
-    ): Flow<List<PairSongLocalPlaylist>?>
+        filterState: FilterState = FilterState.CustomOrder,
+    ): List<PairSongLocalPlaylist>
 
-    fun getPlaylistPairSongByTime(
+    /**
+     * Puts the playlist in the order of [rowIds], every one of its rows once.
+     * @return false when they are not, or the playlist is linked to YouTube, and nothing changed
+     */
+    suspend fun setPlaylistOrder(
         playlistId: Long,
-        filterState: FilterState,
-        localDateTime: LocalDateTime,
-    ): Flow<List<PairSongLocalPlaylist>?>
+        rowIds: List<Int>,
+    ): Boolean
+
+    /** Deletes the playlist only while [title] is its name to the letter; false when it is not, or it is gone. */
+    suspend fun deleteLocalPlaylistNamed(
+        id: Long,
+        title: String,
+    ): Boolean
 
     fun getPlaylistPairOfSong(
         playlistId: Long,

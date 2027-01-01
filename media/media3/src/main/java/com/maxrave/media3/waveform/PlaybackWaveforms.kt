@@ -1,9 +1,29 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.media3.waveform
 
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import com.maxrave.domain.mediaservice.player.BassEnvelope
+import com.maxrave.domain.mediaservice.player.MusicLevels
 import com.maxrave.domain.mediaservice.player.WAVEFORM_BARS_PER_SECOND
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -31,6 +51,7 @@ internal class PlaybackWaveforms(
 
         // The lyrics background's pulse, from the same PCM and under the same lock.
         val bass = BassEnvelope()
+        val levels = MusicLevels()
     }
 
     private val tracks = LinkedHashMap<String, Track>(8, 0.75f, true)
@@ -72,6 +93,13 @@ internal class PlaybackWaveforms(
         mediaId: String,
         positionMs: Long,
     ): Float = tracks[mediaId]?.bass?.pulseAt(positionMs) ?: 0f
+
+    /** See [MusicLevels.at]; null for a track this store has not heard. */
+    @Synchronized
+    fun musicLevels(
+        mediaId: String,
+        positionMs: Long,
+    ): FloatArray? = tracks[mediaId]?.levels?.at(positionMs)
 
     /** Does not change the caller's PCM bytes, position or limit. Zero slots mean not decoded yet. */
     @Synchronized
@@ -121,6 +149,7 @@ internal class PlaybackWaveforms(
                 mono += sample
             }
             track.bass.add(timeUs, (mono / channels).toFloat(), sampleRate)
+            track.levels.add(timeUs, (mono / channels).toFloat(), sampleRate)
             track.sums[bar] += squares / channels
             track.counts[bar]++
             track.lastBar = maxOf(track.lastBar, bar)

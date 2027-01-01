@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.simpmusic.media_jvm.download
 
 import com.maxrave.common.MERGING_DATA_TYPE
@@ -194,19 +213,33 @@ internal class DownloadUtils(
 
     override suspend fun resumeAll() = requeue(PendingDownloadEntity.PAUSED)
 
-    override suspend fun retryFailed() = requeue(PendingDownloadEntity.FAILED)
+    override suspend fun retryFailed(videoIds: Set<String>?) = requeue(PendingDownloadEntity.FAILED, videoIds)
+
+    override suspend fun cancelFailed(videoIds: Set<String>) {
+        songRepository.getPendingDownloads(PendingDownloadEntity.FAILED).filter { it.videoId in videoIds }.forEach { row ->
+            songRepository.clearPendingDownload(row.videoId)
+            // The part it left behind goes, never the file of a song that is downloaded.
+            if (songRepository.getSongById(row.videoId).lastOrNull()?.downloadState != DownloadState.STATE_DOWNLOADED) {
+                File(getDownloadPath()).listFiles()?.filter { it.name.contains(row.videoId) }?.forEach { it.delete() }
+                publishDownloadTask(row.videoId, null)
+            }
+        }
+    }
 
     /**
      * Resume and Retry, one song at a time as a playlist is downloaded. The rows become QUEUED and
      * each leaves as its song starts (downloadTrack clears it), so quitting midway leaves the rest on
      * the list: the next start pauses them again.
      */
-    private suspend fun requeue(reason: Int) {
+    private suspend fun requeue(
+        reason: Int,
+        only: Set<String>? = null,
+    ) {
         val pausesBefore = pauseCount
         // All of it in the downloads' own scope: a screen closed while the rows are written (its scope
         // cancelled) must not leave rows marked QUEUED that nothing hands over any more.
         coroutineScope.launch {
-            val rows = songRepository.getPendingDownloads(reason)
+            val rows = songRepository.getPendingDownloads(reason).filter { only == null || it.videoId in only }
             rows.forEach { songRepository.setPendingDownload(it.videoId, PendingDownloadEntity.QUEUED, it.title, it.thumbnail) }
             rows.forEach { row ->
                 // Pause all came in while this ran (maybe before every row above was written): what it

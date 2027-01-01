@@ -1,10 +1,31 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.domain.repository
 
 import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
 import com.maxrave.domain.data.model.analytics.AnalyticsPeriodStats
+import com.maxrave.domain.data.model.analytics.ListeningSession
 import com.maxrave.domain.data.model.analytics.ListeningYear
 import com.maxrave.domain.data.model.analytics.GenreStats
 import com.maxrave.domain.data.entities.analytics.query.ArtistListening
+import com.maxrave.domain.data.entities.analytics.query.SongPlaySample
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedAlbum
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtist
 import com.maxrave.domain.data.entities.analytics.query.TopPlayedArtistTime
@@ -90,6 +111,21 @@ interface AnalyticsRepository {
         startTimestamp: LocalDateTime,
         endTimestamp: LocalDateTime,
     ): AnalyticsPeriodStats
+
+    /** Every play in the span, from every device, oldest first. */
+    suspend fun getPlays(
+        startTimestamp: LocalDateTime,
+        endTimestamp: LocalDateTime,
+    ): List<SongPlaySample>
+
+    /**
+     * The listening sessions of the span, newest first. Asked for the plays from
+     * [ListeningSession.firstPlay] to [ListeningSession.lastPlay], it answers with that one session.
+     */
+    suspend fun getListeningSessions(
+        startTimestamp: LocalDateTime,
+        endTimestamp: LocalDateTime,
+    ): List<ListeningSession>
 
     /** Plays per day and the milestones of one calendar year, 1 January to 31 December. */
     suspend fun getListeningYear(year: Int): ListeningYear

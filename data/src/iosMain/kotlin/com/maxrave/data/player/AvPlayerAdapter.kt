@@ -1,7 +1,32 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 @file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
 
 package com.maxrave.data.player
 
+import com.maxrave.domain.mediaservice.player.RemoteKind
+import com.maxrave.domain.mediaservice.player.toRemoteMedia
+import com.maxrave.domain.mediaservice.player.RemoteOutputs
+import com.maxrave.domain.mediaservice.player.RemoteRenderer
+import com.maxrave.domain.mediaservice.player.RemoteStatus
+import kotlinx.coroutines.flow.collectLatest
 import com.maxrave.data.io.fileSystem
 import com.maxrave.data.player.dsp.BiquadFilter
 import com.maxrave.data.player.engine.AudioByteSource
@@ -9,14 +34,19 @@ import com.maxrave.data.player.engine.AudioEngineHost
 import com.maxrave.data.player.engine.ENGINE_SAMPLE_RATE
 import com.maxrave.data.player.engine.EngineDeck
 import com.maxrave.data.player.engine.FileByteSource
+import com.maxrave.data.player.engine.HeardLevels
 import com.maxrave.domain.data.player.*
 import com.maxrave.domain.extension.isVideo
 import com.maxrave.data.network.isOnMeteredNetwork
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.manager.NetworkPrefs
+import com.maxrave.domain.mediaservice.automix.BeatLock
 import com.maxrave.domain.mediaservice.automix.TransitionPlan
+import com.maxrave.domain.mediaservice.handler.QueueRules
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
+import com.maxrave.domain.mediaservice.player.QueueEdit
+import com.maxrave.domain.mediaservice.player.QueueState
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.*
@@ -37,6 +67,7 @@ import okio.Path.Companion.toPath
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.time.TimeSource
 import com.maxrave.common.ITAG
 import com.maxrave.common.MERGING_DATA_TYPE
@@ -63,7 +94,8 @@ class AvPlayerAdapter internal constructor(
     private var retryVideoId: String? = null
     private var retryCount = 0
     private val audioSettings = IosAudioSettings()
-    private val engineDecks = listOf(EngineDeck(audioSettings), EngineDeck(audioSettings))
+    private val heardLevels = HeardLevels()
+    private val engineDecks = listOf(EngineDeck(audioSettings, heardLevels), EngineDeck(audioSettings, heardLevels))
     private val host = AudioEngineHost(engineDecks)
     private var deckIndex = 0
     private val currentDeck get() = engineDecks[deckIndex]
@@ -85,9 +117,7 @@ class AvPlayerAdapter internal constructor(
     private val autoMix = IosAutoMix(streams, scope) { id -> cache.analysis(id, downloadedAudio(id))?.structure }
     private val items = mutableListOf<GenericMediaItem>()
     private val order = mutableListOf<Int>()
-    // A Play next track (or one moved right after the current one) keeps the slot after the current
-    // track while later appends land elsewhere, as CrossfadeExoPlayerAdapter's pinnedNextItems does.
-    private val pinnedNextItems = mutableSetOf<GenericMediaItem>()
+    private var crossfadeFrom: GenericMediaItem? = null
     private val listeners = mutableSetOf<MediaPlayerListener>()
     private var index = -1
     private var loadJob: Job? = null
@@ -125,11 +155,22 @@ class AvPlayerAdapter internal constructor(
     private var lastSilenceSeekAt = 0L
     private val analysisAskedAt = mutableMapOf<String, TimeSource.Monotonic.ValueTimeMark>()
 
-    // Cast: while a receiver is connected the queue plays there and the local decks stay idle.
-    private var remoteName: String? = null
-    private val remoteActive get() = remoteName != null
+    // Cast: while a receiver (Google Cast, DLNA, Sonos, FCast) is connected the queue plays there and the
+    // local decks stay idle. Followed from RemoteOutputs.active, the one place that says which one.
+    private var remote: RemoteRenderer? = null
+    private val remoteActive get() = remote != null
     private var remoteEndHandled = false
     private var remoteStatusAt = TimeSource.Monotonic.markNow()
+
+    // The receiver's last confirmed position, or where the track was handed over until it reports one:
+    // a receiver that refuses the track (no AAC stream) hands it back where it was, not at 0.
+    private var remotePositionMs = 0L
+
+    // While a track is being handed over, the receiver's status still describes the one before.
+    private var remoteLoading = false
+
+    // Set while playWhenReady follows Play or Pause pressed on the receiver itself.
+    private var syncingFromRemote = false
 
     init {
         videoPlayer.automaticallyWaitsToMinimizeStalling = true
@@ -161,27 +202,15 @@ class AvPlayerAdapter internal constructor(
         scope.launch { dataStore.crossfadeSkipAlbum.collect { skipCrossfadeInAlbum = it == DataStoreManager.TRUE } }
         scope.launch { dataStore.skipSilent.collect { skipSilenceEnabled = it == DataStoreManager.TRUE } }
         scope.launch {
-            IosCastHub.session.collect { name ->
+            RemoteOutputs.active.collectLatest { renderer ->
                 when {
-                    name != null && remoteName == null -> enterRemote(name)
-                    name == null && remoteName != null -> leaveRemote()
-                }
-            }
-        }
-        scope.launch {
-            IosCastHub.status.collect { status ->
-                if (!remoteActive) return@collect
-                remoteStatusAt = TimeSource.Monotonic.markNow()
-                setState(if (status.buffering) PlayerConstants.STATE_BUFFERING else PlayerConstants.STATE_READY)
-                setLoading(status.buffering)
-                if (status.finished && !remoteEndHandled) {
-                    remoteEndHandled = true
-                    when {
-                        repeatMode == PlayerConstants.REPEAT_MODE_ONE -> remoteLoad(0)
-                        hasNextMediaItem() -> next(PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO)
-                        else -> { playWhenReady = false; setState(PlayerConstants.STATE_ENDED) }
+                    renderer != null && renderer !== remote -> {
+                        if (remote != null) leaveRemote()
+                        enterRemote(renderer)
                     }
+                    renderer == null && remote != null -> leaveRemote()
                 }
+                renderer?.status?.collect { status -> onRemoteStatus(renderer, status) }
             }
         }
         scope.launch {
@@ -370,7 +399,11 @@ class AvPlayerAdapter internal constructor(
     }
     private fun applyPlayback() {
         if (remoteActive) {
-            if (playWhenReady) IosCastHub.remote?.play() else IosCastHub.remote?.pause()
+            // Following what the receiver itself did: nothing to send back.
+            if (syncingFromRemote) return
+            val renderer = remote
+            val play = playWhenReady
+            scope.launch { runCatching { if (play) renderer?.play() else renderer?.pause() } }
             return
         }
         if (playWhenReady) {
@@ -664,25 +697,72 @@ class AvPlayerAdapter internal constructor(
 
     // ---------- Cast ----------
 
-    private fun enterRemote(name: String) {
+    private fun onRemoteStatus(
+        renderer: RemoteRenderer,
+        status: RemoteStatus,
+    ) {
+        if (remote !== renderer || remoteLoading || status.error != null) return
+        if (renderer.kind.isLan && state == PlayerConstants.STATE_ENDED && remoteEndHandled) return
+        remoteStatusAt = TimeSource.Monotonic.markNow()
+        remotePositionMs = status.positionMs
+        // Play or Pause pressed on a LAN receiver becomes the queue's own wish, so the next track
+        // starts the same way. Not on the end report: the queue moves on playing.
+        if (renderer.kind.isLan && !status.buffering && !status.finished && playWhenReady != status.playing) {
+            syncingFromRemote = true
+            playWhenReady = status.playing
+            syncingFromRemote = false
+        }
+        setState(if (status.buffering) PlayerConstants.STATE_BUFFERING else PlayerConstants.STATE_READY)
+        setLoading(status.buffering)
+        if (status.finished && !remoteEndHandled) {
+            remoteEndHandled = true
+            when {
+                repeatMode == PlayerConstants.REPEAT_MODE_ONE -> remoteLoad(0)
+                hasNextMediaItem() -> next(PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+                else -> { playWhenReady = false; setState(PlayerConstants.STATE_ENDED) }
+            }
+        }
+    }
+
+    private fun enterRemote(renderer: RemoteRenderer) {
         val position = currentPosition
         abortCrossfade()
         engineDecks.forEach { it.playing = false }
         host.pause()
         videoPlayer.pause()
-        remoteName = name
-        listeners.toList().forEach { it.onCastStateChanged(GenericCastState(isRemote = true, deviceName = name)) }
+        remote = renderer
+        listeners.toList().forEach { it.onCastStateChanged(GenericCastState(isRemote = true, deviceName = renderer.name)) }
         if (currentMediaItem != null) remoteLoad(position)
     }
 
     private fun leaveRemote() {
+        val handBackPaused = RemoteOutputs.handBackPaused
+        RemoteOutputs.handBackPaused = false
         val position = currentPosition
-        remoteName = null
+        val left = remote
+        val remoteLoadingAtLeave = remoteLoading
+        val resumeLocalOnError = !handBackPaused && left?.resumeLocalOnError == true
+        remote = null
+        remoteLoading = false
         loadJob?.cancel()
         listeners.toList().forEach { it.onCastStateChanged(GenericCastState.NOT_CASTING) }
-        // Back on this device where the receiver was, paused as Android leaves it.
-        playWhenReady = false
-        if (currentMediaItem != null) load(position)
+        // Back on this device where the receiver was: paused after Google Cast, as Android leaves it; a
+        // LAN receiver hands back play or pause as it was.
+        if (handBackPaused || left?.kind == RemoteKind.GOOGLE_CAST) {
+            playWhenReady = false
+        } else if (left != null && left.kind.isLan && !resumeLocalOnError) {
+            // A receiver that failed hands back paused; otherwise as it last reported (paused at the
+            // receiver stays paused), or the app's own wish if it never reported.
+            val status = left.status.value
+            when {
+                status.error != null -> playWhenReady = false
+                !remoteLoadingAtLeave -> playWhenReady = status.playing
+            }
+        }
+        if (currentMediaItem != null) {
+            load(position)
+            if (resumeLocalOnError && !playWhenReady) playWhenReady = true
+        }
     }
 
     /**
@@ -695,10 +775,19 @@ class AvPlayerAdapter internal constructor(
         val request = ++generation
         loadJob?.cancel()
         remoteEndHandled = false
+        remotePositionMs = position
+        remoteStatusAt = TimeSource.Monotonic.markNow()
+        remoteLoading = true
         setState(PlayerConstants.STATE_BUFFERING)
+        val renderer = remote ?: return
         loadJob =
             scope.launch {
                 try {
+                    if (renderer.kind.isLan) {
+                        // A LAN receiver resolves its own AAC stream behind the session's proxy.
+                        renderer.load(media.toRemoteMedia(), position, playWhenReady)
+                        return@launch
+                    }
                     val wantsVideo = watchVideoEnabled && media.isVideo()
                     val audio =
                         if (wantsVideo) {
@@ -714,19 +803,19 @@ class AvPlayerAdapter internal constructor(
                         } ?: error("No stream to cast")
                     if (request != generation) return@launch
                     val contentType = if (url.contains(".m3u8")) "application/x-mpegURL" else "audio/mp4"
-                    IosCastHub.remote?.load(
-                        url = url,
-                        contentType = contentType,
-                        title = media.metadata.title.orEmpty(),
-                        artist = media.metadata.artist.orEmpty(),
-                        artworkUrl = media.metadata.artworkUri,
-                        positionMs = position,
-                        autoplay = playWhenReady,
-                    )
+                    renderer.load(media.toRemoteMedia(url, contentType), position, playWhenReady)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
                     if (request == generation) fail(error.message ?: "Cast failed")
+                } finally {
+                    if (request == generation) {
+                        remoteLoading = false
+                        // A LAN renderer's status now describes the new track. Google Cast's still
+                        // describes the old one until the receiver reports: replaying it would read the
+                        // old track's end as the new one's.
+                        if (remote === renderer && renderer.kind.isLan) onRemoteStatus(renderer, renderer.status.value)
+                    }
                 }
             }
     }
@@ -809,6 +898,7 @@ class AvPlayerAdapter internal constructor(
         speedRatio: Float,
         pitchRatio: Float,
     ) {
+        val media = items.getOrNull(nextIndex) ?: return
         val requestGeneration = generation
         val outgoing = currentDeck
         val incoming = otherDeck
@@ -816,13 +906,16 @@ class AvPlayerAdapter internal constructor(
         // The sleep timer can be set while the next track is getting ready.
         fun stillWanted() = requestGeneration == generation && playWhenReady && !released && !crossfadeHeldBySleepTimer
 
+        // On the beat it counts what the outgoing track hands to the output, which can hold it for a while: what the
+        // incoming one hands over at that moment is heard together with it.
+        fun outgoingMs() = if (plan?.beatMatch != null) outgoing.positionMs(0.0) else currentPosition
+
         fun dropIncoming(giveUp: Boolean) {
             incoming.stop()
             if (giveUp) crossfadeGaveUpGeneration = requestGeneration
         }
         crossfadeJob =
             scope.launch {
-                val media = items.getOrNull(nextIndex) ?: return@launch
                 val source =
                     try {
                         openSource(media, wantsVideo = false)
@@ -843,7 +936,7 @@ class AvPlayerAdapter internal constructor(
                     return@launch
                 }
                 val processor = newEngineProcessor()
-                val firstGuess = plan?.startingAt(currentPosition)?.incomingStartMs ?: 0L
+                val firstGuess = plan?.startingAt(outgoingMs())?.incomingStartMs ?: 0L
                 val loaded =
                     try {
                         withTimeout(READY_TIMEOUT_MS) { incoming.load(source.bytes, media.mediaId, firstGuess, processor) }
@@ -866,7 +959,11 @@ class AvPlayerAdapter internal constructor(
                     dropIncoming(giveUp = false)
                     return@launch
                 }
-                val placed = plan?.startingAt(currentPosition)
+                // On the beat it begins with a bar of the outgoing track, and this can be up to a second early.
+                while (plan?.beatMatch != null && stillWanted() && outgoingMs() < plan.outgoingStartMs) {
+                    delay(((plan.outgoingStartMs - outgoingMs()) / playbackParameters.speed).toLong().coerceAtLeast(5))
+                }
+                val placed = plan?.startingAt(outgoingMs())
                 val placedAt = TimeSource.Monotonic.markNow()
                 if (plan != null && placed == null) {
                     // The window went by while the track got ready; a plain fade near the end takes over.
@@ -895,6 +992,15 @@ class AvPlayerAdapter internal constructor(
                         minOf(durationMs, ((duration - currentPosition) / maxOf(1f, speedRatio)).toLong())
                     }
                 val fadeMs = plannedMs.coerceAtLeast(MIN_FADE_MS)
+                ensureActive()
+                val target = indexOfRow(media.rowId)
+                if (target < 0) {
+                    dropIncoming(giveUp = false)
+                    return@launch
+                }
+                val beatMatch = placed?.beatMatch
+                // On the outgoing track's tempo from its first beat.
+                if (beatMatch != null) incoming.setTempo(beatMatch.incomingSpeed(1f) * playbackParameters.speed, playbackParameters.pitch)
                 val outgoingProcessor = outgoing.processor
                 if (djCrossfadeEnabled) {
                     outgoingProcessor?.djFilterType = BiquadFilter.FilterType.LOW_PASS
@@ -912,27 +1018,46 @@ class AvPlayerAdapter internal constructor(
                 val fadeStart = TimeSource.Monotonic.markNow()
 
                 // Hand over: from here the incoming deck is "current", as Desktop does at the start of a fade.
+                crossfadeFrom = currentMediaItem
                 deckIndex = engineDecks.indexOf(incoming)
                 fadingDeck = outgoing
-                index = nextIndex
-                currentMediaItem?.let { pinnedNextItems.remove(it) }
+                index = target
                 setState(PlayerConstants.STATE_READY)
                 listeners.toList().forEach { it.onCrossfadeStateChanged(true) }
                 listeners.toList().forEach { it.onMediaItemTransition(currentMediaItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_AUTO) }
 
                 // AutoMix: the outgoing track reaches the incoming one's tempo and key over the first part of the fade.
+                // Mixed on the beat, both glide from the one tempo to the other through all of it.
                 val speed = playbackParameters.speed
                 val pitch = playbackParameters.pitch
                 val rampTempo = speedRatio != 1f || pitchRatio != 1f
+                val beatLock = beatMatch?.let(::BeatLock)
+                var askAt = BeatLock.ASKED_AFTER_MS
+                var correction = 1f
                 while (true) {
-                    val progress = (fadeStart.elapsedNow().inWholeMilliseconds.toFloat() / fadeMs).coerceIn(0f, 1f)
-                    if (rampTempo) {
-                        val linear = (progress / IosAutoMix.BPM_RAMP_PORTION).coerceAtMost(1f)
-                        val ramp = linear * linear * (3f - 2f * linear)
+                    val elapsed = fadeStart.elapsedNow().inWholeMilliseconds
+                    val progress = (elapsed.toFloat() / fadeMs).coerceIn(0f, 1f)
+                    val linear = (progress / IosAutoMix.BPM_RAMP_PORTION).coerceAtMost(1f)
+                    val ramp = linear * linear * (3f - 2f * linear)
+                    if (beatMatch != null && beatLock != null) {
+                        if (elapsed >= askAt) {
+                            askAt = elapsed + BEAT_STEP_MS
+                            val latency = host.outputLatencySeconds
+                            correction = beatLock.correction(outgoing.positionMs(latency).toDouble(), incoming.positionMs(latency).toDouble())
+                        }
+                        val outgoingSpeed = beatMatch.outgoingSpeed(progress)
+                        // What the user chooses meanwhile counts for both.
+                        val chosen = playbackParameters
+                        outgoing.setTempo(outgoingSpeed * chosen.speed, autoMix.lerp(1f, pitchRatio, ramp) * chosen.pitch)
+                        incoming.setTempo(beatMatch.incomingSpeed(outgoingSpeed) * correction * chosen.speed, chosen.pitch)
+                    } else if (rampTempo) {
                         outgoing.setTempo(autoMix.lerp(1f, speedRatio, ramp) * speed, autoMix.lerp(1f, pitchRatio, ramp) * pitch)
                     }
                     if (progress >= 1f) break
                     delay(TEMPO_STEP_MS)
+                }
+                beatLock?.let {
+                    Logger.i(TAG, "AutoMix on the beat: x${beatMatch?.ratio}, ${it.firstBehindMs?.roundToInt()} ms late at first, ${it.behindMs.roundToInt()} at the end")
                 }
                 finishCrossfadeNow()
             }
@@ -950,6 +1075,9 @@ class AvPlayerAdapter internal constructor(
             it.djFilterEnabled = false
         }
         applyTempo()
+        val left = crossfadeFrom
+        crossfadeFrom = null
+        settleQueue(left)
         listeners.toList().forEach { it.onCrossfadeStateChanged(false) }
         prefetchNext()
     }
@@ -968,40 +1096,27 @@ class AvPlayerAdapter internal constructor(
         }
     }
 
-    /** Identity order when shuffle is off; a fresh shuffle with the current track first when it is on. */
+    private fun indexOfRow(rowId: Long): Int = items.indexOfFirst { it.rowId == rowId }
+
     private fun rebuildOrder() {
-        pinnedNextItems.clear()
         order.clear()
-        order.addAll(items.indices)
         if (shuffleModeEnabled) {
-            order.shuffle()
-            if (index in order) { order.remove(index); order.add(0, index) }
+            val leading = listOfNotNull(crossfadeFrom, currentMediaItem)
+                .map { indexOfRow(it.rowId) }.filter { it >= 0 }.distinct()
+            order.addAll(QueueRules.shuffledOrder(items, leading))
+        } else {
+            order.addAll(items.indices)
         }
     }
 
-    /**
-     * Puts the item just inserted at playlist index [at] into the play order without reshuffling the
-     * rest. Shuffle off: the order is the playlist. Shuffle on: an append goes to a random slot after
-     * the current track (skipping pinned Play next slots), an insert right after the current track
-     * becomes the next one and is pinned, anything else rebuilds — CrossfadeExoPlayerAdapter's rules.
-     */
-    private fun insertIntoOrder(at: Int, currentBefore: Int, item: GenericMediaItem) {
-        if (!shuffleModeEnabled) { order.clear(); order.addAll(items.indices); return }
-        if (order.size != items.size - 1) { rebuildOrder(); return }
-        for (i in order.indices) if (order[i] >= at) order[i]++
-        val currentPos = order.indexOf(index)
-        when {
-            at == items.lastIndex -> {
-                var firstOpen = currentPos + 1
-                while (firstOpen < order.size && items.getOrNull(order[firstOpen]) in pinnedNextItems) firstOpen++
-                order.add(kotlin.random.Random.nextInt(firstOpen, order.size + 1), at)
-            }
-            currentBefore >= 0 && at == currentBefore + 1 -> {
-                order.add((currentPos + 1).coerceIn(0, order.size), at)
-                pinnedNextItems.add(item)
-            }
-            else -> rebuildOrder()
+    private fun insertIntoOrder(at: Int, item: GenericMediaItem) {
+        if (!shuffleModeEnabled || order.size != items.size - 1 || order.any { it !in 0 until items.lastIndex }) {
+            rebuildOrder()
+            return
         }
+        for (i in order.indices) if (order[i] >= at) order[i]++
+        val rows = order.map { items[it] }
+        order.add(QueueRules.appendSlot(rows, order.indexOf(index), item), at)
     }
 
     /** Takes the removed playlist indices [from, to) out of the order, renumbering the rest in place. */
@@ -1013,19 +1128,100 @@ class AvPlayerAdapter internal constructor(
         if (order.size != items.size) rebuildOrder()
     }
     private fun timeline() { listeners.toList().forEach { it.onTimelineChanged(getCurrentMediaTimeLine(), "playlist_changed") } }
-    private fun select(newIndex: Int, reason: Int, position: Long = 0) {
-        if (newIndex !in items.indices) return
+
+    private fun applyEdit(playRowId: Long? = null, edit: (QueueState) -> QueueEdit?): Boolean {
+        val current = currentMediaItem ?: return false
+        val rows = getCurrentMediaTimeLine()
+        val at = order.indexOf(index)
+        if (at < 0) return false
+        val original = if (shuffleModeEnabled) items.toList() else rows
+        val state = QueueState(rows, at, setOfNotNull(current.rowId, crossfadeFrom?.rowId), original, shuffleModeEnabled)
+        val edited = edit(state) ?: return false
+        val placed = QueueRules.place(original, edited, playRowId ?: current.rowId, state.isShuffled) ?: return false
+
+        items.clear()
+        items.addAll(placed.playlist)
+        order.clear()
+        order.addAll(placed.order)
+        index = placed.current
+        return true
+    }
+
+    override fun editQueue(edit: (QueueState) -> QueueEdit?, onDone: (Boolean) -> Unit) {
+        var answered = false
+        fun apply() {
+            if (!released && fadingDeck == null) abortCrossfade()
+            val edited = !released && applyEdit(edit = edit)
+            answered = true
+            onDone(edited)
+            if (edited) {
+                timeline()
+                prefetchNext()
+            }
+        }
+        if (NSThread.isMainThread) {
+            try {
+                apply()
+            } finally {
+                if (!answered) onDone(false)
+            }
+        } else {
+            scope.launch { apply() }.invokeOnCompletion { if (!answered) onDone(false) }
+        }
+    }
+
+    private fun settleQueue(left: GenericMediaItem? = null): Boolean {
+        if (fadingDeck != null) return false
+        val edited = applyEdit { QueueRules.settle(it.rows, it.current, setOfNotNull(left?.rowId)) }
+        if (edited) timeline()
+        return edited
+    }
+
+    private fun select(newIndex: Int, reason: Int) {
+        val rowId = items.getOrNull(newIndex)?.rowId ?: return
+        jumpTo(rowId, 0, tapped = false, reason = reason)
+    }
+
+    private fun jumpTo(rowId: Long, position: Long, tapped: Boolean, reason: Int = PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_SEEK) {
+        if (indexOfRow(rowId) < 0) return
         abortCrossfade()
-        index = newIndex
-        currentMediaItem?.let { pinnedNextItems.remove(it) }
+        goTo(rowId, position, tapped, reason)
+    }
+
+    private fun goTo(rowId: Long, position: Long, tapped: Boolean, reason: Int) {
+        val target = indexOfRow(rowId)
+        if (target < 0) return
+        val left = currentMediaItem
+        val rewritten = tapped && left?.rowId != rowId
+        if (rewritten) {
+            if (!applyEdit(playRowId = rowId) { QueueRules.play(it.rows, it.current, rowId) }) return
+        } else {
+            index = target
+        }
+        if (tapped) internalPlayWhenReady = true
+        loadJob?.cancel()
+        if (!settleQueue(left) && rewritten) timeline()
         listeners.toList().forEach { it.onMediaItemTransition(currentMediaItem, reason) }
         load(position)
     }
+
     private fun next(reason: Int) {
+        abortCrossfade()
         nextIndexOrNull()?.let { select(it, reason) }
     }
 
     override fun play() = mutate {
+        // On a receiver: Play goes there (applyPlayback); nothing local is prepared. A queue that
+        // ended on the receiver starts its last track over.
+        if (remoteActive) {
+            if (state == PlayerConstants.STATE_ENDED) {
+                playWhenReady = true
+                remoteLoad(0)
+            } else {
+                playWhenReady = true
+            }
+            return@mutate
+        }
         if (state == PlayerConstants.STATE_ENDED && backend != Backend.NONE) {
             // A track parked at its end plays nothing; start it over, as Android and Desktop do.
             pendingSeekPosition = 0
@@ -1036,6 +1232,8 @@ class AvPlayerAdapter internal constructor(
         if (backend == Backend.NONE && loadJob?.isActive != true) prepare()
     }
     override fun pause() {
+        // Paused by the user while something else has the sound, as "Pause" said to Siri is: it stays paused after that.
+        resumeAfterInterruption = false
         playWhenReady = false
         // The sleep timer expects its attenuation to clear only after playback has paused.
         mutate { sleepFadeFactor = 1f }
@@ -1052,7 +1250,8 @@ class AvPlayerAdapter internal constructor(
     }
     override fun seekTo(positionMs: Long) = mutate {
         if (remoteActive) {
-            IosCastHub.remote?.seek(positionMs.coerceAtLeast(0))
+            val renderer = remote
+            scope.launch { runCatching { renderer?.seek(positionMs.coerceAtLeast(0)) } }
             listeners.toList().forEach { it.onSeeked(positionMs.coerceAtLeast(0)) }
             return@mutate
         }
@@ -1067,26 +1266,36 @@ class AvPlayerAdapter internal constructor(
         }
         listeners.toList().forEach { it.onSeeked(position) }
     }
-    override fun seekTo(mediaItemIndex: Int, positionMs: Long) = mutate { select(mediaItemIndex, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_SEEK, positionMs) }
+    override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
+        val rowId = items.getOrNull(mediaItemIndex)?.rowId ?: return
+        mutate { jumpTo(rowId, positionMs, tapped = false) }
+    }
+    override fun playRow(rowId: Long) = mutate { jumpTo(rowId, 0, tapped = true) }
     override fun seekBack() = seekTo((currentPosition - 10_000).coerceAtLeast(0))
     override fun seekForward() = seekTo(if (duration > 0) (currentPosition + 10_000).coerceAtMost(duration) else currentPosition + 10_000)
     override fun seekToNext() = mutate { next(PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_SEEK) }
     override fun seekToPrevious() { if (currentPosition > 3_000) seekTo(0) else seekToPreviousMediaItem() }
     override fun seekToPreviousMediaItem() = mutate {
+        abortCrossfade()
         val target = order.getOrNull(order.indexOf(index) - 1)
             ?: if (repeatMode == PlayerConstants.REPEAT_MODE_ALL) order.lastOrNull() else null
         if (target != null) select(target, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_SEEK) else seekTo(0)
     }
     override fun setMediaItem(mediaItem: GenericMediaItem) = mutate { clearMediaItems(); addMediaItem(mediaItem) }
     override fun addMediaItem(mediaItem: GenericMediaItem) = mutate { addMediaItem(items.size, mediaItem) }
-    override fun addMediaItem(index: Int, mediaItem: GenericMediaItem) = mutate {
+    private fun addMediaItem(at: Int, mediaItem: GenericMediaItem) {
         val wasEmpty = items.isEmpty()
-        val at = index.coerceIn(0, items.size)
-        val currentBefore = this.index
-        items.add(at, mediaItem)
-        if (this.index >= at) this.index++
-        if (this.index < 0) this.index = 0
-        if (wasEmpty) rebuildOrder() else insertIntoOrder(at, currentBefore, mediaItem)
+        // A caller can append the same item twice; those are two distinct queue rows.
+        val row = if (indexOfRow(mediaItem.rowId) < 0) {
+            mediaItem
+        } else {
+            val rowId = kotlin.random.Random.nextLong(1, Long.MAX_VALUE)
+            mediaItem.track?.let { mediaItem.asRow(it, mediaItem.queueSource, rowId) } ?: mediaItem.copy(rowId = rowId)
+        }
+        items.add(at, row)
+        if (index >= at) index++
+        if (index < 0) index = 0
+        if (wasEmpty) rebuildOrder() else insertIntoOrder(at, row)
         timeline()
         if (wasEmpty) listeners.toList().forEach {
             it.onMediaItemTransition(currentMediaItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
@@ -1094,8 +1303,6 @@ class AvPlayerAdapter internal constructor(
     }
     override fun removeMediaItem(index: Int) = mutate {
         if (index !in items.indices) return@mutate
-        // A next track still being prepared for a fade is found by its position, which this moves: it is
-        // dropped, and the next look at the fade prepares it again. A running fade holds no position.
         if (fadingDeck == null) abortCrossfade()
         removeRange(index, index + 1)
     }
@@ -1108,10 +1315,8 @@ class AvPlayerAdapter internal constructor(
     private fun removeRange(fromIndex: Int, toIndex: Int, onRemoved: (List<String>) -> Unit = {}) {
         val oldIndex = index
         val removedCurrent = oldIndex in fromIndex until toIndex
-        val removedItems = items.subList(fromIndex, toIndex).toList()
-        val removed = removedItems.map { it.mediaId }
+        val removed = items.subList(fromIndex, toIndex).map { it.mediaId }
         items.subList(fromIndex, toIndex).clear()
-        pinnedNextItems.removeAll(removedItems.toSet())
         index = when {
             items.isEmpty() -> -1
             oldIndex >= toIndex -> oldIndex - (toIndex - fromIndex)
@@ -1135,16 +1340,10 @@ class AvPlayerAdapter internal constructor(
         }
         rebuildOrder(); timeline()
     }
-    override fun moveShuffledItem(fromShuffledIndex: Int, toShuffledIndex: Int) = mutate {
-        if (!shuffleModeEnabled || fromShuffledIndex !in order.indices || toShuffledIndex !in order.indices) return@mutate
-        order.add(toShuffledIndex, order.removeAt(fromShuffledIndex))
-        items.getOrNull(order[toShuffledIndex])?.let { moved ->
-            if (toShuffledIndex == order.indexOf(index) + 1) pinnedNextItems.add(moved) else pinnedNextItems.remove(moved)
-        }
-        timeline()
-    }
     override fun clearMediaItems() = mutate {
-        stop(); items.clear(); order.clear(); pinnedNextItems.clear(); index = -1; timeline()
+        items.clear(); order.clear(); index = -1
+        stop()
+        timeline()
         listeners.toList().forEach { it.onMediaItemTransition(null, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) }
     }
     override fun replaceMediaItem(index: Int, mediaItem: GenericMediaItem) = mutate {
@@ -1155,7 +1354,7 @@ class AvPlayerAdapter internal constructor(
     override fun getUnshuffledIndex(shuffledIndex: Int): Int = order.getOrElse(shuffledIndex) { -1 }
     override val isPlaying get() =
         when {
-            remoteActive -> IosCastHub.status.value.playing
+            remoteActive -> remote?.status?.value?.playing == true
             backend == Backend.ENGINE ->
                 state == PlayerConstants.STATE_READY && host.running && currentDeck.playing && !currentDeck.starved
             backend == Backend.VIDEO ->
@@ -1166,8 +1365,8 @@ class AvPlayerAdapter internal constructor(
         when {
             remoteActive -> {
                 // The receiver reports its position now and then; carry it forward while it plays.
-                val status = IosCastHub.status.value
-                status.positionMs + if (status.playing) remoteStatusAt.elapsedNow().inWholeMilliseconds else 0L
+                val status = remote?.status?.value ?: RemoteStatus()
+                remotePositionMs + if (status.playing && status.error == null) remoteStatusAt.elapsedNow().inWholeMilliseconds else 0L
             }
             backend == Backend.ENGINE -> currentDeck.positionMs(host.outputLatencySeconds)
             backend == Backend.VIDEO && videoPlayer.currentItem?.status == AVPlayerItemStatusReadyToPlay ->
@@ -1177,7 +1376,7 @@ class AvPlayerAdapter internal constructor(
         }
     override val duration get() =
         when {
-            remoteActive -> IosCastHub.status.value.durationMs
+            remoteActive -> remote?.status?.value?.durationMs ?: 0L
             backend == Backend.ENGINE -> currentDeck.durationMs
             backend == Backend.VIDEO -> videoPlayer.currentItem?.let { secondsToMillis(CMTimeGetSeconds(it.duration)) } ?: 0L
             else -> 0L
@@ -1200,11 +1399,22 @@ class AvPlayerAdapter internal constructor(
     override fun hasNextMediaItem() = index in items.indices && (order.indexOf(index) < order.lastIndex || repeatMode == PlayerConstants.REPEAT_MODE_ALL)
     override fun hasPreviousMediaItem() = order.indexOf(index) > 0 || (items.isNotEmpty() && repeatMode == PlayerConstants.REPEAT_MODE_ALL)
     override var shuffleModeEnabled = false
-        set(value) { mutate { field = value; rebuildOrder(); listeners.toList().forEach { it.onShuffleModeEnabledChanged(value, getCurrentMediaTimeLine()) } } }
+        set(value) {
+            mutate {
+                if (field == value) return@mutate
+                if (fadingDeck == null) abortCrossfade()
+                field = value
+                rebuildOrder()
+                settleQueue()
+                listeners.toList().forEach { it.onShuffleModeEnabledChanged(value, getCurrentMediaTimeLine()) }
+            }
+        }
     override var repeatMode = PlayerConstants.REPEAT_MODE_OFF
         set(value) { mutate { field = value; listeners.toList().forEach { it.onRepeatModeChanged(value) } } }
-    override var playWhenReady = false
-        set(value) { mutate { field = value; applyPlayback() } }
+    private var internalPlayWhenReady = false
+    override var playWhenReady: Boolean
+        get() = internalPlayWhenReady
+        set(value) { mutate { internalPlayWhenReady = value; applyPlayback() } }
 
     /** Songs: the decks' time-pitch units. Video: AVPlayer's rate (pitch kept by the spectral algorithm), pitch in the tap. */
     override var playbackParameters = GenericPlaybackParameters.DEFAULT
@@ -1240,6 +1450,14 @@ class AvPlayerAdapter internal constructor(
         val analysis = cache.analysisOf(mediaId)
         if (analysis == null) requestAnalysis(mediaId)
         return analysis?.bass?.pulseAt(positionMs) ?: 0f
+    }
+
+    /** What the engine has decoded, or for a track AVPlayer plays its whole file once that is analysed. */
+    override fun musicLevels(mediaId: String, positionMs: Long): FloatArray? {
+        heardLevels.at(mediaId, positionMs)?.let { return it }
+        val analysis = cache.analysisOf(mediaId)
+        if (analysis == null) requestAnalysis(mediaId)
+        return analysis?.levels?.at(positionMs)
     }
 
     override suspend fun loadWaveform(mediaId: String, onProgress: (FloatArray) -> Unit): FloatArray? {
@@ -1323,6 +1541,7 @@ class AvPlayerAdapter internal constructor(
 
         // How often AutoMix moves the outgoing track's speed and key; the time-pitch unit takes any step.
         const val TEMPO_STEP_MS = 50L
+        const val BEAT_STEP_MS = 400L
 
         // A fade starting this much later than planned restarts the incoming track from the moved place.
         const val INCOMING_SLIP_MS = 150L

@@ -1,8 +1,28 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.data.mediaservice
 
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.browse.album.Track
+import com.maxrave.domain.data.model.mediaService.QueueSource
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.utils.YouTubeLikeStatus
 import kotlin.concurrent.Volatile
@@ -90,15 +110,18 @@ internal class DislikedSongs(
         queueSize: Int,
     ): Boolean {
         // YouTube's answer can land after the player moved on, while the row of the track before is still watched.
-        if (player.currentMediaItem?.mediaId?.removePrefix(MERGING_DATA_TYPE.VIDEO) != song.videoId) return false
+        val current = player.currentMediaItem ?: return false
+        if (current.mediaId.removePrefix(MERGING_DATA_TYPE.VIDEO) != song.videoId) return false
         if (song.likeStatus != YouTubeLikeStatus.DISLIKE.name || song.videoId == chosenVideoId) {
             leftInARow = 0
             return false
         }
-        if (!isUnwanted(song) || leftVideoId == song.videoId || leftInARow >= queueSize) return false
+        if (!isUnwanted(song) || leftVideoId == song.videoId) return false
+        val counts = current.queueSource != QueueSource.QUEUED
+        if (counts && leftInARow >= queueSize) return false
         leftVideoId = song.videoId
         if (startedAt.elapsedNow() < UNHEARD) unheardVideoId = song.videoId
-        leftInARow++
+        if (counts) leftInARow++
         return true
     }
 }

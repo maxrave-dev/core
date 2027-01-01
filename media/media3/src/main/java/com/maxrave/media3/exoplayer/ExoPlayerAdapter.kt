@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.media3.exoplayer
 
 import android.annotation.SuppressLint
@@ -86,27 +105,6 @@ class ExoPlayerAdapter(
         exoPlayer.addMediaItem(mediaItem.toMedia3MediaItem())
         if (shuffleModeEnabled) {
             createShuffleOrder()
-        }
-        notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
-    }
-
-    override fun addMediaItem(
-        index: Int,
-        mediaItem: GenericMediaItem,
-    ) {
-        exoPlayer.addMediaItem(index, mediaItem.toMedia3MediaItem())
-        val currentIndexBeforeInsert = currentMediaItemIndex
-        // Update shuffle order if enabled
-        if (shuffleModeEnabled) {
-            // Check if this is "play next" (inserting right after current playing song)
-            if (currentIndexBeforeInsert >= 0 && index == currentIndexBeforeInsert + 1) {
-                // This is "play next" - insert into shuffle order right after current song
-                val currentShufflePos = shuffleIndices.getOrNull(currentIndexBeforeInsert) ?: 0
-                insertIntoShuffleOrder(index, currentShufflePos)
-            } else {
-                // Not "play next" - recreate entire shuffle order
-                createShuffleOrder()
-            }
         }
         notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
     }
@@ -466,45 +464,6 @@ class ExoPlayerAdapter(
         shuffleOrder.clear()
         exoPlayer.shuffleOrder.cloneAndClear()
         Logger.d(TAG, "Cleared shuffle order")
-    }
-
-    /**
-     * Insert item into shuffle order at specific position
-     * Used for "play next" functionality when shuffle is enabled
-     *
-     * @param insertedOriginalIndex The index in the original playlist where item was inserted
-     * @param afterShufflePos The shuffle position after which to insert (typically current song's position)
-     */
-    private fun insertIntoShuffleOrder(
-        insertedOriginalIndex: Int,
-        afterShufflePos: Int,
-    ) {
-        if (mediaItemCount == 0 || insertedOriginalIndex !in 0..<mediaItemCount) {
-            return
-        }
-
-        // Step 1: Adjust all existing shuffle order indices that are >= insertedOriginalIndex
-        // (because we inserted a new item, all indices after it shift up by 1)
-        for (i in shuffleOrder.indices) {
-            if (shuffleOrder[i] >= insertedOriginalIndex) {
-                shuffleOrder[i]++
-            }
-        }
-
-        // Step 2: Insert the new item right after the specified shuffle position
-        val insertPos = (afterShufflePos + 1).coerceIn(0, shuffleOrder.size)
-        shuffleOrder.add(insertPos, insertedOriginalIndex)
-
-        // Step 3: Rebuild the reverse mapping
-        shuffleIndices.clear()
-        shuffleIndices.addAll(List(mediaItemCount) { 0 })
-        shuffleOrder.forEachIndexed { shuffledPos, origIndex ->
-            if (origIndex < shuffleIndices.size) {
-                shuffleIndices[origIndex] = shuffledPos
-            }
-        }
-        exoPlayer.shuffleOrder = BetterShuffleOrder(shuffleOrder.toIntArray())
-        Logger.d(TAG, "Inserted index $insertedOriginalIndex into shuffle at position $insertPos (after shuffle pos $afterShufflePos)")
     }
 
     private fun moveShuffleOrder(

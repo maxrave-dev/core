@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.data.db
 
 import androidx.room.Dao
@@ -14,6 +33,7 @@ import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.entities.analytics.EventArtistEntity
 import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
 import com.maxrave.domain.data.entities.sync.SyncChangeEntity
+import kotlinx.coroutines.flow.Flow
 import kotlinx.datetime.LocalDateTime
 
 /**
@@ -39,6 +59,9 @@ interface SyncDao {
 
     @Query("SELECT * FROM sync_change WHERE serverSeq IS NULL ORDER BY changedAt LIMIT :limit")
     suspend fun pending(limit: Int): List<SyncChangeEntity>
+
+    @Query("SELECT COUNT(*) FROM sync_change WHERE serverSeq IS NULL")
+    fun pendingCount(): Flow<Int>
 
     @Query("SELECT * FROM sync_change WHERE serverSeq IS NULL AND entity = :entity AND entityKey = :entityKey LIMIT 1")
     suspend fun pendingFor(
@@ -329,8 +352,11 @@ interface SyncDao {
         syncId: String,
     )
 
-    /** This device's own plays (deviceId is null on them) from [from] on that carry a syncId. */
-    @Query("SELECT syncId FROM playback_event WHERE timestamp >= :from AND deviceId IS NULL AND syncId IS NOT NULL")
+    /** This device's own plays (deviceId is null on them) and its watch's, from [from] on, that carry a syncId. */
+    @Query(
+        "SELECT syncId FROM playback_event WHERE timestamp >= :from AND syncId IS NOT NULL AND " +
+            "(deviceId IS NULL OR playback_event.deviceId IN (SELECT w.deviceId FROM watch_device w))",
+    )
     suspend fun ownEventSyncIdsSince(from: LocalDateTime): List<String>
 
     @Query("SELECT * FROM playback_event WHERE syncId IN (:syncIds)")

@@ -1,8 +1,28 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.domain.mediaservice.handler
 
 import com.maxrave.domain.data.entities.NewFormatEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.browse.album.Track
+import com.maxrave.domain.data.model.mediaService.QueueSource
 import com.maxrave.domain.data.model.mediaService.SponsorSkipSegments
 import com.maxrave.domain.data.player.GenericCastState
 import com.maxrave.domain.data.player.GenericCommandButton
@@ -65,8 +85,6 @@ interface MediaPlayerHandler {
     fun onSongDisliked(videoId: String)
 
     // Media management
-    fun removeMediaItem(position: Int)
-
     fun addMediaItem(
         mediaItem: GenericMediaItem,
         playWhenReady: Boolean = true,
@@ -83,11 +101,6 @@ interface MediaPlayerHandler {
     // Index of the currently playing item in the current queue data (shuffled or not)
     fun currentOrderIndex(): Int
 
-    suspend fun swap(
-        from: Int,
-        to: Int,
-    )
-
     fun resetCrossfade()
 
     // Queue management
@@ -102,43 +115,49 @@ interface MediaPlayerHandler {
 
     fun getCurrentMediaItem(): GenericMediaItem?
 
-    // Track operations
-    suspend fun moveItemUp(position: Int)
-
-    suspend fun moveItemDown(position: Int)
-
-    /** Moves the queue track at [position] to play right after the current one. */
-    suspend fun moveItemToPlayNext(position: Int)
-
-    fun addFirstMediaItemToIndex(
-        mediaItem: GenericMediaItem?,
-        index: Int,
-    )
-
-    fun reset()
-
-    suspend fun load(
-        downloaded: Int = 0,
-        index: Int? = null,
-    )
-
-    suspend fun loadMoreCatalog(
-        listTrack: ArrayList<Track>,
-        isAddToQueue: Boolean = false,
-    )
-
-    suspend fun updateCatalog(
-        downloaded: Int = 0,
-        index: Int? = null,
+    /**
+     * Adds [tracks] behind what the user queued, or in front with [next]. An empty queue starts playing them.
+     * As [QueueSource.CONTEXT] they go behind the music that plays, as a part of it, and end with it.
+     * Returns whether any tracks went in.
+     */
+    suspend fun addToQueue(
+        tracks: List<Track>,
+        next: Boolean = false,
+        source: QueueSource = QueueSource.QUEUED,
     ): Boolean
 
-    fun addQueueToPlayer()
+    /** False when nothing was removed. [canUndo] controls undo; [all] requires every row to be upcoming and not busy. */
+    suspend fun removeFromQueue(
+        rowIds: Set<Long>,
+        canUndo: Boolean = true,
+        all: Boolean = false,
+    ): Boolean
+
+    /** False when there was nothing to clear. */
+    suspend fun clearQueued(): Boolean
+
+    /** Puts back what the last removal took, as long as the queue is still that one. */
+    fun undoQueueRemoval()
+
+    /** Puts those rows right after the playing one, as songs the user queued. */
+    suspend fun moveQueueRowsUp(rowIds: Set<Long>): Boolean
+
+    /** False when the move was refused. */
+    suspend fun moveQueueRow(
+        rowId: Long,
+        afterRowId: Long,
+    ): Boolean
+
+    /** Another shuffle of what is still to come of the playlist. */
+    fun reshuffleQueue()
+
+    fun playQueueRow(rowId: Long)
+
+    fun reset()
 
     fun loadPlaylistOrAlbum(index: Int? = null)
 
     fun setCurrentSongIndex(index: Int)
-
-    suspend fun playNext(track: Track)
 
     suspend fun <T> loadMediaItem(
         anyTrack: T,
@@ -184,6 +203,14 @@ interface MediaPlayerHandler {
     fun shouldReleaseOnTaskRemoved(): Boolean
 
     fun release()
+}
+
+/** Plays the queue row a screen drew: by its id, or by its place when it has none. */
+fun MediaPlayerHandler.playFromQueue(
+    track: Track,
+    index: Int,
+) {
+    if (track.rowId != 0L) playQueueRow(track.rowId) else playMediaItemInMediaSource(index)
 }
 
 // State classes and enums - these would need to be defined in domain layer
@@ -287,6 +314,8 @@ data class SleepTimerState(
     val timeRemaining: Int,
     val songsLeft: Int = 0,
     val atQueueEnd: Boolean = false,
+    /** Another one for each timer that is set, and 0 while there is none. */
+    val id: Int = 0,
 )
 
 data class QueueData(
@@ -300,7 +329,38 @@ data class QueueData(
         val playlistName: String? = null,
         val playlistType: PlaylistType? = null,
         val continuation: String? = null,
-    )
+        /** Null while none of [listTracks] is the one playing, as for a guest in a Listen Together room. */
+        val playingRowId: Long? = null,
+        val extension: EndlessExtension? = null,
+        /** How many songs the last removal took, while it can still be undone. */
+        val undoCount: Int = 0,
+    ) {
+        val playingIndex: Int
+            get() = playingRowId?.let { id -> listTracks.indexOfFirst { it.rowId == id } } ?: -1
+
+        val playing: Track? get() = listTracks.getOrNull(playingIndex)
+
+        /** What plays after the current song, in play order. */
+        val upcoming: List<Track>
+            get() {
+                val index = playingIndex
+                return if (index < 0) emptyList() else listTracks.subList(index + 1, listTracks.size)
+            }
+
+        /** [listTracks] but for the queued song a fade is still leaving: Previous no longer goes back to it. */
+        val reachable: List<Track>
+            get() {
+                val index = playingIndex
+                if ((0 until index).none { listTracks[it].queueSource == QueueSource.QUEUED }) return listTracks
+                return listTracks.filterIndexed { i, track -> i >= index || track.queueSource != QueueSource.QUEUED }
+            }
+
+        /** A radio or mix of its own, not a list Endless queue carried on. */
+        val isRadio: Boolean get() = playlistId?.isEndlessQueueId() == true && extension == null
+
+        /** More songs keep coming, so there is no end of the queue to wait for. */
+        val neverEnds: Boolean get() = playlistId?.isEndlessQueueId() == true && extension != EndlessExtension.CUT
+    }
 
     enum class StateSource {
         STATE_CREATED,
@@ -308,62 +368,6 @@ data class QueueData(
         STATE_INITIALIZED,
         STATE_ERROR,
     }
-
-    fun addTrackList(tracks: Collection<Track>): QueueData {
-        val temp = this.data.listTracks.toMutableList()
-        temp.addAll(tracks)
-        return this.copy(
-            data =
-                this.data.copy(
-                    listTracks = temp,
-                ),
-        )
-    }
-
-    fun addToIndex(
-        track: Track,
-        index: Int,
-    ): QueueData {
-        val temp = this.data.listTracks.toMutableList()
-        temp.add(index, track)
-        return this.copy(
-            data =
-                this.data.copy(
-                    listTracks = temp,
-                ),
-        )
-    }
-
-    fun removeFirstTrackForPlaylistAndAlbum(): QueueData {
-        val temp = this.data.listTracks.toMutableList()
-        temp.removeAt(0)
-        return this.copy(
-            data =
-                this.data.copy(
-                    listTracks = temp,
-                    firstPlayedTrack = null,
-                ),
-        )
-    }
-
-    fun removeTrackWithIndex(index: Int): QueueData {
-        val temp = this.data.listTracks.toMutableList()
-        temp.removeAt(index)
-        return this.copy(
-            data =
-                this.data.copy(
-                    listTracks = temp,
-                ),
-        )
-    }
-
-    fun setContinuation(continuation: String): QueueData =
-        this.copy(
-            data =
-                this.data.copy(
-                    continuation = continuation,
-                ),
-        )
 
     fun isLocalPlaylist(): Boolean = this.data.playlistType == PlaylistType.LOCAL_PLAYLIST
 
@@ -375,33 +379,11 @@ data class QueueData(
             this.data.playlistType == PlaylistType.ALBUM
 }
 
-/**
- * Why "Add to queue" is unavailable. It appends to the END of the queue, and two kinds of queue never
- * reach one: a radio or mix, which YouTube keeps extending, and any queue while Endless queue is on,
- * which the app keeps extending. Only Play next has somewhere to put a song there.
- */
-enum class AddToQueueBlock {
-    RADIO,
-    ENDLESS_QUEUE,
+/** What Endless queue added to a finite list: running from the first request, cut when switched off. */
+enum class EndlessExtension {
+    RUNNING,
+    CUT,
 }
-
-/**
- * The reason Add to queue is blocked for this queue, or null when it is not.
- *
- * Decided by the id alone, not the type: a mix opened from its playlist page is queued as
- * [PlaylistType.PLAYLIST] and still never ends. [AddToQueueBlock.RADIO] wins when both apply, since
- * turning Endless queue off would not lift the block then.
- *
- * An empty queue is never blocked: nothing is playing yet, and Add to queue there starts the queue
- * and plays it (#2596).
- */
-fun QueueData?.addToQueueBlock(endlessQueue: Boolean): AddToQueueBlock? =
-    when {
-        this == null || data.listTracks.isEmpty() -> null
-        this?.data?.playlistId?.isEndlessQueueId() == true -> AddToQueueBlock.RADIO
-        endlessQueue -> AddToQueueBlock.ENDLESS_QUEUE
-        else -> null
-    }
 
 enum class PlaylistType {
     PLAYLIST,

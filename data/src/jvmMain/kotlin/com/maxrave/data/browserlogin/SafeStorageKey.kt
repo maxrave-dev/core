@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.data.browserlogin
 
 import com.maxrave.domain.repository.BrowserLoginException
@@ -13,8 +32,9 @@ import java.util.concurrent.TimeUnit
 
 /** Called only for the browser explicitly selected by the user, never during discovery. */
 internal object SafeStorageKey {
-    fun password(browser: String, macOS: Boolean): ByteArray = try {
-        if (macOS) macPassword(browser) else linuxPassword(browser)
+    /** Without [ask] a key the system would have to ask the user for is refused, and no window of the system comes up. */
+    fun password(browser: String, macOS: Boolean, ask: Boolean): ByteArray = try {
+        if (macOS) macPassword(browser, ask) else linuxPassword(browser, ask)
     } catch (error: BrowserLoginException) {
         throw error
     } catch (_: LinkageError) {
@@ -23,7 +43,7 @@ internal object SafeStorageKey {
         throw BrowserLoginException(BrowserLoginFailure.KEY_UNAVAILABLE)
     }
 
-    private fun macPassword(browser: String): ByteArray {
+    private fun macPassword(browser: String, ask: Boolean): ByteArray {
         val foundation = Native.load(CORE_FOUNDATION, CoreFoundationNative::class.java)
         val security = Native.load(SECURITY, SecurityNative::class.java)
         val constants = NativeLibrary.getInstance(SECURITY)
@@ -41,6 +61,7 @@ internal object SafeStorageKey {
             foundation.CFDictionarySetValue(query, constant("kSecMatchLimit"), constant("kSecMatchLimitOne"))
             val trueValue = NativeLibrary.getInstance(CORE_FOUNDATION).getGlobalVariableAddress("kCFBooleanTrue").getPointer(0)
             foundation.CFDictionarySetValue(query, constant("kSecReturnData"), trueValue)
+            if (!ask) foundation.CFDictionarySetValue(query, constant("kSecUseAuthenticationUI"), constant("kSecUseAuthenticationUIFail"))
             val result = PointerByReference()
             // Direct Security.framework access attributes authorization to this process, not to the
             // security CLI. The displayed identity still needs verification in the packaged app.
@@ -64,10 +85,13 @@ internal object SafeStorageKey {
         }
     }
 
-    private fun linuxPassword(browser: String): ByteArray {
+    private fun linuxPassword(browser: String, ask: Boolean): ByteArray {
+        // shortcut: KWallet cannot be told not to ask, so on KDE a key it holds is only read when the user imports.
+        if (!ask) return secretServicePassword(browser, ask = false)
         val desktop = System.getenv("XDG_CURRENT_DESKTOP").orEmpty()
         val kde = desktop.split(':').any { it.equals("KDE", ignoreCase = true) }
-        val backends = if (kde) listOf(::kwalletPassword, ::secretServicePassword) else listOf(::secretServicePassword, ::kwalletPassword)
+        val secretService = { name: String -> secretServicePassword(name, ask = true) }
+        val backends = if (kde) listOf(::kwalletPassword, secretService) else listOf(secretService, ::kwalletPassword)
         backends.forEach { backend ->
             try {
                 return backend(browser)
@@ -81,7 +105,7 @@ internal object SafeStorageKey {
         throw BrowserLoginException(BrowserLoginFailure.KEY_UNAVAILABLE)
     }
 
-    private fun secretServicePassword(browser: String): ByteArray {
+    private fun secretServicePassword(browser: String, ask: Boolean): ByteArray {
         val secret = Native.load("secret-1", SecretNative::class.java)
         val glib = Native.load("glib-2.0", GlibNative::class.java)
         val objects = Native.load("gobject-2.0", GObjectNative::class.java)
@@ -115,6 +139,7 @@ internal object SafeStorageKey {
             val item = matches.firstOrNull { secret.secret_item_get_locked(it) == 0 } ?: matches.firstOrNull()
                 ?: throw BrowserLoginException(BrowserLoginFailure.KEY_UNAVAILABLE)
             if (secret.secret_item_get_locked(item) != 0) {
+                if (!ask) throw BrowserLoginException(BrowserLoginFailure.ACCESS_DENIED)
                 val selected = glib.g_list_append(null, item)
                 try {
                     if (secret.secret_service_unlock_sync(service, selected, null, null, error) <= 0 || error.value != null) {

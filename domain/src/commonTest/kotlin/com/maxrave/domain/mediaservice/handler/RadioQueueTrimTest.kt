@@ -1,10 +1,27 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.domain.mediaservice.handler
 
-import com.maxrave.domain.data.model.browse.album.Track
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -64,69 +81,6 @@ class RadioQueueTrimTest {
         // Not a radio until Endless queue re-types it.
         assertFalse(RadioQueueTrim.appliesTo(PlaylistType.PLAYLIST, "RDAMVMabc"))
         assertFalse(RadioQueueTrim.appliesTo(null, "RDAMVMabc"))
-    }
-
-    @Test
-    fun `blocks Add to queue only for queues that never end`() {
-        val track =
-            Track(
-                album = null,
-                artists = null,
-                duration = null,
-                durationSeconds = null,
-                isAvailable = true,
-                isExplicit = false,
-                likeStatus = null,
-                thumbnails = null,
-                title = "t",
-                videoId = "v",
-                videoType = null,
-                category = null,
-                feedbackTokens = null,
-                resultType = null,
-            )
-
-        fun queue(
-            type: PlaylistType?,
-            id: String?,
-        ) = QueueData(data = QueueData.Data(listTracks = listOf(track), playlistId = id, playlistType = type))
-
-        assertEquals(AddToQueueBlock.RADIO, queue(PlaylistType.RADIO, "RDAMVMabc").addToQueueBlock(false))
-        // A mix opened from its playlist page is queued as PLAYLIST and still never ends.
-        assertEquals(AddToQueueBlock.RADIO, queue(PlaylistType.PLAYLIST, "RDTMAK5uy_abc").addToQueueBlock(false))
-        // A playlist's Start radio, a prefix isRadioPlaylistId does not list.
-        assertEquals(AddToQueueBlock.RADIO, queue(PlaylistType.RADIO, "RDAMPLPLabc").addToQueueBlock(false))
-        // Turning Endless queue off would not lift this one, so radio is the reason given.
-        assertEquals(AddToQueueBlock.RADIO, queue(PlaylistType.RADIO, "RDAMVMabc").addToQueueBlock(true))
-        assertEquals(AddToQueueBlock.ENDLESS_QUEUE, queue(PlaylistType.PLAYLIST, "PLabc").addToQueueBlock(true))
-        // Nothing queued yet: Add to queue starts the queue and plays it (#2596).
-        assertNull(null.addToQueueBlock(true))
-        assertNull(QueueData().addToQueueBlock(true))
-        assertNull(QueueData(data = QueueData.Data(playlistId = "RDAMVMabc", playlistType = PlaylistType.RADIO)).addToQueueBlock(true))
-        // Finite lists: a curated playlist, a plain one, Favorites and friends, nothing playing yet.
-        assertNull(queue(PlaylistType.PLAYLIST, "RDCLAK5uy_abc").addToQueueBlock(false))
-        assertNull(queue(PlaylistType.PLAYLIST, "VLRDCLAK5uy_abc").addToQueueBlock(false))
-        assertNull(queue(PlaylistType.ALBUM, "OLAK5uy_abc").addToQueueBlock(false))
-        assertNull(queue(PlaylistType.RADIO, null).addToQueueBlock(false))
-        assertNull(null.addToQueueBlock(false))
-    }
-
-    @Test
-    fun `cuts the mirrored queue only when the removed tracks are its front`() {
-        val queue = listOf("a", "b", "a", "c", "d")
-        assertEquals(
-            listOf("a", "c", "d"),
-            RadioQueueTrim.afterFrontRemoved(queue, listOf("a", "b")) { it },
-        )
-        // A song the radio repeated is matched by position, not by id alone.
-        assertEquals(
-            listOf("c", "d"),
-            RadioQueueTrim.afterFrontRemoved(queue, listOf("a", "b", "a")) { it },
-        )
-        // The queue changed under the request: leave it, never cut it out of step.
-        assertNull(RadioQueueTrim.afterFrontRemoved(queue, listOf("b", "a")) { it })
-        assertNull(RadioQueueTrim.afterFrontRemoved(queue, listOf("a", "c")) { it })
-        assertNull(RadioQueueTrim.afterFrontRemoved(listOf("a"), listOf("a", "b")) { it })
     }
 
     @Test

@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package org.simpmusic.aiservice
 
 import com.aallam.openai.api.chat.ChatCompletion
@@ -9,12 +28,15 @@ import com.aallam.openai.api.model.ModelId
 import com.aallam.openai.client.OpenAI
 import com.aallam.openai.client.OpenAIConfig
 import com.aallam.openai.client.OpenAIHost
+import com.maxrave.domain.data.model.agent.AgentFailure
+import com.maxrave.domain.data.model.agent.AgentProblem
 import com.maxrave.domain.data.model.metadata.Line
 import com.maxrave.domain.data.model.metadata.Lyrics
 import com.maxrave.domain.data.model.taste.TasteException
 import com.maxrave.domain.data.model.taste.TasteInput
 import com.maxrave.domain.data.model.taste.TasteReading
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.manager.OnDeviceAi
 import com.maxrave.ktorext.getEngine
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.api.Send
@@ -22,9 +44,14 @@ import io.ktor.client.plugins.api.createClientPlugin
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.parameter
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
@@ -40,6 +67,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.minutes
 
 class AiService(
@@ -48,6 +76,8 @@ class AiService(
     private val customModelId: String? = null,
     private val customBaseUrl: String? = null,
     private val customHeaders: Map<String, String>? = null,
+    /** For [chat]. It outlives this service, which is made anew with every change of the settings. */
+    private val chatClient: Lazy<HttpClient>,
 ) {
     private val json =
         Json {
@@ -93,7 +123,7 @@ class AiService(
             ModelId(customModelId)
         } else {
             when (aiHost) {
-                AIHost.GEMINI -> ModelId("gemini-2.0-flash")
+                AIHost.GEMINI -> ModelId("gemini-3.6-flash")
                 AIHost.OPENAI, AIHost.CUSTOM_OPENAI -> ModelId("gpt-4o")
                 AIHost.KILO -> ModelId(DataStoreManager.AI_KILO_MODEL)
                 else -> throw TasteException(TasteException.Kind.NOT_CONFIGURED, message = "No model ID set for ${aiHost.name}")
@@ -110,6 +140,7 @@ class AiService(
     suspend fun listModels(): List<String> =
         when (aiHost) {
             AIHost.ANTHROPIC -> anthropicModels()
+            AIHost.APPLE -> emptyList()
             else -> openAI.models().map { if (aiHost == AIHost.GEMINI) it.id.id.removePrefix("models/") else it.id.id }
         }.distinct().sorted()
 
@@ -148,6 +179,7 @@ class AiService(
      * prompt asks for a bare JSON object instead, and [parseTasteReading] reads it leniently.
      */
     suspend fun describeTaste(input: TasteInput): TasteReading {
+        if (aiHost == AIHost.APPLE) return readTaste(askDevice(TASTE_SYSTEM_PROMPT, input.toPromptData()))
         val request =
             chatCompletionRequest {
                 this.model = this@AiService.model
@@ -170,8 +202,80 @@ class AiService(
                 ?.message
                 ?.content
                 ?: throw TasteException(TasteException.Kind.TEMPORARY, message = "Empty response from AI")
-        return parseTasteReading(raw)
+        return readTaste(raw)
+    }
+
+    private fun readTaste(raw: String): TasteReading =
+        parseTasteReading(raw)
             ?: throw TasteException(TasteException.Kind.TEMPORARY, message = "Unreadable response from AI")
+
+    /** The words with which the model of the device answers [prompt], in JSON as the prompt has to say. */
+    private suspend fun askDevice(
+        system: String,
+        prompt: String,
+    ): String {
+        val messages =
+            listOf("system" to system, "user" to prompt).map { (role, content) ->
+                buildJsonObject {
+                    put("role", role)
+                    put("content", content)
+                }
+            }
+        return (askDevice(messages, isJson = true)["content"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+    }
+
+    private suspend fun askDevice(
+        messages: List<JsonObject>,
+        tools: List<JsonObject> = emptyList(),
+        isJson: Boolean = false,
+    ): JsonObject {
+        val model = OnDeviceAi.model ?: throw AgentFailure(AgentProblem.NOT_CONFIGURED)
+        val answer = withTimeoutOrNull(ON_DEVICE_TIMEOUT) { model.answer(onDeviceRequest(messages, tools, isJson)) }
+        return parseOnDeviceAnswer(answer ?: throw AgentFailure(AgentProblem.FAILED))
+    }
+
+    /**
+     * The model's next message in a conversation with [tools], raw as it came.
+     *
+     * Not through the library: its ToolCall keeps an id and a function, and drops whatever else a provider puts there.
+     * Gemini 3 and later refuse the next request without the signature they gave with a call, and others send their
+     * reasoning along in fields of their own. So the caller puts this very object into [messages] of the next request.
+     */
+    suspend fun chat(
+        messages: List<JsonObject>,
+        tools: List<JsonObject>,
+    ): JsonObject {
+        if (aiHost == AIHost.APPLE) return askDevice(messages, tools)
+        val host = aiHost.presetHost ?: OpenAIHost(baseUrl = customBaseUrl ?: "https://api.openai.com/v1/")
+        val body =
+            buildJsonObject {
+                put("model", model.id)
+                put("messages", JsonArray(messages))
+                if (tools.isNotEmpty()) put("tools", JsonArray(tools))
+            }
+        val response =
+            try {
+                chatClient.value.post(host.baseUrl.trimEnd('/') + "/chat/completions") {
+                    host.queryParams.forEach { (name, value) -> parameter(name, value) }
+                    if (apiKey.isNotEmpty()) header(HttpHeaders.Authorization, "Bearer $apiKey")
+                    if (aiHost.presetHost == null) customHeaders?.forEach { (name, value) -> header(name, value) }
+                    contentType(ContentType.Application.Json)
+                    setBody(body.toString())
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                throw AgentFailure(AgentProblem.NO_CONNECTION, cause = error)
+            }
+        val text =
+            try {
+                response.bodyAsText()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                throw AgentFailure(AgentProblem.NO_CONNECTION, cause = error)
+            }
+        return parseChatAnswer(response.status.value, text)
     }
 
     suspend fun translateLyrics(
@@ -193,52 +297,9 @@ class AiService(
             throw IllegalStateException("No translatable lyrics lines found")
         }
 
-        val inputJson = json.encodeToString(MapSerializer(String.serializer(), String.serializer()), indexToWords)
-
-        val request =
-            chatCompletionRequest {
-                this.model = this@AiService.model
-                responseFormat = translationFormat
-                messages {
-                    system {
-                        content =
-                            "You are a song lyrics translation assistant.\n" +
-                            "\n" +
-                            "TASK:\n" +
-                            "- You will receive a JSON object where keys are line indices and values are lyrics text.\n" +
-                            "- FIRST, detect the dominant language of the input lyrics.\n" +
-                            "- If the detected language is the SAME as the target language code, return an EMPTY \"translations\" object. Do NOT translate. Do NOT paraphrase.\n" +
-                            "- Otherwise, translate ONLY the values to the target language.\n" +
-                            "- When translating: keep ALL keys exactly the same, output MUST have the EXACT same number of entries as the input, do NOT merge/split/add/remove any entries, and preserve the song's meaning, tone, and emotion.\n" +
-                            "\n" +
-                            "OUTPUT:\n" +
-                            translationOutputInstructions
-                    }
-                    user {
-                        content {
-                            text("Target language: $targetLanguage")
-                        }
-                        content {
-                            text("Input lyrics: $inputJson")
-                        }
-                    }
-                }
-            }
-        val completion: ChatCompletion = openAI.chatCompletion(request)
-        val jsonContent =
-            completion.choices
-                .firstOrNull()
-                ?.message
-                ?.content ?: throw IllegalStateException("No response from AI")
-        val jsonData =
-            Regex(
-                "```json\\s*([\\s\\S]*?)```",
-            ).find(jsonContent)
-                ?.groups
-                ?.firstOrNull()
-                ?.value ?: jsonContent
-        val cleanedJson = jsonData.replace("```json", "").replace("```", "")
-        val translatedMap = parseTranslations(cleanedJson)
+        // The model of the device holds a few thousand tokens at a time, what it answers included.
+        val parts = if (aiHost == AIHost.APPLE) indexToWords.inParts(ON_DEVICE_LETTERS) else listOf(indexToWords)
+        val translatedMap = parts.fold(emptyMap<String, String>()) { done, part -> done + translate(part, targetLanguage) }
         if (translatedMap.isEmpty()) {
             throw IllegalStateException(
                 "Input lyrics are already in the target language ($targetLanguage). Translation aborted.",
@@ -273,6 +334,74 @@ class AiService(
         )
     }
 
+    /** The [indexToWords] that are translated, none when they are in the language already. */
+    private suspend fun translate(
+        indexToWords: Map<String, String>,
+        targetLanguage: String,
+    ): Map<String, String> {
+        val inputJson = json.encodeToString(MapSerializer(String.serializer(), String.serializer()), indexToWords)
+
+        val instructions =
+            "You are a song lyrics translation assistant.\n" +
+            "\n" +
+            "TASK:\n" +
+            "- You will receive a JSON object where keys are line indices and values are lyrics text.\n" +
+            "- FIRST, detect the dominant language of the input lyrics.\n" +
+            "- If the detected language is the SAME as the target language code, return an EMPTY \"translations\" object. Do NOT translate. Do NOT paraphrase.\n" +
+            "- Otherwise, translate ONLY the values to the target language.\n" +
+            "- When translating: keep ALL keys exactly the same, output MUST have the EXACT same number of entries as the input, do NOT merge/split/add/remove any entries, and preserve the song's meaning, tone, and emotion.\n" +
+            "\n" +
+            "OUTPUT:\n" +
+            translationOutputInstructions
+        val language = "Target language: $targetLanguage"
+        val input = "Input lyrics: $inputJson"
+        val jsonContent =
+            if (aiHost == AIHost.APPLE) {
+                askDevice(instructions, "$language\n$input")
+            } else {
+                askForTranslation(instructions, language, input)
+            }
+        val jsonData =
+            Regex(
+                "```json\\s*([\\s\\S]*?)```",
+            ).find(jsonContent)
+                ?.groups
+                ?.firstOrNull()
+                ?.value ?: jsonContent
+        val cleanedJson = jsonData.replace("```json", "").replace("```", "")
+        return parseTranslations(cleanedJson)
+    }
+
+    private suspend fun askForTranslation(
+        instructions: String,
+        language: String,
+        input: String,
+    ): String {
+        val request =
+            chatCompletionRequest {
+                this.model = this@AiService.model
+                responseFormat = translationFormat
+                messages {
+                    system {
+                        content = instructions
+                    }
+                    user {
+                        content {
+                            text(language)
+                        }
+                        content {
+                            text(input)
+                        }
+                    }
+                }
+            }
+        val completion: ChatCompletion = openAI.chatCompletion(request)
+        return completion.choices
+            .firstOrNull()
+            ?.message
+            ?.content ?: throw IllegalStateException("No response from AI")
+    }
+
     /**
      * The output format each provider accepts, per its own documentation (checked 2026-11-23), so
      * the reply is always JSON that [parseTranslations] can read. Anthropic's OpenAI layer takes only
@@ -294,7 +423,7 @@ class AiService(
                 }
 
                 AIHost.DEEPSEEK, AIHost.GROQ, AIHost.MISTRAL, AIHost.XAI, AIHost.FIREWORKS,
-                AIHost.CEREBRAS, AIHost.OPENROUTER, AIHost.KILO,
+                AIHost.CEREBRAS, AIHost.OPENROUTER, AIHost.KILO, AIHost.APPLE,
                 -> {
                     ChatResponseFormat.JsonObject
                 }
@@ -357,6 +486,11 @@ class AiService(
         private val REQUEST_TIMEOUT = Timeout(socket = 2.minutes)
 
         private const val ANTHROPIC_VERSION = "2023-06-01"
+
+        private val ON_DEVICE_TIMEOUT = 2.minutes
+
+        /** Of lyrics at a time: in some languages the translation takes a token for every letter. */
+        private const val ON_DEVICE_LETTERS = 1_200
 
         private val translationJsonSchema: JsonObject =
             buildJsonObject {
@@ -435,6 +569,9 @@ enum class AIHost(
 
     /** Works with no key: free models only, 200 requests an hour per IP (kilo.ai/docs/gateway/authentication). */
     KILO(OpenAIHost(baseUrl = "https://ai-gateway.kilo.ai/api/v1/")),
+
+    /** Apple's model on the device itself, no host at all: see [OnDeviceAi]. */
+    APPLE(null),
     ;
 
     companion object {

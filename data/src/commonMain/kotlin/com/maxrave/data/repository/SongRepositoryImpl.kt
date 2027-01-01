@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.data.repository
 
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -8,6 +27,7 @@ import com.maxrave.data.audioanalysis.AudioAnalysisContributor
 import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.data.db.datasource.LocalDataSource
 import com.maxrave.data.extension.getFullDataFromDB
+import com.maxrave.data.librarysync.nowMillis
 import com.maxrave.data.mapping.toListTrack
 import com.maxrave.data.mapping.toYouTubeComment
 import com.maxrave.data.mapping.toYouTubeCommentsPage
@@ -15,6 +35,7 @@ import com.maxrave.data.mapping.toSongItemForDownload
 import com.maxrave.data.mapping.toWatchEndpoint
 import com.maxrave.data.radio.AiArtistFilter
 import com.maxrave.data.radio.withoutBlocked
+import com.maxrave.data.watch.HISTORY_CLEARED_KEY
 import com.maxrave.domain.data.entities.QueueEntity
 import com.maxrave.domain.data.entities.DownloadState
 import com.maxrave.domain.data.entities.SongEntity
@@ -38,6 +59,7 @@ import com.maxrave.domain.utils.YouTubeLikeStatus
 import com.maxrave.domain.utils.isLive
 import com.maxrave.domain.utils.isEndlessQueueId
 import com.maxrave.domain.utils.isRadioQueueId
+import com.maxrave.domain.utils.toTrack
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.kotlinytmusicscraper.models.SongItem
 import com.maxrave.kotlinytmusicscraper.models.WatchEndpoint
@@ -173,6 +195,33 @@ internal class SongRepositoryImpl(
     override suspend fun getPendingDownloads(reason: Int): List<PendingDownloadEntity> =
         withContext(Dispatchers.IO) { localDataSource.getPendingDownloadsByReason(reason) }
 
+    override fun getFailedDownloads(): Flow<List<Track>> =
+        localDataSource
+            .getPendingDownloads()
+            .map { rows -> rows.filter { it.reason == PendingDownloadEntity.FAILED } }
+            .distinctUntilChanged()
+            .map { rows ->
+                val songs = localDataSource.getSongByListVideoIdFull(rows.map { it.videoId }).associateBy { it.videoId }
+                // A song cleared with the listening history has only what its download noted.
+                rows.map { row ->
+                    val song =
+                        songs[row.videoId] ?: SongEntity(
+                            videoId = row.videoId,
+                            duration = "",
+                            durationSeconds = 0,
+                            isAvailable = true,
+                            isExplicit = false,
+                            likeStatus = "",
+                            thumbnails = row.thumbnail,
+                            title = row.title,
+                            videoType = "",
+                            category = null,
+                            resultType = null,
+                        )
+                    song.toTrack()
+                }
+            }.flowOn(Dispatchers.IO)
+
     override suspend fun setPendingDownload(
         videoId: String,
         reason: Int,
@@ -197,6 +246,19 @@ internal class SongRepositoryImpl(
     override suspend fun clearPendingDownloads(reason: Int?) =
         withContext(Dispatchers.IO) {
             if (reason == null) localDataSource.deleteAllPendingDownloads() else localDataSource.deletePendingDownloadsByReason(reason)
+        }
+
+    override suspend fun getMostPlayedLately(count: Int): List<String> =
+        withContext(Dispatchers.IO) {
+            val nowTime = now()
+            val since = LocalDateTime(nowTime.date.minus(SMART_DOWNLOADS_WINDOW_DAYS, DateTimeUnit.DAY), nowTime.time)
+            val top = mutableListOf<String>()
+            for (videoId in rankBySmartDownloadScore(localDataSource.getSongPlaysSince(since), nowTime)) {
+                if (top.size >= count) break
+                val song = localDataSource.getSong(videoId) ?: continue
+                if (MusicVideoType.isAudio(song.videoType) && !song.isLive) top += videoId
+            }
+            top
         }
 
     override suspend fun runSmartDownloads(count: Int): Int =
@@ -304,6 +366,8 @@ internal class SongRepositoryImpl(
     override suspend fun clearHistoryAndOrphanedSongs(): Int =
         withContext(Dispatchers.IO) {
             persistLiveQueueBeforeSweep()
+            // A watch may still hold plays from before, and hands them over when it is next in reach.
+            dataStoreManager.putString(HISTORY_CLEARED_KEY, nowMillis().toString())
             localDataSource.deleteAllPlaybackEvents()
             val artists = localDataSource.deleteUnfollowedArtists()
             val notifications = localDataSource.deleteNotificationsOfUnfollowedArtists()

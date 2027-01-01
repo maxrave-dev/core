@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.media3.carapp
 
 import androidx.car.app.CarContext
@@ -63,6 +82,9 @@ internal class LibraryTabCarScreen(
     private var homeShelves: List<Pair<MediaItem, List<MediaItem>>>? = null
     private var homeLoading = false
 
+    // Pinned playlists, read from the database apart from the Home shelves so they show before YouTube answers
+    private var pinned: List<MediaItem> = emptyList()
+
     // This screen lives for the whole car session — a transient failure must
     // not leave a tab empty forever, so re-selecting a failed tab retries
     private val failedTabs = mutableSetOf<String>()
@@ -77,6 +99,7 @@ internal class LibraryTabCarScreen(
                 }
             },
         )
+        loadPinned()
         loadHomeShelves()
         screenScope.launch {
             handler.nowPlaying.collect { invalidate() }
@@ -96,6 +119,42 @@ internal class LibraryTabCarScreen(
             invalidatePending = false
             invalidate()
         }
+    }
+
+    private fun loadPinned() {
+        screenScope.launch {
+            pinned =
+                try {
+                    browserProvider()
+                        .await()
+                        .getChildren(SimpleMediaSessionCallback.PINNED, 0, Int.MAX_VALUE, null)
+                        .await()
+                        .value
+                        ?.toList()
+                        .orEmpty()
+                        .take(MAX_GRID_ITEMS_PER_SECTION)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Logger.e(TAG, "loadPinned failed: ${e.message}")
+                    emptyList()
+                }
+            invalidate()
+            loadArtworkInto(screenScope, bitmapLoader, pinned, MAX_GRID_ITEMS_PER_SECTION, artwork, TAG) {
+                requestInvalidate()
+            }
+        }
+    }
+
+    private fun pinnedSection(): GridSection? {
+        if (pinned.isEmpty()) return null
+        val section =
+            GridSection
+                .Builder()
+                .setItemSize(GridSection.ITEM_SIZE_EXTRA_LARGE)
+                .setTitle(carContext.getString(R.string.pinned))
+        pinned.forEach { section.addItem(buildGridItem(it)) }
+        return section.build()
     }
 
     private fun loadHomeShelves() {
@@ -183,6 +242,10 @@ internal class LibraryTabCarScreen(
                                     homeShelves = null
                                 }
                             }
+                            if (tabContentId == SimpleMediaSessionCallback.HOME) {
+                                // Pins may have changed in the app since the car connected.
+                                loadPinned()
+                            }
                             activeTabId = tabContentId
                             if (tabContentId == SimpleMediaSessionCallback.HOME) {
                                 loadHomeShelves()
@@ -221,6 +284,16 @@ internal class LibraryTabCarScreen(
     /** Home: each classic shelf becomes a titled grid section. */
     private fun buildHomeSections(): Template {
         val shelves = homeShelves
+        val pinnedSection = pinnedSection()
+        if (shelves == null && pinnedSection != null) {
+            // YouTube has not answered yet; the pinned playlists do not wait for it.
+            return SectionedItemTemplate
+                .Builder()
+                .addAction(searchFab())
+                .addAction(nowPlayingFab())
+                .addSection(pinnedSection)
+                .build()
+        }
         if (shelves == null) {
             return SectionedItemTemplate
                 .Builder()
@@ -229,7 +302,7 @@ internal class LibraryTabCarScreen(
                 .setLoading(true)
                 .build()
         }
-        if (shelves.isEmpty()) {
+        if (shelves.isEmpty() && pinnedSection == null) {
             // SectionedItemTemplate has no empty-state; fall back to a plain list message
             return ListTemplate
                 .Builder()
@@ -243,6 +316,7 @@ internal class LibraryTabCarScreen(
                 .Builder()
                 .addAction(searchFab())
                 .addAction(nowPlayingFab())
+        pinnedSection?.let { builder.addSection(it) }
         shelves.forEach { (shelf, items) ->
             val section =
                 GridSection
@@ -281,7 +355,7 @@ internal class LibraryTabCarScreen(
                 } else {
                     playViaBrowser(carContext, browserProvider(), item, TAG)
                     // This screen is the stack root, so the playback screen goes on top
-                    screenManager.push(NowPlayingCarScreen(carContext))
+                    screenManager.push(NowPlayingCarScreen(carContext, browserProvider))
                 }
             }.build()
     }
@@ -307,7 +381,7 @@ internal class LibraryTabCarScreen(
                     } else {
                         playViaBrowser(carContext, browserProvider(), item, TAG)
                         // This screen is the stack root, so the playback screen goes on top
-                        screenManager.push(NowPlayingCarScreen(carContext))
+                        screenManager.push(NowPlayingCarScreen(carContext, browserProvider))
                     }
                 },
             )
@@ -337,7 +411,7 @@ internal class LibraryTabCarScreen(
         Action
             .Builder(Action.MEDIA_PLAYBACK)
             .setOnClickListener {
-                screenManager.push(NowPlayingCarScreen(carContext))
+                screenManager.push(NowPlayingCarScreen(carContext, browserProvider))
             }.build()
 
     private data class LibraryTab(

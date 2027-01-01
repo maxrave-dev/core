@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.media3.carapp
 
 import android.content.ComponentName
@@ -43,6 +62,8 @@ internal class SimpMusicCarAppService : CarAppService() {
             HostValidator
                 .Builder(applicationContext)
                 .addAllowedHosts(androidx.car.app.R.array.hosts_allowlist_sample)
+                // AARE's official release signing certificate (https://github.com/prototux/AARE#install).
+                .addAllowedHost("net.prototux.aare", "63ef0de1db2c09bb7fb25ce7ea4adc3538af423b885278b59df2889c7f18286f")
                 .build()
         }
 
@@ -74,7 +95,7 @@ internal class SimpMusicCarSession : Session() {
         carContext.getCarService(ScreenManager::class.java).push(
             LibraryTabCarScreen(carContext, ::ensureBrowser),
         )
-        return NowPlayingCarScreen(carContext)
+        return NowPlayingCarScreen(carContext, ::ensureBrowser)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -85,7 +106,7 @@ internal class SimpMusicCarSession : Session() {
             if (screenManager.top !is NowPlayingCarScreen) {
                 // Pop first: the browse stack may already sit at the host's 5-screen cap
                 screenManager.popToRoot()
-                screenManager.push(NowPlayingCarScreen(carContext))
+                screenManager.push(NowPlayingCarScreen(carContext, ::ensureBrowser))
             }
         }
     }

@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.data.repository
 
 import com.maxrave.data.db.datasource.LocalDataSource
@@ -45,6 +64,8 @@ internal class EqualizerRepositoryImpl(
     override val settings: Flow<EqualizerSettings> = curves.settings.flowOn(Dispatchers.IO)
 
     override val presets: Flow<List<EqualizerPresetEntity>> = localDataSource.getEqualizerPresets().flowOn(Dispatchers.IO)
+
+    override suspend fun curveOf(target: String?): EqualizerSettings = withContext(Dispatchers.IO) { curves.stored(target) }
 
     override suspend fun update(
         target: String?,
@@ -115,12 +136,13 @@ internal class EqualizerCurves(
             combine(ownCurve(output.key), shared) { own, all -> (own ?: all).copy(output = output, perOutput = true) }
         }
 
+    suspend fun stored(target: String?): EqualizerSettings = target?.let { ownCurve(it).first() } ?: shared.first()
+
     suspend fun update(
         target: String?,
         change: (EqualizerSettings) -> EqualizerSettings,
     ) = writeLock.withLock {
-        val current = target?.let { ownCurve(it).first() } ?: shared.first()
-        val next = change(current)
+        val next = change(stored(target))
         if (target == null) saveShared(next) else saveOwn(target, next)
     }
 }

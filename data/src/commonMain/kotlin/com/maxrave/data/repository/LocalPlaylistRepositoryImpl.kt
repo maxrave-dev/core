@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 @file:Suppress("ktlint:standard:no-wildcard-imports")
 
 package com.maxrave.data.repository
@@ -12,7 +31,6 @@ import com.maxrave.data.extension.getFullDataFromDB
 import com.maxrave.data.mapping.toListTrack
 import com.maxrave.data.mapping.toTrack
 import com.maxrave.data.paging.LocalPlaylistPagingSource
-import com.maxrave.data.paging.LocalPlaylistTimeBasedPagingSource
 import com.maxrave.data.parser.parseSetVideoId
 import com.maxrave.domain.data.entities.DownloadState
 import com.maxrave.domain.data.entities.LocalPlaylistEntity
@@ -51,7 +69,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
-import kotlinx.datetime.LocalDateTime
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
 import org.koin.mp.KoinPlatform.getKoin
 import com.maxrave.ktorext.network.AppNetwork
@@ -137,68 +154,26 @@ internal class LocalPlaylistRepositoryImpl(
     override fun getTracksPaging(
         id: Long,
         filter: FilterState,
-    ): Flow<PagingData<Pair<SongEntity, PairSongLocalPlaylist>>> {
-        if (filter == FilterState.CustomOrder || filter == FilterState.Title) {
-            return Pager(
-                config = PagingConfig(pageSize = 100, prefetchDistance = 5),
-                pagingSourceFactory = {
-                    LocalPlaylistPagingSource(
-                        playlistId = id,
-                        filter = filter,
-                        localDataSource = localDataSource,
-                    )
-                },
-            ).flow
-        } else {
-            return Pager(
-                config = PagingConfig(pageSize = 100, prefetchDistance = 5),
-                pagingSourceFactory = {
-                    LocalPlaylistTimeBasedPagingSource(
-                        playlistId = id,
-                        filter = filter,
-                        localDataSource = localDataSource,
-                    )
-                },
-            ).flow
-        }
-    }
+    ): Flow<PagingData<Pair<SongEntity, PairSongLocalPlaylist>>> =
+        Pager(
+            config = PagingConfig(pageSize = 100, prefetchDistance = 5),
+            pagingSourceFactory = {
+                LocalPlaylistPagingSource(
+                    readRows = { localDataSource.getPlaylistRows(id, filter) },
+                    readSongs = { localDataSource.getSongByListVideoIdFull(it) },
+                )
+            },
+        ).flow
 
     override suspend fun getFullPlaylistTracks(
         id: Long,
         filterState: FilterState,
-    ): List<SongEntity> {
-        val playlist = localDataSource.getLocalPlaylist(id) ?: return emptyList()
-        Logger.d(TAG, "getFullPlaylistTracks: $playlist")
-        // Older first and newer first are position ASC and DESC (their time only cuts the screen's
-        // pages), so both read the custom order, newer first reversed; title pages by title.
-        val pagedBy = if (filterState == FilterState.Title) FilterState.Title else FilterState.CustomOrder
-        val tracks = mutableListOf<SongEntity>()
-        var currentPage = 0
-        while (true) {
-            val pairs =
-                localDataSource.getPlaylistPairSongByOffset(
-                    playlistId = id,
-                    filterState = pagedBy,
-                    offset = currentPage,
-                )
-            if (pairs.isNullOrEmpty()) {
-                break
-            }
-            val songs =
-                localDataSource
-                    .getSongByListVideoIdFull(
-                        pairs.map { it.songId },
-                    )
-            val idValue = songs.associateBy { it.videoId }
-            val sorted =
-                pairs.mapNotNull {
-                    idValue[it.songId]
-                }
-            tracks.addAll(sorted)
-            currentPage++
+    ): List<SongEntity> =
+        withContext(Dispatchers.IO) {
+            val rows = localDataSource.getPlaylistRows(id, filterState)
+            val songs = localDataSource.getSongByListVideoIdFull(rows.map { it.songId }).associateBy { it.videoId }
+            rows.mapNotNull { songs[it.songId] }
         }
-        return if (filterState == FilterState.NewerFirst) tracks.reversed() else tracks
-    }
 
     override fun insertLocalPlaylist(
         localPlaylist: LocalPlaylistEntity,
@@ -966,32 +941,20 @@ internal class LocalPlaylistRepositoryImpl(
             emit(localDataSource.getPlaylistPairSongByRowIds(playlistId, rowIds).sortedBy { rank[it.id] })
         }.flowOn(Dispatchers.IO)
 
-    override suspend fun getPlaylistRows(playlistId: Long): List<PairSongLocalPlaylist> =
-        withContext(Dispatchers.IO) { localDataSource.getAllPlaylistPairSongByPosition(playlistId) }
-
-    override fun getPlaylistPairSongByOffset(
-        playlistId: Long,
-        offset: Int,
-        filterState: FilterState,
-    ): Flow<List<PairSongLocalPlaylist>?> =
-        flow {
-            emit(localDataSource.getPlaylistPairSongByOffset(playlistId, offset, filterState))
-        }.flowOn(Dispatchers.IO)
-
-    override fun getPlaylistPairSongByTime(
+    override suspend fun getPlaylistRows(
         playlistId: Long,
         filterState: FilterState,
-        localDateTime: LocalDateTime,
-    ): Flow<List<PairSongLocalPlaylist>?> =
-        flow {
-            emit(
-                localDataSource.getPlaylistPairSongByTime(
-                    playlistId,
-                    filterState,
-                    localDateTime,
-                ),
-            )
-        }.flowOn(Dispatchers.IO)
+    ): List<PairSongLocalPlaylist> = withContext(Dispatchers.IO) { localDataSource.getPlaylistRows(playlistId, filterState) }
+
+    override suspend fun setPlaylistOrder(
+        playlistId: Long,
+        rowIds: List<Int>,
+    ): Boolean = withContext(Dispatchers.IO) { localDataSource.setPlaylistOrder(playlistId, rowIds) }
+
+    override suspend fun deleteLocalPlaylistNamed(
+        id: Long,
+        title: String,
+    ): Boolean = withContext(Dispatchers.IO) { localDataSource.deleteLocalPlaylistNamed(id, title) }
 
     override fun getPlaylistPairOfSong(
         playlistId: Long,

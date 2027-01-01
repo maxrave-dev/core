@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.data.repository
 
 import com.maxrave.common.ITAG
@@ -16,6 +35,7 @@ import com.maxrave.domain.extension.isBefore
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.extension.plusSeconds
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.repository.CastStream
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
@@ -38,6 +58,8 @@ import kotlinx.coroutines.flow.update
 internal class StreamRepositoryImpl(
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
+    /** The watch: AAC is what its audio chip can play by itself. */
+    private val aacOnly: Boolean = false,
 ) : StreamRepository {
     /**
      * The quality the links stored in a song's row were resolved for, so a quality changed on the same
@@ -125,6 +147,32 @@ internal class StreamRepositoryImpl(
 
     override fun getExtractSource(videoId: String): String? = youTube.getExtractSource(videoId)
 
+    override suspend fun getCastStream(
+        videoId: String,
+        itag: Int?,
+        preferredAudioLanguage: String?,
+    ): CastStream? {
+        val response =
+            youTube
+                .player(videoId, preferredAudioLanguage = preferredAudioLanguage)
+                .getOrElse {
+                    Logger.w("Stream", "$videoId: cast stream failed: ${it.message}")
+                    return null
+                }.second
+        if (response.videoDetails?.isLive == true) return null
+        val formats = response.streamingData?.adaptiveFormats.orEmpty().filter { it.isAudio && !it.url.isNullOrEmpty() }
+        val wanted = if (itag != null) listOf(itag) else CAST_AAC_ITAGS
+        val format = wanted.firstNotNullOfOrNull { want -> formats.firstOrNull { it.itag == want } } ?: return null
+        Logger.i("Stream", "$videoId: cast stream itag ${format.itag}")
+        return CastStream(
+            url = format.url ?: return null,
+            itag = format.itag,
+            contentLength = format.contentLength,
+            mimeType = format.mimeType.substringBefore(';').ifBlank { "audio/mp4" },
+            durationMs = (response.videoDetails?.lengthSeconds?.toLongOrNull() ?: 0L) * 1000,
+        )
+    }
+
     override suspend fun updateFormat(videoId: String) {
         localDataSource.getNewFormat(videoId)?.let { oldFormat ->
             Logger.d("Stream", "oldFormatExpired: ${oldFormat.expiredTime}")
@@ -174,6 +222,7 @@ internal class StreamRepositoryImpl(
         keepItag: Int?,
     ): Flow<String?> =
         flow {
+            val wantedMimeType = audioMimeType ?: "audio/mp4".takeIf { aacOnly }
             // Playback on mobile data takes the mobile-data quality when one is set (Media quality page).
             val metered = !isDownloading && isOnMeteredNetwork()
             val itag =
@@ -257,10 +306,10 @@ internal class StreamRepositoryImpl(
                     val audioTwinItag = ITAG.highQualityTwinOf(itag)
                     // Only a caller that names a decodable audio type (iOS/AVFoundation) narrows the choice;
                     // with none, Android and Desktop pick exactly as before.
-                    val compatibleAudio = if (audioMimeType == null) formatList else
-                        formatList.filter { it.isAudio && it.mimeType?.startsWith(audioMimeType) == true }
+                    val compatibleAudio = if (wantedMimeType == null) formatList else
+                        formatList.filter { it.isAudio && it.mimeType?.startsWith(wantedMimeType) == true }
                     val audioFormat =
-                        if (audioMimeType == null) {
+                        if (wantedMimeType == null) {
                             formatList.find { it.itag == itag } ?: if (audioTwinItag != null) {
                                 formatList.find { it.itag == audioTwinItag }
                             } else {
@@ -289,7 +338,20 @@ internal class StreamRepositoryImpl(
                         if (format == null) { emit(null); return@onSuccess }
                     }
                     if (format == null) {
-                        format = formatList.lastOrNull { it.url.isNullOrEmpty().not() }
+                        format =
+                            if (isVideo || muxed) {
+                                formatList.lastOrNull { it.url.isNullOrEmpty().not() }
+                            } else {
+                                // Many music videos have no 256 kbps sound: step down to the best there is. A stream with
+                                // sound and picture (HLS among them) only when no sound file is left, and never a
+                                // picture-only one, which is silent as a song (#3168).
+                                formatList.filter { it.isAudio }.maxByOrNull { it.bitrate }
+                                    ?: response.streamingData?.formats?.lastOrNull { it.url.isNullOrEmpty().not() }
+                            }
+                        if (format == null && !isVideo && !muxed) {
+                            emit(null)
+                            return@onSuccess
+                        }
                     }
                     if (muxed) {
                         format = formatList
@@ -539,3 +601,6 @@ internal class StreamRepositoryImpl(
         }
     }
 }
+
+/** AAC renditions every DLNA, Sonos and FCast receiver plays: 256 kbps (Premium), then 128 kbps. */
+private val CAST_AAC_ITAGS = listOf(141, 140)

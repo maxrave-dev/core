@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 @file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlinx.cinterop.UnsafeNumber::class)
 package com.maxrave.data.player
 
@@ -345,7 +364,19 @@ internal class IosDownloads(
 
     override suspend fun resumeAll() = requeue(PendingDownloadEntity.PAUSED)
 
-    override suspend fun retryFailed() = requeue(PendingDownloadEntity.FAILED)
+    override suspend fun retryFailed(videoIds: Set<String>?) = requeue(PendingDownloadEntity.FAILED, videoIds)
+
+    override suspend fun cancelFailed(videoIds: Set<String>) =
+        scope.launch {
+            songs.getPendingDownloads(PendingDownloadEntity.FAILED).filter { it.videoId in videoIds }.forEach { row ->
+                // Audio saved: only the video failed, and the song stays downloaded.
+                if (fileSystem().exists(audioDownloadPath(row.videoId))) {
+                    songs.clearPendingDownload(row.videoId)
+                } else {
+                    removeDownload(row.videoId)
+                }
+            }
+        }.join()
 
     /**
      * Resume and Retry. The rows become QUEUED and each leaves as its song starts (downloadTrack clears
@@ -353,11 +384,11 @@ internal class IosDownloads(
      */
     // In the downloads' own scope, waited for by the caller: a screen closed meanwhile (its scope
     // cancelled) must not leave rows marked QUEUED that nothing hands over any more.
-    private suspend fun requeue(reason: Int) = scope.launch { requeueRows(reason) }.join()
+    private suspend fun requeue(reason: Int, only: Set<String>? = null) = scope.launch { requeueRows(reason, only) }.join()
 
-    private suspend fun requeueRows(reason: Int) = withContext(Dispatchers.Main.immediate) {
+    private suspend fun requeueRows(reason: Int, only: Set<String>?) = withContext(Dispatchers.Main.immediate) {
         val pausesBefore = pauseCount
-        val rows = songs.getPendingDownloads(reason)
+        val rows = songs.getPendingDownloads(reason).filter { only == null || it.videoId in only }
         rows.forEach { songs.setPendingDownload(it.videoId, PendingDownloadEntity.QUEUED, it.title, it.thumbnail) }
         rows.forEach { row ->
             // Pause all came in while this ran (maybe before every row above was written): what it has

@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.simpmusic.media_jvm.mpv
 
 import com.maxrave.logger.Logger
@@ -424,24 +443,31 @@ interface MpvLibrary : Library {
                     //   The specified module could not be found.
                     // Windows has no RTLD_GLOBAL leakage to guard against anyway — DLL exports are
                     // never published process-wide — so the default flags are already correct.
+                    val openOptions =
+                        if (com.sun.jna.Platform.isWindows()) {
+                            emptyMap<String, Any>()
+                        } else {
+                            mapOf<String, Any>(com.sun.jna.Library.OPTION_OPEN_FLAGS to 2)
+                        }
                     val lib =
                         Native.load(
                             name,
                             MpvLibrary::class.java,
-                            if (com.sun.jna.Platform.isWindows()) {
-                                emptyMap<String, Any>()
-                            } else {
-                                mapOf<String, Any>(com.sun.jna.Library.OPTION_OPEN_FLAGS to 2)
-                            },
+                            openOptions,
                         )
                     val version = lib.mpv_client_api_version()
                     // Log the file that was ACTUALLY opened, not just the name we asked for.
                     // On a dev machine with libmpv installed system-wide both a working bundle
                     // and a broken one load fine — the only way to tell them apart is to see
                     // whether this points inside the app or at /usr/lib.
+                    //
+                    // Keep openOptions here: JNA opens the library a second time for this lookup,
+                    // and its default flags would make every symbol of libmpv's closure global.
+                    // A distro's libmpv pulls in libmujs, whose js_malloc then replaces QuickJS's
+                    // own and crashes the process.
                     val resolved =
                         runCatching {
-                            com.sun.jna.NativeLibrary.getInstance(name).file?.absolutePath
+                            com.sun.jna.NativeLibrary.getInstance(name, openOptions).file?.absolutePath
                         }.getOrNull() ?: "<unknown>"
                     Logger.d(
                         TAG,
@@ -684,6 +710,23 @@ internal fun buildEdlUrl(
     listOf(videoUrl, audioUrl).joinToString(separator = ";", prefix = "edl://") { url ->
         "!new_stream;${edlEscape(url)}"
     }
+
+/**
+ * FFmpeg reads all the certificates of the system for every handle that opens an https link, 5 MB of them in small
+ * pieces, also while mpv checks none, as it does by default up to 0.41. A file that holds none keeps it from that. Not
+ * on Windows, which has no such file: a TLS library that insists on reading it would open no link at all.
+ */
+internal fun MpvLibrary.readNoCertificates(ctx: Pointer) {
+    if (com.sun.jna.Platform.isWindows()) return
+    val verify = mpv_get_property_string(ctx, "tls-verify") ?: return
+    val checksNone =
+        try {
+            verify.getString(0, "UTF-8") == "no"
+        } finally {
+            mpv_free(verify)
+        }
+    if (checksNone) mpv_set_property_string(ctx, "tls-ca-file", "/dev/null")
+}
 
 /**
  * Length-prefixed EDL quoting: `%<len>%<value>`.

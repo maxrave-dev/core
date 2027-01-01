@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.data.mediaservice
 
 import com.maxrave.domain.data.entities.SongEntity
@@ -18,18 +37,22 @@ class PlaybackHabitsTest {
     private var state = PlayerConstants.STATE_READY
     private var inRoom = false
     private var currentId = ""
+    private var repeatMode = PlayerConstants.REPEAT_MODE_OFF
+    private var queueSize = 10
 
-    /** Answers only what the two classes under test ask for. */
+    /** Fail if a playback policy asks for player behavior the tests don't model. */
     private val player =
         Proxy.newProxyInstance(
             MediaPlayerInterface::class.java.classLoader,
             arrayOf(MediaPlayerInterface::class.java),
         ) { _, method, _ ->
             when (method.name) {
-                "getPlayWhenReady" -> playing
+                "getPlayWhenReady", "isPlaying" -> playing
                 "getPlaybackState" -> state
                 "getCrossfadeSuppressed" -> inRoom
                 "getCurrentMediaItem" -> GenericMediaItem.EMPTY.copy(mediaId = currentId)
+                "getRepeatMode" -> repeatMode
+                "getMediaItemCount" -> queueSize
                 "play", "pause" -> {
                     calls += method.name
                     playing = method.name == "play"
@@ -152,6 +175,62 @@ class PlaybackHabitsTest {
         mute.onVolume(muted = false)
         mute.onVolume(muted = true)
         assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun restoredTrackDoesNotCountWithoutPlayback() {
+        val heard = HeardTrack(player)
+        playing = false
+        heard.onTick()
+        assertFalse(heard.onTransition("restored", "restored"))
+        assertFalse(heard.onTransition("restored", "next"))
+    }
+
+    @Test
+    fun eachTrackNeedsItsOwnPlaybackTick() {
+        val heard = HeardTrack(player)
+        heard.onTick()
+        assertTrue(heard.onTransition("a", "b"))
+        assertFalse(heard.onTransition("b", "c"))
+        heard.onTick()
+        assertTrue(heard.onTransition("c", "d"))
+    }
+
+    @Test
+    fun reloadingTheSameTrackKeepsTheListen() {
+        val heard = HeardTrack(player)
+        heard.onTick()
+        assertFalse(heard.onTransition("a", "a"))
+        assertTrue(heard.onTransition("a", "b"))
+    }
+
+    @Test
+    fun anotherQueueRowOfTheSameSongStartsASeparateListen() {
+        val heard = HeardTrack(player)
+        heard.onTick()
+        assertTrue(heard.onTransition("a", "a", anotherCopy = true))
+        assertFalse(heard.onTransition("a", "b"))
+    }
+
+    @Test
+    fun repeatOneCountsEachPlayOfTheSameTrack() {
+        repeatMode = PlayerConstants.REPEAT_MODE_ONE
+        val heard = HeardTrack(player)
+        heard.onTick()
+        assertTrue(heard.onTransition("a", "a"))
+        assertFalse(heard.onTransition("a", "a"))
+        heard.onTick()
+        assertTrue(heard.onTransition("a", "a"))
+    }
+
+    @Test
+    fun repeatAllCountsEachPassOnlyWhenTheQueueIsOneTrack() {
+        repeatMode = PlayerConstants.REPEAT_MODE_ALL
+        val heard = HeardTrack(player)
+        heard.onTick()
+        assertFalse(heard.onTransition("a", "a"))
+        queueSize = 1
+        assertTrue(heard.onTransition("a", "a"))
     }
 
     private fun DislikedSongs.started(

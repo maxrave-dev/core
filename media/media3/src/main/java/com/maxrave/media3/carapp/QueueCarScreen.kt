@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.media3.carapp
 
 import androidx.car.app.CarContext
@@ -11,6 +30,7 @@ import androidx.car.app.model.Template
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
+import com.maxrave.domain.mediaservice.handler.playFromQueue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -54,9 +74,9 @@ internal class QueueCarScreen(
         val nowPlayingId = handler.nowPlaying.value?.mediaId
         val maxRows = carContext.listContentLimit()
 
-        val currentIndex = tracks.indexOfFirst { it.videoId == nowPlayingId }.coerceAtLeast(0)
+        val currentIndex = queue?.playingIndex?.takeIf { it >= 0 } ?: tracks.indexOfFirst { it.videoId == nowPlayingId }
         // Window the list around the playing track when the queue exceeds the host row limit
-        val start = if (tracks.size <= maxRows) 0 else minOf(currentIndex, tracks.size - maxRows)
+        val start = if (tracks.size <= maxRows) 0 else minOf(currentIndex.coerceAtLeast(0), tracks.size - maxRows)
         val visibleTracks = tracks.subList(start, minOf(tracks.size, start + maxRows))
 
         val itemListBuilder =
@@ -65,7 +85,7 @@ internal class QueueCarScreen(
                 .setNoItemsMessage("Queue is empty")
         visibleTracks.forEachIndexed { offset, track ->
             val index = start + offset
-            val isPlaying = index == currentIndex && track.videoId == nowPlayingId
+            val isPlaying = index == currentIndex
             itemListBuilder.addItem(
                 Row
                     .Builder()
@@ -78,7 +98,7 @@ internal class QueueCarScreen(
                             addText(artists)
                         }
                     }.setOnClickListener {
-                        handler.playMediaItemInMediaSource(index)
+                        handler.playFromQueue(track, index)
                     }.build(),
             )
         }

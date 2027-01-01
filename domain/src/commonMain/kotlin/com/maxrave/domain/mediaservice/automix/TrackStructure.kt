@@ -1,5 +1,25 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.domain.mediaservice.automix
 
+import kotlin.math.round
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -44,12 +64,14 @@ data class TrackStructure(
      * for a beat or more) that splits the drop in two. Null when no rest is found in the drop.
      */
     val lastDropSecondHalfMs: Long? = null,
+    /** Null when the track keeps no even beat, as music played by hand does. */
+    val grid: BeatGrid? = null,
 ) {
     fun encode(): String = json.encodeToString(serializer(), this)
 
     companion object {
         /** Bump whenever the analysis changes, so results stored by an older build are measured again. */
-        const val VERSION = 4
+        const val VERSION = 5
 
         private val json =
             Json {
@@ -62,6 +84,23 @@ data class TrackStructure(
             runCatching { json.decodeFromString(serializer(), text) }
                 .getOrNull()
                 ?.takeIf { it.version == VERSION }
+    }
+}
+
+/**
+ * The beat of a track as one even grid from its first second to its last, which is how music made on a computer runs. It
+ * also holds where no drum plays, unlike [TrackStructure.downbeatsMs], which wander there.
+ */
+@Serializable
+data class BeatGrid(
+    val beatMs: Double,
+    /** Where a bar starts, close to the start of the track. */
+    val barMs: Double,
+) {
+    /** The bar line closest to [ms]. */
+    fun barNear(ms: Double): Double {
+        val bar = beatMs * 4
+        return barMs + round((ms - barMs) / bar) * bar
     }
 }
 

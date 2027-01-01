@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.data.db
 
 import DatabaseDao
@@ -9,6 +28,7 @@ import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
 import androidx.room.execSQL
 import androidx.room.useWriterConnection
+import com.maxrave.domain.data.entities.AgentMemoryEntity
 import com.maxrave.domain.data.entities.AlbumEntity
 import com.maxrave.domain.data.entities.ArtistEntity
 import com.maxrave.domain.data.entities.ArtistMotionEntity
@@ -17,6 +37,7 @@ import com.maxrave.domain.data.entities.AutoEqEntryEntity
 import com.maxrave.domain.data.entities.AutoEqIndexMetaEntity
 import com.maxrave.domain.data.entities.BlockedArtistEntity
 import com.maxrave.domain.data.entities.BlockedSongEntity
+import com.maxrave.domain.data.entities.CarPinnedPlaylistEntity
 import com.maxrave.domain.data.entities.DeletedLyricsEntity
 import com.maxrave.domain.data.entities.EpisodeEntity
 import com.maxrave.domain.data.entities.EqualizerOutputEntity
@@ -37,7 +58,10 @@ import com.maxrave.domain.data.entities.SearchHistory
 import com.maxrave.domain.data.entities.SetVideoIdEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.entities.SongInfoEntity
+import com.maxrave.domain.data.entities.SpeedDialPinEntity
 import com.maxrave.domain.data.entities.TranslatedLyricsEntity
+import com.maxrave.domain.data.entities.WatchDeviceEntity
+import com.maxrave.domain.data.entities.WatchItemEntity
 import com.maxrave.domain.data.entities.YourYouTubePlaylistList
 import com.maxrave.domain.data.entities.analytics.EventArtistEntity
 import com.maxrave.domain.data.entities.analytics.PlaybackEventEntity
@@ -55,8 +79,10 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         ArtistMotionEntity::class, SyncChangeEntity::class, DeletedLyricsEntity::class,
         BlockedSongEntity::class, BlockedArtistEntity::class, PlaybackPositionEntity::class, RecognizedSongEntity::class,
         EqualizerPresetEntity::class, EqualizerOutputEntity::class, PendingDownloadEntity::class,
+        CarPinnedPlaylistEntity::class, AgentMemoryEntity::class, WatchItemEntity::class, WatchDeviceEntity::class,
+        SpeedDialPinEntity::class,
     ],
-    version = 34,
+    version = 39,
     exportSchema = true,
     autoMigrations = [
         AutoMigration(from = 2, to = 3), AutoMigration(
@@ -144,6 +170,51 @@ import com.maxrave.domain.data.entities.PendingDownloadEntity
         AutoMigration(31, 34),
         AutoMigration(30, 34),
         AutoMigration(29, 34),
+        // 35 adds car_pinned_playlist, the playlists pinned for Android Auto. One new table and nothing else.
+        AutoMigration(34, 35),
+        AutoMigration(33, 35),
+        AutoMigration(32, 35),
+        AutoMigration(31, 35),
+        AutoMigration(30, 35),
+        AutoMigration(29, 35),
+        // 36 adds agent_memory, what the agent remembers about the user. One new table and nothing else.
+        AutoMigration(35, 36),
+        AutoMigration(34, 36),
+        AutoMigration(33, 36),
+        AutoMigration(32, 36),
+        AutoMigration(31, 36),
+        AutoMigration(30, 36),
+        AutoMigration(29, 36),
+        // 37 adds watch_item and watch_device, what the Wear OS app holds. Two new tables and nothing else.
+        AutoMigration(36, 37),
+        AutoMigration(35, 37),
+        AutoMigration(34, 37),
+        AutoMigration(33, 37),
+        AutoMigration(32, 37),
+        AutoMigration(31, 37),
+        AutoMigration(30, 37),
+        AutoMigration(29, 37),
+        // 38 adds GoogleAccountEntity.browserProfile, nullable, nothing else: where an imported sign-in is read again.
+        AutoMigration(37, 38),
+        AutoMigration(36, 38),
+        AutoMigration(35, 38),
+        AutoMigration(34, 38),
+        AutoMigration(33, 38),
+        AutoMigration(32, 38),
+        AutoMigration(31, 38),
+        AutoMigration(30, 38),
+        AutoMigration(29, 38),
+        // 39 adds speed_dial_pin, what is pinned to Home's Speed dial. One new table and nothing else.
+        AutoMigration(38, 39),
+        AutoMigration(37, 39),
+        AutoMigration(36, 39),
+        AutoMigration(35, 39),
+        AutoMigration(34, 39),
+        AutoMigration(33, 39),
+        AutoMigration(32, 39),
+        AutoMigration(31, 39),
+        AutoMigration(30, 39),
+        AutoMigration(29, 39),
     ],
 )
 @ConstructedBy(MusicDatabaseConstructor::class)

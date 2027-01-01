@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.domain.mediaservice.player
 
 import com.maxrave.domain.data.player.AudioEffects
@@ -12,6 +31,25 @@ import kotlinx.coroutines.flow.StateFlow
 const val WAVEFORM_BARS_PER_SECOND = 1.25f
 
 /**
+ * [rows] in play order. [current] is the playing row or the one a fade already picked:
+ * what an edit counts from. [busy] holds the row really playing and the one a running fade
+ * is leaving. [playlist] is the order without shuffle.
+ */
+class QueueState(
+    val rows: List<GenericMediaItem>,
+    val current: Int,
+    val busy: Set<Long>,
+    val playlist: List<GenericMediaItem>,
+    val isShuffled: Boolean,
+)
+
+/** The rows to keep, in play order. [playlist] is the playlist's own order when the edit changes it as well. */
+class QueueEdit(
+    val rows: List<GenericMediaItem>,
+    val playlist: List<GenericMediaItem>? = null,
+)
+
+/**
  * Abstract interface for media player implementations
  */
 interface MediaPlayerInterface {
@@ -24,6 +62,7 @@ interface MediaPlayerInterface {
 
     fun seekTo(positionMs: Long)
 
+    /** Seeks to the row at [mediaItemIndex] now, wherever it stands when the player gets to it. */
     fun seekTo(
         mediaItemIndex: Int,
         positionMs: Long,
@@ -52,11 +91,6 @@ interface MediaPlayerInterface {
     fun setMediaItem(mediaItem: GenericMediaItem)
 
     fun addMediaItem(mediaItem: GenericMediaItem)
-
-    fun addMediaItem(
-        index: Int,
-        mediaItem: GenericMediaItem,
-    )
 
     fun removeMediaItem(index: Int)
 
@@ -88,17 +122,17 @@ interface MediaPlayerInterface {
     )
 
     /**
-     * Moves one track within the SHUFFLED play order, the order the queue shows while shuffle is
-     * on: both arguments are positions in that order. The playlist itself does not move, so
-     * turning shuffle off returns the original order. [moveMediaItem] cannot stand in for this —
-     * it moves the playlist and rebuilds the shuffle from scratch.
-     *
-     * Does nothing while shuffle is off. The default does nothing at all.
+     * Rewrites the queue in one step on the player's own thread. [edit] returns what to keep, or null
+     * to leave the queue alone. An answer without the playing row is refused. [onDone] hears back
+     * exactly once: true in the same step when taken, false when declined, refused, empty or released.
      */
-    fun moveShuffledItem(
-        fromShuffledIndex: Int,
-        toShuffledIndex: Int,
-    ) {}
+    fun editQueue(
+        edit: (QueueState) -> QueueEdit?,
+        onDone: (edited: Boolean) -> Unit = {},
+    ) = onDone(false)
+
+    /** Starts the picked row and applies [com.maxrave.domain.mediaservice.handler.QueueRules.play]. Nothing when it has left. */
+    fun playRow(rowId: Long) {}
 
     fun clearMediaItems()
 
@@ -117,6 +151,9 @@ interface MediaPlayerInterface {
     val isPlaying: Boolean
     val currentPosition: Long
     val duration: Long
+
+    /** How often the position is worth reading. A second on the watch, where every tick wakes the CPU. */
+    val positionIntervalMs: Long get() = 50L
     val bufferedPosition: Long
     val bufferedPercentage: Int
     val currentMediaItem: GenericMediaItem?
@@ -168,6 +205,11 @@ interface MediaPlayerInterface {
      * because Listen Together writes [crossfadeSuppressed] whenever a room opens or closes.
      */
     var crossfadeHeldBySleepTimer: Boolean
+        get() = false
+        set(value) {}
+
+    /** The watch only: while its app waits for an update nothing starts, whoever asks (a headset, the system's controls). */
+    var playbackLocked: Boolean
         get() = false
         set(value) {}
 
@@ -243,6 +285,12 @@ interface MediaPlayerInterface {
         get() = NO_ACTIVE_OUTPUT
 
     /**
+     * The [AudioOutput.key] of the output in use, asked for now, or null when that cannot be told. For one who
+     * needs it once: [activeOutput] takes a while to know, and rests while the app is hidden and silent.
+     */
+    suspend fun readOutputKey(): String? = null
+
+    /**
      * Whether the computer's own output is muted or turned all the way down, for "Pause when muted"; null when
      * that cannot be told. Nothing reports a change, so the caller asks again. Only Desktop answers: the Android
      * and iOS handlers read the device volume themselves.
@@ -269,6 +317,9 @@ interface MediaPlayerInterface {
      */
     fun refreshAudioOutputs() = Unit
 
+    /** [audioOutputs] read again and waited for, or null when the backend cannot tell right now. */
+    suspend fun currentAudioOutputs(): List<AudioOutput>? = audioOutputs.value
+
     /**
      * How hard [mediaId]'s bass hits at [positionMs], 0..1, for the lyrics background's pulse (see
      * [BassEnvelope]). 0 when this backend measures nothing (the default), or has not reached that part of
@@ -278,6 +329,16 @@ interface MediaPlayerInterface {
         mediaId: String,
         positionMs: Long,
     ): Float = 0f
+
+    /**
+     * How loud each band of [mediaId] is at [positionMs], from the bass up and each 0..1, for the bars beside the
+     * song playing (see [MusicLevels]). Null when this backend measures nothing (the default), or has not reached
+     * that part of the track yet. Cheap enough to ask every frame, and never starts work the caller waits on.
+     */
+    fun musicLevels(
+        mediaId: String,
+        positionMs: Long,
+    ): FloatArray? = null
 
     /**
      * The loudness outline of [mediaId]'s audio for the SoundCloud style's waveform: one value per
