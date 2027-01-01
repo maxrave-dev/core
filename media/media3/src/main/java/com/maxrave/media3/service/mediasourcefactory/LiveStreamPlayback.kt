@@ -53,14 +53,33 @@ internal fun Throwable.isLiveStreamDetected(): Boolean =
     generateSequence(this) { it.cause }.take(8).any { it is LiveStreamDetectedException }
 
 /**
+ * Thrown by the stream resolver when YouTube answered that the video cannot be played (see
+ * [com.maxrave.domain.data.player.UnavailableVideoRegistry]). The player skips such a track
+ * instead of stopping the queue (#3027).
+ */
+class VideoUnavailableIOException(
+    videoId: String,
+) : IOException("$videoId is unavailable on YouTube")
+
+/** Whether this error, or anything that led to it, is a [VideoUnavailableIOException]. */
+internal fun Throwable.isVideoUnavailable(): Boolean =
+    generateSequence(this) { it.cause }.take(8).any { it is VideoUnavailableIOException }
+
+/**
  * The default retry policy, except that a [LiveStreamDetectedException] is never retried. Retrying
  * cannot succeed — the resolver throws it again at once — and the default backs off for several
  * seconds before giving up, which the listener would sit through in silence before the stream starts.
+ * A [VideoUnavailableIOException] is not retried either: YouTube gives the same answer every time,
+ * and the player skips the track as soon as the error reaches it.
  */
 @UnstableApi
 internal class LiveStreamAwareLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
-        if (loadErrorInfo.exception.isLiveStreamDetected()) C.TIME_UNSET else super.getRetryDelayMsFor(loadErrorInfo)
+        if (loadErrorInfo.exception.isLiveStreamDetected() || loadErrorInfo.exception.isVideoUnavailable()) {
+            C.TIME_UNSET
+        } else {
+            super.getRetryDelayMsFor(loadErrorInfo)
+        }
 }
 
 /**
