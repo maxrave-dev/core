@@ -103,13 +103,14 @@ class NewPipeDownloaderImpl(
 
     private fun okhttp3.Response.toNewPipeResponse(): Response {
         val rawBytes = body?.bytes() ?: ByteArray(0)
+        val url = request.url.toString()
         return Response(
             code,
             message,
             headers.toMultimap(),
-            rawBytes.toString(Charsets.UTF_8),
+            withoutUnplayableWebRemixStreams(url, rawBytes.toString(Charsets.UTF_8)),
             rawBytes,
-            request.url.toString(),
+            url,
         )
     }
 

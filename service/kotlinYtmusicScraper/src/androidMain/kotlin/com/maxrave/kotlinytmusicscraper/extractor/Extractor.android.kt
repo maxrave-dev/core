@@ -52,6 +52,9 @@ actual class Extractor {
 
     actual fun logIn(cookie: String?) {
         ServiceList.YouTube.tokens = cookie ?: ""
+        // PipePipe never sends the cookie with its default client, visionos, so YouTube's bot check
+        // refuses a signed-in user too. tv_samsung sends it.
+        NewPipe.setYoutubePlayerClient(if (cookie.isNullOrEmpty()) "visionos" else "tv_samsung")
     }
 
     actual fun newPipePlayer(videoId: String): List<Pair<Int, String>> {
@@ -140,6 +143,9 @@ actual class Extractor {
                 Logger.d(TAG, "PipePipe[$tier] missing required itags for $videoId (got=${pipeResult.map { it.first }})")
                 return null
             }
+            // YouTube answers 403 on every link until the ads that come with the song would be over.
+            val waitMs = streamsList.maxOf { it.availableAt } * 1000 - System.currentTimeMillis()
+            if (waitMs > 0) Thread.sleep(waitMs)
             if (!pipeResult.headCheckRandomStream()) {
                 Logger.d(TAG, "PipePipe[$tier] stream URL HEAD check failed (non 2xx) for $videoId")
                 // A rejected URL is the one symptom of a stale player table: the signature is
