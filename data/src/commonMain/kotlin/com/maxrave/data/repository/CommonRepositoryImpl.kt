@@ -44,6 +44,7 @@ import com.maxrave.spotify.Spotify
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -60,6 +61,8 @@ import okio.use
 import org.simpmusic.aiservice.AIHost
 import org.simpmusic.aiservice.AiClient
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.ExperimentalTime
 
 internal class CommonRepositoryImpl(
@@ -244,30 +247,40 @@ internal class CommonRepositoryImpl(
             // above then propagates the new values into YouTube reactively.
             val tidalRemoteConfigJob =
                 launch {
-                    youTube
-                        .getTidalRemoteConfig(dev = isDevBuild)
-                        .onSuccess { config ->
-                            // Persist only non-blank fields so a malformed/partial file never
-                            // wipes a previously cached value. No need to diff against the current
-                            // value — the observe job's distinctUntilChanged already prevents
-                            // redundant pushes into YouTube.
-                            config.tidalClientId
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { dataStoreManager.setTidalClientId(it) }
-                            config.tidalClientSecret
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { dataStoreManager.setTidalClientSecret(it) }
-                            // Home decides the banner from whatever block is saved when its turn
-                            // comes: a fetch that lands first serves this launch, a slower one the
-                            // next. No block means no campaign, so "[]" clears it; an unchanged block
-                            // costs nothing, DataStore skips equal writes.
-                            dataStoreManager.putString(
-                                Promo.cacheKey(isDevBuild),
-                                config.promos?.toString() ?: "[]",
-                            )
-                        }.onFailure {
-                            Logger.e("RemoteConfig", "TIDAL remote config fetch failed: ${it.message}")
+                    // One that fails is tried again: a process begun without network would go without the promos
+                    // block, and What's new waits for it.
+                    var pause = CONFIG_RETRY_FIRST
+                    do {
+                        val fetched =
+                            youTube
+                                .getTidalRemoteConfig(dev = isDevBuild)
+                                .onSuccess { config ->
+                                    // Persist only non-blank fields so a malformed/partial file never
+                                    // wipes a previously cached value. No need to diff against the current
+                                    // value — the observe job's distinctUntilChanged already prevents
+                                    // redundant pushes into YouTube.
+                                    config.tidalClientId
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?.let { dataStoreManager.setTidalClientId(it) }
+                                    config.tidalClientSecret
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?.let { dataStoreManager.setTidalClientSecret(it) }
+                                    // Home decides the banner from whatever block is saved when its turn
+                                    // comes: a fetch that lands first serves this launch, a slower one the
+                                    // next. No block means no campaign, so "[]" clears it; an unchanged block
+                                    // costs nothing, DataStore skips equal writes.
+                                    dataStoreManager.putString(
+                                        Promo.cacheKey(isDevBuild),
+                                        config.promos?.toString() ?: "[]",
+                                    )
+                                }.onFailure {
+                                    Logger.e("RemoteConfig", "TIDAL remote config fetch failed: ${it.message}")
+                                }
+                        if (fetched.isFailure) {
+                            delay(pause)
+                            pause = minOf(pause * 2, CONFIG_RETRY_MOST)
                         }
+                    } while (fetched.isFailure)
                 }
             val aiClientProviderJob =
                 launch {
@@ -450,6 +463,9 @@ expect fun clearProxyAuthenticator()
 
 /** Newest artwork per Your library card; the card draws as many of these as its fan has slots. */
 private const val LIBRARY_ARTWORK = 3
+
+private val CONFIG_RETRY_FIRST = 30.seconds
+private val CONFIG_RETRY_MOST = 15.minutes
 
 expect fun getCookies(
     url: String,
