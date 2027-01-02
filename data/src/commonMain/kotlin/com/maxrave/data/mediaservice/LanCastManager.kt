@@ -29,6 +29,7 @@ import com.maxrave.domain.mediaservice.player.RemoteOutputs
 import com.maxrave.domain.mediaservice.player.RemoteRenderer
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
 import com.maxrave.domain.repository.StreamRepository
+import com.maxrave.domain.utils.Telemetry
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -143,29 +144,40 @@ internal class LanCastManager(
                     override val resumeLocalOnError: Boolean
                         get() = wasPlayingLocally && !streamPublished.value && status.value.error == LanErrors.NO_STREAM
                 }
+            // Without it a receiver that never played looks the same as one the user switched off later.
+            val hasPlayed = MutableStateFlow(false)
+
+            fun count(result: String) =
+                Telemetry.event("lan_cast", "kind" to receiver.kind.name.lowercase(), "result" to result, "has_played" to hasPlayed.value.toString())
+
             val watcher =
                 scope.launch {
                     renderer.status.collect { status ->
+                        // Told to play it says so at once, and buffers until the receiver itself has answered.
+                        if (status.playing && !status.buffering) hasPlayed.value = true
                         val error = status.error ?: return@collect
-                        RemoteOutputs.failures.tryEmit(
+                        val failure =
                             when (error) {
                                 LanErrors.INCOMPATIBLE -> CastFailure.INCOMPATIBLE
                                 LanErrors.NO_STREAM -> CastFailure.NO_COMPATIBLE_STREAM
                                 else -> CastFailure.UNREACHABLE
-                            },
-                        )
+                            }
+                        RemoteOutputs.failures.tryEmit(failure)
+                        count(failure.name.lowercase())
                         disconnectLan()
                     }
                 }
             session = Session(renderer, proxy, watcher)
             backgroundHold.begin {
                 RemoteOutputs.failures.tryEmit(CastFailure.ENDED_IN_BACKGROUND)
+                count(CastFailure.ENDED_IN_BACKGROUND.name.lowercase())
                 RemoteOutputs.handBackPaused = true
                 // The proxy stops serving here, before iOS gets its time back; the rest follows.
                 proxy.closeNow()
                 scope.launch { disconnectLan() }
             }
             Logger.i(TAG, "casting to ${receiver.kind} ${receiver.name}")
+            count("started")
             RemoteOutputs.active.value = renderer
             publishDevices()
             renderer

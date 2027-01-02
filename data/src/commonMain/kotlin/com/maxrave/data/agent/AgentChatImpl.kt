@@ -52,6 +52,7 @@ import com.maxrave.domain.mediaservice.handler.QueueData
 import com.maxrave.domain.mediaservice.handler.SimpleMediaState
 import com.maxrave.domain.repository.AgentMemoryRepository
 import com.maxrave.domain.repository.AiToolsRepository
+import com.maxrave.domain.utils.Telemetry
 import com.maxrave.logger.Logger
 import kotlin.concurrent.Volatile
 import kotlin.math.abs
@@ -290,14 +291,18 @@ internal class AgentChatImpl(
         private fun begin(say: () -> Unit): Boolean =
             start(isWake = false) {
                 change { it.at(AgentDeed.THINK).copy(problem = null, said = null) }
+                var result = "failed"
                 try {
                     say()
-                    converse()
+                    result = if (converse()) "done" else _state.value.problem?.name?.lowercase() ?: result
                 } catch (cancelled: CancellationException) {
+                    result = "stopped"
                     history = history.stopped(STOPPED)
                     throw cancelled
                 } finally {
                     history = history.closed(STOPPED)
+                    // The provider's name alone: what follows it can be the address of a server of the user's own.
+                    Telemetry.event("agent", "result" to result, "provider" to toldTo?.first.orEmpty().substringBefore(' '))
                 }
             }
 
